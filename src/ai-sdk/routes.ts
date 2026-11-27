@@ -246,22 +246,16 @@ export function createSdkAdapterRouter(options: {
     const timeout = setTimeout(abort, 180_000);
     try {
       const account = res.locals.sdkAccount as Account;
-      const localDecision = account.sdkProvider === "local-decision";
-      if (account.sdkProvider !== "openai" && !localDecision) {
-        throw new SdkInputError("Decisions require an OpenAI API account or a Local decision account");
+      if (account.sdkProvider !== "openai") {
+        throw new SdkInputError("Decisions require an OpenAI API account");
       }
       let model: string;
       try { model = sdkModelId(account, req.body?.model ?? ""); } catch {
         res.status(404).json({error: {message: "Model is not enabled for this provider account", type: "invalid_request_error", code: "model_not_found"}});
         return;
       }
-      // OpenAI Decisions uses gpt-6-luna. The Unraid middleware exposes the
-      // Jev-like DeepSeek readout under its own explicit alias.
-      if (localDecision) {
-        if (model !== "local-decision-model") {
-          throw new SdkInputError("Local decision supports local-decision-model only");
-        }
-      } else if (model !== "gpt-6-luna") {
+      // OpenAI Decisions exposes a single typed model for the endpoint.
+      if (model !== "gpt-6-luna") {
         throw new SdkInputError("OpenAI Decisions currently support gpt-6-luna only");
       }
       const {input, questions, stream} = req.body;
