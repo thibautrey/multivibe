@@ -69,6 +69,7 @@ async function run(input: {
   apiKeys?: StoredProxyApiKey[];
   now?: number;
   send?: (user: User, event: NotificationEvent) => Promise<NotificationResult>;
+  mailReady?: () => Promise<boolean>;
 }) {
   const { store, users } = makeStore(input);
   const sends: Send[] = [];
@@ -76,6 +77,7 @@ async function run(input: {
     store,
     now: input.now ?? NOW,
     appUrl: "https://dash.example.test",
+    ...(input.mailReady ? { mailReady: input.mailReady } : {}),
     send: async (user, event) => {
       sends.push({ user, event });
       return input.send ? input.send(user, event) : sentResult(event);
@@ -310,6 +312,17 @@ test("a skipped delivery (email disabled) is not recorded either", async () => {
   assert.deepEqual(first.result.sent, []);
   assert.equal(first.result.failed.length, 0);
   assert.equal(first.users[0].onboardingEmails?.sent.connect_provider, undefined);
+});
+
+test("nothing is attempted while account email is disabled or incomplete", async () => {
+  const { result, sends, users } = await run({
+    users: [makeUser({ createdAt: NOW - 4 * DAY })],
+    mailReady: async () => false,
+  });
+  assert.equal(result.skipped, "not_configured");
+  assert.deepEqual(result.sent, []);
+  assert.equal(sends.length, 0);
+  assert.equal(users[0].onboardingEmails, undefined);
 });
 
 test("links use the instance origin and trim a trailing slash", () => {

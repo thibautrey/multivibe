@@ -143,7 +143,10 @@ import {
   createNotificationService,
   setDefaultNotificationDeliveryLog,
 } from "./notifications/service.js";
-import { resolveMailConfig } from "./notifications/settings.js";
+import {
+  hasCompleteMailConfig,
+  resolveMailConfig,
+} from "./notifications/settings.js";
 import { runOnboardingJourney } from "./onboarding/journey.js";
 import {
   findUserByOnboardingToken,
@@ -1267,13 +1270,14 @@ setDefaultNotificationDeliveryLog(notificationDeliveryLog);
  * Providers, API keys or Activity page instead of the hosted cloud dashboard.
  */
 if (MULTIVIBE_ONBOARDING_EMAILS) {
+  const loadOnboardingMailConfig = () =>
+    resolveMailConfig({
+      credentialsPath: NOTIFICATION_CREDENTIALS_PATH,
+      appUrl: PUBLIC_DASHBOARD_URL,
+    });
   const onboardingNotifications = createNotificationService({
     deliveryLog: notificationDeliveryLog,
-    loadConfig: () =>
-      resolveMailConfig({
-        credentialsPath: NOTIFICATION_CREDENTIALS_PATH,
-        appUrl: PUBLIC_DASHBOARD_URL,
-      }),
+    loadConfig: loadOnboardingMailConfig,
   });
   let onboardingRun: Promise<void> | undefined;
   const runOnboarding = (): Promise<void> => {
@@ -1283,6 +1287,10 @@ if (MULTIVIBE_ONBOARDING_EMAILS) {
       appUrl: PUBLIC_DASHBOARD_URL,
       send: (user, event) =>
         onboardingNotifications.notifyUserEvent(store, user.id, event),
+      mailReady: async () => {
+        const config = await loadOnboardingMailConfig();
+        return config.enabled && hasCompleteMailConfig(config);
+      },
       logger: { warn: (message) => console.warn(message) },
     })
       .then((result) => {

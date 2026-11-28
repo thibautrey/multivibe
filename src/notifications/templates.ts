@@ -219,7 +219,7 @@ const TEMPLATES: {
       preheader: "MultiVibe can use the AI accounts you already pay for.",
       heading: "Use the providers you already pay for",
       intro:
-        "MultiVibe can route requests through the provider accounts you already have: OpenAI (a ChatGPT subscription or an API key), GitHub Copilot, Grok Build, Mistral, Z.AI, and any OpenAI-compatible endpoint. Add one from the Providers page, and keep the credentials on your own instance.",
+        "MultiVibe can route requests through the provider accounts you already have: OpenAI (a ChatGPT subscription or an API key), Anthropic, GitHub Copilot, Grok Build, Mistral, Z.AI, and any OpenAI-compatible endpoint. Add one from the Providers page, and keep the credentials on your own instance.",
       ctaLabel: "Add a provider",
       fallbackPath: "/?tab=accounts&setup=provider",
     }),
