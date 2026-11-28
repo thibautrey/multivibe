@@ -274,7 +274,7 @@ export function EmailTab({ api }: Props) {
   const mailbox = data?.gmail.account ?? tr("None");
 
   return (
-    <div className="tab-stack">
+    <div className="tab-stack email-settings">
       <section className="panel">
         <div className="section-split-header">
           <div>
@@ -319,14 +319,14 @@ export function EmailTab({ api }: Props) {
               {tr("Choose where account emails come from. The sender must be an address your provider is allowed to send for.")}
             </p>
           </div>
-          <label className="control-field">
-            <span className="control-label">{tr("Email notifications")}</span>
+          <label className="switch-field">
             <input
               type="checkbox"
               checked={draft.enabled}
               disabled={Boolean(busy)}
               onChange={(event) => setDraft((current) => ({ ...current, enabled: event.target.checked }))}
             />
+            <span>{tr("Email notifications")}</span>
           </label>
         </div>
 
@@ -433,7 +433,7 @@ export function EmailTab({ api }: Props) {
             />
             <span className="field-help">{tr("Write-only: the stored secret is never sent back to this page.")}</span>
           </label>
-          <div className="control-field">
+          <div className="control-field field-span">
             <span className="control-label">{tr("Authorized redirect URI")}</span>
             <input value={redirectUri} readOnly onFocus={(event) => event.currentTarget.select()} />
             <span className="field-help">
@@ -442,19 +442,21 @@ export function EmailTab({ api }: Props) {
           </div>
         </div>
 
-        <p className="field-help">
-          {tr("1. Enable the Gmail API in the Google Cloud project.")}
-          {" "}
-          <a href={GMAIL_API_URL} target="_blank" rel="noreferrer">{tr("Open the Gmail API")}</a>
-        </p>
-        <p className="field-help">
-          {tr("2. Create a Web application OAuth client and add the redirect URI above.")}
-          {" "}
-          <a href={GOOGLE_CONSOLE_URL} target="_blank" rel="noreferrer">{tr("Open Google credentials")}</a>
-        </p>
-        <p className="field-help">
-          {tr("3. Save the client id and secret, then connect the mailbox and approve the send-only access.")}
-        </p>
+        <div className="email-steps">
+          <p className="field-help">
+            {tr("1. Enable the Gmail API in the Google Cloud project.")}
+            {" "}
+            <a href={GMAIL_API_URL} target="_blank" rel="noreferrer">{tr("Open the Gmail API")}</a>
+          </p>
+          <p className="field-help">
+            {tr("2. Create a Web application OAuth client and add the redirect URI above.")}
+            {" "}
+            <a href={GOOGLE_CONSOLE_URL} target="_blank" rel="noreferrer">{tr("Open Google credentials")}</a>
+          </p>
+          <p className="field-help">
+            {tr("3. Save the client id and secret, then connect the mailbox and approve the send-only access.")}
+          </p>
+        </div>
 
         <div className="inline">
           <button
