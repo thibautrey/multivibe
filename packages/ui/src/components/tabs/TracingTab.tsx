@@ -355,10 +355,10 @@ function TracingTabContent(props: Props) {
           ))}
         </nav>
         <div className="trace-workspace-controls">
-          <div className="trace-range-controls">
+          <div className={`trace-range-controls${showUserFilter ? "" : " trace-range-controls-compact"}`}>
             {showUserFilter && (
-              <label className="inline trace-key-filter" htmlFor="trace-user-filter">
-                <span className="muted">{t("User")}</span>
+              <label className="trace-range-field" htmlFor="trace-user-filter">
+                <span>{t("User")}</span>
                 <select
                   id="trace-user-filter"
                   value={userFilter}
@@ -376,8 +376,8 @@ function TracingTabContent(props: Props) {
                 </select>
               </label>
             )}
-            <label className="inline trace-key-filter" htmlFor="trace-api-key-filter">
-              <span className="muted">{t("API key")}</span>
+            <label className="trace-range-field" htmlFor="trace-api-key-filter">
+              <span>{t("API key")}</span>
               <select
                 id="trace-api-key-filter"
                 value={apiKeyFilter}
@@ -396,12 +396,12 @@ function TracingTabContent(props: Props) {
               </select>
             </label>
             <TraceRangePicker range={traceRange} onChange={setTraceRange} />
-            <button className="btn secondary trace-export-button" type="button" title={t("Export all recorded traces as a ZIP archive")} onClick={() => void exportTracesZip()} disabled={traceExportInProgress}>
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M12 3v12m-4-4 4 4 4-4M5 16v4h14v-4" /></svg>
-              <span>{traceExportInProgress ? t("Exporting…") : t("Export all")}</span>
-              <span className="trace-export-format">ZIP</span>
-            </button>
           </div>
+          <button className="btn secondary trace-export-button" type="button" title={t("Export all recorded traces as a ZIP archive")} onClick={() => void exportTracesZip()} disabled={traceExportInProgress}>
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M12 3v12m-4-4 4 4 4-4M5 16v4h14v-4" /></svg>
+            <span>{traceExportInProgress ? t("Exporting…") : t("Export all")}</span>
+            <span className="trace-export-format">ZIP</span>
+          </button>
         </div>
         </div>
         <div className="trace-sharing-setting">
