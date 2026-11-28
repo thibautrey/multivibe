@@ -48,6 +48,16 @@ const catalog: Record<string, string> = {
   "Quota information isn’t available for your connected providers yet.": "Les informations de quota ne sont pas encore disponibles pour vos fournisseurs connectés.",
   "Next 5 hours": "Prochaines 5 heures",
   "This week": "Cette semaine",
+  "View credit": "Voir le crédit",
+  "No models shared yet": "Aucun modèle partagé pour l’instant",
+  "No model has been shared with this account yet. Ask the workspace administrator to grant access.": "Aucun modèle n’a encore été partagé avec ce compte. Demandez à l’administrateur de l’espace de travail d’en accorder l’accès.",
+  "Create an API key or try a model from the playground to check your access.": "Créez une clé API ou essayez un modèle depuis le bac à sable pour vérifier votre accès.",
+  "{requests} requests processed. Follow your usage and credit whenever you need.": "{requests} requêtes traitées. Suivez votre consommation et votre crédit quand vous le souhaitez.",
+  "API keys": "Clés API",
+  "Applications calling this workspace": "Applications qui appellent cet espace de travail",
+  "Use the models shared with your account through one API, and follow your usage and credit in one place.": "Utilisez les modèles partagés avec votre compte via une seule API, et suivez votre consommation et votre crédit au même endroit.",
+  "Waiting for model access": "En attente d’accès aux modèles",
+  "View models": "Voir les modèles",
 };
 
 export default catalog;

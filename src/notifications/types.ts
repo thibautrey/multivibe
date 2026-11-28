@@ -23,6 +23,11 @@ export type NotificationPayloads = {
     /** Absolute http(s) link override; defaults to `<appUrl>/billing`. */
     ctaUrl?: string;
   };
+  /** An admin asked the dashboard to prove delivery works. */
+  test_email: {
+    /** Absolute http(s) link override; defaults to `<appUrl>/billing`. */
+    ctaUrl?: string;
+  };
   /** The member reached a configured spend limit. */
   spend_limit_reached: {
     limitUsd: number;

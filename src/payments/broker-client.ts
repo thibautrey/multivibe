@@ -259,14 +259,29 @@ export class BrokerClient {
   }
 }
 
+/** Optional instance profile sent with a self-serve enrollment. */
+export type EnrollmentProfile = {
+  name?: string;
+  email?: string;
+  country?: string;
+  currency?: string;
+};
+
 /** Public enrollment calls do not have a secret yet. */
 export async function startEnrollment(
   baseUrl: string,
-  options: { fetchImpl?: typeof fetch; timeoutMs?: number } = {},
-): Promise<{ code: string; deviceCode: string; verificationUrl: string; expiresAt: number }> {
+  options: { profile?: EnrollmentProfile; fetchImpl?: typeof fetch; timeoutMs?: number } = {},
+): Promise<{
+  code: string;
+  deviceCode: string;
+  verificationUrl: string;
+  expiresAt: number;
+  autoApproved?: boolean;
+}> {
   const response = await (options.fetchImpl ?? fetch)(`${baseUrl.replace(/\/+$/, "")}/v1/enrollments`, {
     method: "POST",
-    headers: { accept: "application/json" },
+    headers: { accept: "application/json", "content-type": "application/json" },
+    body: JSON.stringify(options.profile ?? {}),
     signal: AbortSignal.timeout(options.timeoutMs ?? 15_000),
   });
   const raw = await response.text();
@@ -274,7 +289,13 @@ export async function startEnrollment(
   if (!response.ok) {
     throw new BrokerClientError(response.status, "enrollment_failed", "The broker refused the enrollment.");
   }
-  return payload as { code: string; deviceCode: string; verificationUrl: string; expiresAt: number };
+  return payload as {
+    code: string;
+    deviceCode: string;
+    verificationUrl: string;
+    expiresAt: number;
+    autoApproved?: boolean;
+  };
 }
 
 export async function pollEnrollment(

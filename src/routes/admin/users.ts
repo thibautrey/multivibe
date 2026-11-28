@@ -3,6 +3,7 @@ import crypto from "node:crypto";
 import type { AccountStore } from "../../store.js";
 import type { User, UserQuota } from "../../types.js";
 import { getAuth, requireAdmin } from "../../auth-context.js";
+import { adminTokenLoginState } from "../../admin-token-login.js";
 import {
   hashPassword,
   isValidEmail,
@@ -86,7 +87,15 @@ export function createAdminUsersRouter({ store }: CreateUsersRouterOptions) {
 
   router.get("/", (_req, res) => {
     res.setHeader("cache-control", "no-store");
-    res.json({ users: store.getCachedUsers().map(publicUser) });
+    res.json({
+      users: store.getCachedUsers().map(publicUser),
+      // The dashboard shows the token-login state next to the account list so
+      // an admin can see when the legacy credential has been retired.
+      adminTokenLogin: adminTokenLoginState(
+        store.getCachedUsers(),
+        store.getCachedSettings(),
+      ),
+    });
   });
 
   router.post("/", async (req, res) => {

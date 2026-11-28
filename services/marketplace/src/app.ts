@@ -121,8 +121,15 @@ export function createMarketplaceApp(options: MarketplaceAppOptions): express.Ex
 
   // --- Public enrollment ---------------------------------------------------
 
-  app.post("/v1/enrollments", jsonParser, async (_req, res) => {
-    const ticket = await broker.startEnrollment();
+  app.post("/v1/enrollments", jsonParser, async (req, res) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const profile = {
+      name: typeof body.name === "string" ? body.name : undefined,
+      email: typeof body.email === "string" ? body.email : undefined,
+      country: typeof body.country === "string" ? body.country : undefined,
+      currency: typeof body.currency === "string" ? body.currency : undefined,
+    };
+    const ticket = await broker.startEnrollment(profile);
     res.status(201).json(ticket);
   });
 

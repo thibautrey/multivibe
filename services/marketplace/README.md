@@ -33,7 +33,8 @@ curl -s http://127.0.0.1:1460/health
 ```sh
 MARKETPLACE_OPERATOR_TOKEN=$(openssl rand -base64 32)   # approves enrollments
 MARKETPLACE_ENCRYPTION_KEY=$(openssl rand -hex 32)      # seals instance secrets
-MARKETPLACE_PUBLIC_URL=https://marketplace.multivibe.cloud
+MARKETPLACE_PUBLIC_URL=https://marketplace.example.com
+MARKETPLACE_AUTO_APPROVE=true          # self-serve join; false keeps /enroll
 STRIPE_SECRET_KEY=sk_live_…            # leave empty to run without checkout
 STRIPE_WEBHOOK_SECRET=whsec_…          # platform endpoint
 STRIPE_CONNECT_WEBHOOK_SECRET=whsec_…  # connect endpoint (direct charges)
@@ -44,7 +45,7 @@ The container runs as `node` (uid 1000) and writes `data/marketplace.json`; keep
 that directory owned by 1000. The host port is LAN-only by default — put the
 Cloudflare tunnel or a reverse proxy in front of it and publish it as
 `MARKETPLACE_PUBLIC_URL`, because Stripe must reach `/webhooks/stripe` and
-`/webhooks/stripe/connect` over public HTTPS.
+`/webhooks/stripe-connect` over public HTTPS.
 
 `GET /health` returns `{"ok":true}` without authentication. The operator API
 (`/api/*`) takes `Authorization: Bearer $MARKETPLACE_OPERATOR_TOKEN`, and the
@@ -65,6 +66,7 @@ human enrollment page is `/enroll`.
 | `MARKETPLACE_OPERATOR_TOKEN` | empty | Bearer token for `/api/*` (list instances, change commission). Empty disables the operator API. |
 | `MARKETPLACE_ENCRYPTION_KEY` | empty | AES-256-GCM key sealing instance secrets at rest. Without it, secrets are base64 (development only). |
 | `MARKETPLACE_COMMISSION_BPS` | `500` | Default commission in basis points for new instances. |
+| `MARKETPLACE_AUTO_APPROVE` | `true` | Claim a new enrollment immediately so an admin joins in one click. `false` keeps the operator `/enroll` approval step. |
 
 The store is single-process. A load-balanced deployment needs the SQL adapter:
 two brokers sharing one JSON file would fork the outbox and the idempotency
@@ -73,11 +75,13 @@ cache.
 ## Instance flow
 
 1. `POST /v1/enrollments` → short code + device code.
-2. The admin opens `verificationUrl`, signs in on the marketplace and approves
-   the instance (operator identity plugs into `MARKETPLACE_OPERATOR_TOKEN`).
-3. The instance polls `GET /v1/enrollments/:code` with the device code and
-   receives its secret **exactly once**. It stores it in a `0600` file, never in
-   `accounts.json`.
+2. A self-serve broker (`MARKETPLACE_AUTO_APPROVE=true`, the default) claims the
+   instance in the same request; the admin sees a single "connected" state.
+   With `MARKETPLACE_AUTO_APPROVE=false` the admin opens `verificationUrl` and
+   approves the instance on `/enroll` with the operator token.
+3. The instance receives its secret **exactly once** from
+   `GET /v1/enrollments/:code` with the device code. It stores it in a `0600`
+   file, never in `accounts.json`.
 4. `POST /v1/connect/onboarding` creates (or reuses) a Connect v2 account and
    returns a hosted onboarding link. `GET /v1/connect?refresh=1` reads the live
    capability state; `?loginLink=1` also returns a dashboard link.

@@ -5,7 +5,20 @@ import type { PaymentsService } from "../../payments/service.js";
 import { PaymentsError } from "../../payments/service.js";
 import type { PaymentPack } from "../../types.js";
 
-type Options = { store: AccountStore; payments: PaymentsService };
+type Options = { store: AccountStore; payments: PaymentsService; publicBaseUrl?: string };
+
+/**
+ * Public origin used for Stripe redirects. The edge terminates TLS and proxies
+ * over loopback, so the request alone reports `http`. Prefer the configured
+ * public URL, then the scheme the proxy forwarded, then the request.
+ */
+function requestOrigin(req: express.Request, publicBaseUrl?: string): string {
+  const configured = publicBaseUrl?.replace(/\/+$/, "");
+  if (configured) return configured;
+  const forwarded = req.header("x-forwarded-proto")?.split(",")[0]?.trim();
+  const protocol = forwarded === "https" || forwarded === "http" ? forwarded : req.protocol;
+  return `${protocol}://${req.get("host") ?? "localhost"}`;
+}
 
 function asRecord(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value)
@@ -49,7 +62,7 @@ function cleanPacks(value: unknown): PaymentPack[] | undefined {
   return packs;
 }
 
-export function createAdminPaymentsRouter({ store, payments }: Options) {
+export function createAdminPaymentsRouter({ store, payments, publicBaseUrl }: Options) {
   const router = express.Router();
   router.use(requireAdmin);
 
@@ -106,10 +119,26 @@ export function createAdminPaymentsRouter({ store, payments }: Options) {
     res.json({ settings });
   });
 
-  router.post("/enrollment", async (_req, res) => {
+  router.post("/enrollment", async (req, res) => {
     try {
-      const ticket = await payments.startEnrollment();
-      res.status(201).json(ticket);
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const profile: {
+        name?: string;
+        email?: string;
+        country?: string;
+        currency?: string;
+      } = {
+        ...(typeof body.name === "string" && body.name.trim() ? { name: body.name.trim() } : {}),
+        ...(typeof body.email === "string" && body.email.trim() ? { email: body.email.trim() } : {}),
+        ...(typeof body.country === "string" && body.country.trim()
+          ? { country: body.country.trim() }
+          : {}),
+        ...(typeof body.currency === "string" && body.currency.trim()
+          ? { currency: body.currency.trim() }
+          : {}),
+      };
+      const result = await payments.startEnrollment(profile);
+      res.status(result.status === "enrolled" ? 200 : 201).json(result);
     } catch (error) {
       return sendPaymentsError(res, error);
     }
@@ -132,7 +161,7 @@ export function createAdminPaymentsRouter({ store, payments }: Options) {
     try {
       const auth = getAuth(req);
       const user = auth?.userId ? await store.findUser(auth.userId) : undefined;
-      const origin = `${req.protocol}://${req.get("host") ?? "localhost"}`;
+      const origin = requestOrigin(req, publicBaseUrl);
       res.json(await payments.connectOnboarding({ email: user?.email, origin }));
     } catch (error) {
       return sendPaymentsError(res, error);

@@ -13,7 +13,7 @@ const OPERATOR = "operator-token";
 const WEBHOOK_SECRET = "whsec_platform";
 const CONNECT_WEBHOOK_SECRET = "whsec_connect";
 
-async function start() {
+async function start(options: { autoApproveEnrollment?: boolean } = {}) {
   const store = new MarketplaceStore();
   const stripe = new FakeStripe();
   const broker = new MarketplaceBroker({
@@ -21,6 +21,7 @@ async function start() {
     stripe,
     publicUrl: "https://broker.test",
     livemode: false,
+    autoApproveEnrollment: options.autoApproveEnrollment,
     now: () => NOW,
   });
   const app = createMarketplaceApp({
@@ -267,8 +268,37 @@ test("signed instance API: onboarding, checkout, idempotency and events", async 
   }
 });
 
-test("the operator enrollment page never leaks the operator token", async () => {
-  const harness = await start();
+test("self-serve enrollment is approved in a single request", async () => {
+  const harness = await start({ autoApproveEnrollment: true });
+  try {
+    const started = await fetch(`${harness.baseUrl}/v1/enrollments`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: "Atelier", country: "FR", currency: "EUR" }),
+    });
+    assert.equal(started.status, 201);
+    const ticket = (await started.json()) as {
+      code: string;
+      deviceCode: string;
+      autoApproved?: boolean;
+    };
+    assert.equal(ticket.autoApproved, true);
+
+    const polled = await fetch(`${harness.baseUrl}/v1/enrollments/${ticket.code}`, {
+      headers: { authorization: `Bearer ${ticket.deviceCode}` },
+    });
+    assert.equal(polled.status, 200);
+    const body = (await polled.json()) as { status: string; instanceSecret?: string };
+    assert.equal(body.status, "approved");
+    assert.equal(typeof body.instanceSecret, "string");
+    assert.equal(harness.store.listInstances().length, 1);
+    assert.equal(harness.store.listInstances()[0].name, "Atelier");
+  } finally {
+    await harness.close();
+  }
+});
+
+test("the operator enrollment page never leaks the operator token", async () => {  const harness = await start();
   try {
     const page = await fetch(`${harness.baseUrl}/enroll?code=ABCD-EFGH`);
     const html = await page.text();

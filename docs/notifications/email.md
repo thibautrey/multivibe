@@ -1,9 +1,17 @@
 # Email notifications
 
 MultiVibe can send transactional account emails (low balance, successful
-top-up, spend limit) over SMTP. The feature is opt-in, configured only through
-environment variables, and safe to call from billing code: a disabled or
+top-up, spend limit) over SMTP or through a connected Google Workspace / Gmail
+mailbox. The feature is opt-in and safe to call from billing code: a disabled or
 incomplete configuration returns a `skipped` result instead of throwing.
+
+Two delivery providers exist:
+
+- **SMTP**, configured only through environment variables (below).
+- **Google Workspace / Gmail**, connected from the dashboard with OAuth. The
+  admin supplies a Google OAuth client id and secret in **Notifications**, then
+  approves the send-only scope for the mailbox. The refresh token is stored in
+  a `0600` file outside `accounts.json`.
 
 The implementation lives in `src/notifications/`:
 
@@ -13,11 +21,16 @@ The implementation lives in `src/notifications/`:
 | `transport.ts` | nodemailer SMTP transport (injectable behind `EmailTransport`) |
 | `templates.ts` | shared dark-friendly HTML layout, plain-text alternative, escaping |
 | `service.ts` | `NotificationService`, `notifyUserEvent()`, `sendNotification()` |
+| `settings.ts` | effective configuration: dashboard credentials first, environment second |
+| `credentials.ts` | `0600` settings file, masking, normalization |
+| `google.ts` | Google OAuth + Gmail API transport (raw RFC 822, token cache) |
 | `types.ts` | typed events, transport boundary, results |
 
-## Configuration
+## Configuration (SMTP)
 
 All values are optional unless noted. A stock instance keeps email disabled.
+These variables configure the SMTP provider only; the dashboard section below
+covers the Google Workspace provider.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
@@ -37,13 +50,61 @@ to it.
 
 Configuration rules:
 
-- `MULTIVIBE_SMTP_ENABLED` must be `true`; any other value disables email.
+- `MULTIVIBE_SMTP_ENABLED` must be `true`; any other value disables SMTP
+  delivery. A connected mailbox in the dashboard can still enable email.
 - `SMTP_HOST` and a non-empty `SMTP_FROM` are required.
 - `SMTP_USER` and `SMTP_PASSWORD` must be set together. A half-set pair is
   treated as **incomplete**, never as anonymous delivery.
 - When disabled or incomplete, `notifyUserEvent()` / `sendNotification()`
   return `{ status: "skipped", reason: "disabled" | "incomplete_config" }`
   without touching the account store or the network.
+
+## Google Workspace / Gmail (dashboard)
+
+Open **Notifications** in the dashboard as an administrator (`?tab=notifications`).
+The panel has three sections: delivery status, sender settings, and the Google
+mailbox connection.
+
+1. Create a Google Cloud project and enable the
+   [Gmail API](https://console.cloud.google.com/apis/library/gmail.googleapis.com).
+2. Create an OAuth client of type **Web application** and register the
+   **Authorized redirect URI** shown in the panel. The panel derives it from
+   `MULTIVIBE_PUBLIC_URL` when set, otherwise from the request host. It must be
+   the exact public HTTPS URL ending in
+   `/admin/notifications/google/callback`.
+3. Paste the client id and client secret, save, then **Connect Google mailbox**
+   and approve the consent screen with the mailbox account.
+4. Use **Send a test email** to verify delivery to your own account.
+
+Only `https://www.googleapis.com/auth/gmail.send`, `openid` and `email` are
+requested: MultiVibe can send mail and read the address, never the mailbox.
+`access_type=offline` and `prompt=consent` force a refresh token, including on a
+re-connection. Access tokens are cached in memory for their lifetime and
+retried once on `401`; a revoked authorization surfaces
+`invalid_grant` and the panel asks to reconnect.
+
+### Stored settings
+
+| Location | Contents | Permissions |
+| --- | --- | --- |
+| `NOTIFICATION_CREDENTIALS_PATH` (default: `notification-credentials.json` next to `accounts.json`) | provider, enable switch, sender, reply-to, Google client id/secret, refresh token, connected mailbox, last OAuth error, pending consent state | `0600` |
+
+Rules:
+
+- The API never returns the client secret or the refresh token. The dashboard
+  only receives `hasClientSecret` / `hasRefreshToken` booleans, and the secret
+  field is write-only: an empty value keeps the stored secret, `null` clears it.
+- The file wins over the environment, so an admin can switch provider or turn
+  delivery off without restarting the container. `MULTIVIBE_SMTP_ENABLED` and
+  `SMTP_*` remain the configuration for the SMTP provider.
+- **Disconnect** deletes the refresh token, keeps the OAuth client, switches the
+  provider back to SMTP and lets the existing relay keep delivering.
+- The Google callback (`GET /admin/notifications/google/callback`) is the only
+  unauthenticated route. It is authenticated by the single-use `state` stored
+  with the pending flow (15 minute TTL); a forged or expired state redirects to
+  the dashboard with an error instead of exchanging a code.
+- A corrupt or unreadable file never breaks billing hooks: the resolver falls
+  back to the environment configuration.
 
 ### TLS
 
@@ -68,6 +129,7 @@ English subject, an HTML alternative and a plain-text alternative.
 | `balance_low` | `{ balanceUsd, thresholdUsd?, ctaUrl? }` | `Your MultiVibe balance is low` |
 | `topup_succeeded` | `{ amountUsd, balanceUsd?, ctaUrl? }` | `Your MultiVibe top-up succeeded` |
 | `spend_limit_reached` | `{ limitUsd, spentUsd?, periodLabel?, ctaUrl? }` | `You reached your MultiVibe spend limit` |
+| `test_email` | `{ ctaUrl? }` | `Your MultiVibe email notifications are working` |
 
 Amounts are rendered in USD with `Intl.NumberFormat("en-US", { style:
 "currency", currency: "USD" })`. `ctaUrl` is optional; only absolute `http:` or
@@ -109,7 +171,8 @@ For dependency injection or a long-lived instance, construct the service once:
 ```ts
 import { createNotificationService } from "./notifications/index.js";
 
-const notifications = createNotificationService(); // reads process.env
+// Reads the dashboard credentials file first, then the environment.
+const notifications = createNotificationService();
 await notifications.notifyUserEvent(store, userId, event);
 await notifications.sendNotification(input, "Sam"); // optional greeting name
 ```
@@ -130,7 +193,7 @@ Behavior details:
 - **Suspended members still receive email.** Only a missing address is skipped.
 - Transport errors return `failed` with a sanitized error and log one warning
   (`notifications: <type> email failed: ...`). The error is redacted for the
-  SMTP username and password.
+  SMTP username and password, or the Google client id, secret and refresh token.
 - The service does not deduplicate events. A billing hook that may replay a
   webhook must keep its own idempotency guard (for example on `paymentId`)
   before calling it.
@@ -163,6 +226,8 @@ the returned `status` and log it themselves.
   identifiers. Payment ids are intentionally not part of any template.
 - SMTP credentials exist only in process environment / deployment secrets and
   are never logged, persisted in `accounts.json`, or included in a message.
+- Google credentials (client secret and refresh token) live in the `0600`
+  settings file, are never returned by the API and are masked in error text.
 - The transport boundary (`EmailTransport`) keeps unit tests off the network:
   `src/notifications/email.test.ts` uses a fake transport.
 
@@ -170,9 +235,15 @@ the returned `status` and log it themselves.
 
 ```sh
 npx tsc -b
-npx tsx --test src/notifications/email.test.ts
+npx tsx --test src/notifications/email.test.ts \
+  src/notifications/google.test.ts \
+  src/routes/admin/notifications.test.ts
 ```
 
-The suite covers disabled and incomplete configuration, each event's subject
+The suites cover disabled and incomplete configuration, each event's subject
 and escaped values, missing user/email skips, suspended members, USD formatting,
-unsafe CTA fallback, credential redaction, and delivery failures.
+unsafe CTA fallback, credential redaction, and delivery failures. The Google
+suites cover the MIME encoding and header-injection guard, the consent URL,
+token refresh and caching, one retry on `401`, `invalid_grant` handling,
+write-only secret storage, the `0600` file mode, forged/expired OAuth state,
+provider switch and disconnect.

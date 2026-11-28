@@ -8,6 +8,7 @@ import { COPILOT_BASE_URL, requestCopilotDeviceCode, pollCopilotDeviceCode, acco
 import { withVirtualModels } from "../../module-virtual-models.js";
 import { ARTIFICIAL_ANALYSIS_API_KEY, MULTIVIBE_CONTROL_PLANE } from "../../config.js";
 import { createAuthRateLimiter } from "../../auth-rate-limit.js";
+import { normalizeAdminTokenLoginMode } from "../../admin-token-login.js";
 import { getAuth, ownsResource, scopedUserId } from "../../auth-context.js";
 import { trimTrailingSlashes } from "../../string-utils.js";
 import { sdkProviderCatalog } from "../../ai-sdk/catalog.js";
@@ -1695,7 +1696,14 @@ export function createAdminRouter(options: AdminRoutesOptions) {
       imageRequestModelOverride?: string | undefined;
       anonymousUsageSharingEnabled?: boolean;
       communityBenchmarksSharingEnabled?: boolean;
+      adminTokenLogin?: "auto" | "enabled" | "disabled";
     } = {};
+
+    if ("adminTokenLogin" in body) {
+      const mode = normalizeAdminTokenLoginMode(body.adminTokenLogin);
+      if (!mode) return res.status(400).json({ error: "invalid_admin_token_login" });
+      patch.adminTokenLogin = mode;
+    }
 
     if ("communityBenchmarksSharingEnabled" in body) {
       if (typeof body.communityBenchmarksSharingEnabled !== "boolean") {

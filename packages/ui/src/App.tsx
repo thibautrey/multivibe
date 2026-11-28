@@ -53,6 +53,7 @@ import { ApiKeysTab } from "./components/tabs/ApiKeysTab";
 import { UsersTab } from "./components/tabs/UsersTab";
 import { BillingTab } from "./components/tabs/BillingTab";
 import { PaymentsPanel } from "./components/tabs/PaymentsPanel";
+import { EmailTab } from "./components/tabs/EmailTab";
 import { PluginsTab } from "./components/tabs/PluginsTab";
 import { UpdatesTab } from "./components/tabs/UpdatesTab";
 import { ReleaseAnnouncementCard, ReleaseNotesModal } from "./components/ReleaseAnnouncement";
@@ -91,6 +92,7 @@ const TAB_ITEMS: Array<{ id: Tab; label: string; description: string; group: "Op
   { id: "updates", label: "Host updates", description: "Verified releases and update policy", group: "Advanced" },
   { id: "users", label: "Users", description: "Accounts, quotas and credit", group: "Advanced" },
   { id: "payments", label: "Payments", description: "Marketplace billing and Stripe payouts", group: "Advanced" },
+  { id: "notifications", label: "Notifications", description: "Email delivery and sender", group: "Advanced" },
 ];
 
 function tabFromSearch(search: string): Tab {
@@ -158,6 +160,9 @@ function TabIcon({ tab }: { tab: string }) {
   }
   if (tab === "users") {
     return <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c.5-4 2.7-6 6.5-6s6 2 6.5 6"/><path d="M17 8h5M19.5 5.5v5"/></svg>;
+  }
+  if (tab === "notifications") {
+    return <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m3.5 6.5 8.5 6 8.5-6"/></svg>;
   }
   if (tab === "billing" || tab === "payments") {
     return <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="5" width="19" height="14" rx="2.5"/><path d="M2.5 10h19M6 15h4"/></svg>;
@@ -272,6 +277,13 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
   const [loginEmail, setLoginEmail] = useState("");
   const [loginPassword, setLoginPassword] = useState("");
   const [loginMode, setLoginMode] = useState<"password" | "token">("password");
+  // Optimistic until `GET /admin/session` answers: hiding the form is only
+  // correct once the server says the token login is retired.
+  const [tokenLogin, setTokenLogin] = useState<DashboardSession["tokenLogin"]>({
+    enabled: true,
+    mode: "auto",
+    reason: "no_admin_account",
+  });
   const [loginBusy, setLoginBusy] = useState(false);
   const [inviteToken, setInviteToken] = useState(() => new URLSearchParams(window.location.search).get("invite") ?? "");
   const [inviteEmail, setInviteEmail] = useState("");
@@ -408,7 +420,7 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
       (item.id !== "invoices" || (canViewInvoices && (isMember || Boolean(pageOverrides.invoices) || pages.some(page => page.id === "invoices") || invoiceData.providers.length > 0))) &&
       (canManage || (item.id === "invoices" && canViewInvoices) || (isMember ? MEMBER_TAB_IDS.includes(item.id) : ["overview", "models", "updates"].includes(item.id)))));
   const visibleTabItems = availableTabItems.filter(item => !("hiddenFromNavigation" in item && item.hiddenFromNavigation));
-  const tab = requestedTab === "invoices" && canViewInvoices && (invoicesLoading || invoicesError) ? "invoices" : availableTabItems.some(item => item.id === requestedTab) ? requestedTab : "overview";
+  const tab = requestedTab === "invoices" && canViewInvoices && (invoicesLoading || invoicesError) ? "invoices" : availableTabItems.some(item => item.id === requestedTab) ? requestedTab : (visibleTabItems[0]?.id ?? "overview");
   const activeTabItem = availableTabItems.find((item) => item.id === tab) ?? visibleTabItems[0];
   const sanitized = useMemo(() => {
     const params = new URLSearchParams(locationSearch);
@@ -910,6 +922,12 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
     }
   }, [traceApiKeyFilter]);
 
+  useEffect(() => {
+    // A retired token form must never stay selected: fall back to the account
+    // credentials the admin can actually use.
+    if (tokenLogin?.enabled === false && loginMode === "token") setLoginMode("password");
+  }, [tokenLogin?.enabled, loginMode]);
+
   const login = async (e: React.FormEvent) => {
     e.preventDefault();
     setLoginBusy(true);
@@ -935,13 +953,17 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
       setAuthenticated(true);
     } catch (err: any) {
       const message =
-        err instanceof ApiError && err.status === 401
+        signInSuspended(err)
+          ? t("This account is suspended.")
+          : err instanceof ApiError &&
+              err.status === 403 &&
+              /token_login_disabled/.test(err.message)
+          ? t("Admin token sign-in is retired. Use your administrator account.")
+          : err instanceof ApiError && err.status === 401
           ? loginMode === "password"
             ? t("Invalid email or password.")
             : t("Invalid admin token.")
-          : signInSuspended(err)
-            ? t("This account is suspended.")
-            : err?.message ?? String(err);
+          : err?.message ?? String(err);
       setError(message);
       setAuthenticated(false);
     } finally {
@@ -1029,6 +1051,14 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
       await api("auth/logout", { method: "POST" });
     } catch {
       // Treat logout as local even if the session is already gone.
+    }
+    // The policy can change during a session: creating the first admin account
+    // retires the token form, and the login page must say so right away.
+    try {
+      const status = await api("session");
+      if (status?.tokenLogin) setTokenLogin(status.tokenLogin);
+    } catch {
+      // Keep the last known policy when the status cannot be refreshed.
     }
     applySession(null);
     setAuthenticated(false);
@@ -1162,6 +1192,7 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
       try {
         setError("");
         const session = await api("session");
+        if (session?.tokenLogin) setTokenLogin(session.tokenLogin);
         if (!session?.authenticated) {
           adapter.onAuthenticationRequired?.();
           setAuthenticated(false);
@@ -1599,26 +1630,33 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
             <span className="eyebrow">{t("Your workspace")}</span>
             <p className="muted">{t("Sign in to manage your providers, keys and request activity.")}</p>
           </div>
-          <div className="inline" style={{ gap: 8 }} role="tablist" aria-label={t("Sign-in method")}>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={loginMode === "password"}
-              className={loginMode === "password" ? "btn" : "btn secondary"}
-              onClick={() => { setLoginMode("password"); setError(""); }}
-            >
-              {t("Email & password")}
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={loginMode === "token"}
-              className={loginMode === "token" ? "btn" : "btn secondary"}
-              onClick={() => { setLoginMode("token"); setError(""); }}
-            >
-              {t("Admin token")}
-            </button>
-          </div>
+          {tokenLogin?.enabled !== false && (
+            <div className="inline" style={{ gap: 8 }} role="tablist" aria-label={t("Sign-in method")}>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={loginMode === "password"}
+                className={loginMode === "password" ? "btn" : "btn secondary"}
+                onClick={() => { setLoginMode("password"); setError(""); }}
+              >
+                {t("Email & password")}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={loginMode === "token"}
+                className={loginMode === "token" ? "btn" : "btn secondary"}
+                onClick={() => { setLoginMode("token"); setError(""); }}
+              >
+                {t("Admin token")}
+              </button>
+            </div>
+          )}
+          {tokenLogin?.enabled === false && (
+            <p className="muted auth-token-retired">
+              {t("Admin token sign-in is retired because an administrator account can sign in. Use your email and password.")}
+            </p>
+          )}
           {loginMode === "password" ? (
             <>
               <label className="control-field">
@@ -1973,7 +2011,7 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
           </section>
         )}
 
-        {tab === "overview" && (canManage || allowedPages?.includes("overview")) && (!capabilities.teamHome || teamWorkspace.state !== "team") && (
+        {tab === "overview" && (canManage || !allowedPages || allowedPages.includes("overview")) && (!capabilities.teamHome || teamWorkspace.state !== "team") && (
           <OverviewTab
             stats={stats}
             usageStats={usageStats}
@@ -1988,6 +2026,8 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
             }}
             hostApplication={hostApplication}
             onHarnessesChanged={loadBase}
+            member={isMember}
+            apiKeyCount={proxyApiKeys.length}
           />
         )}
 
@@ -2085,6 +2125,7 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
           <UsersTab api={api} />
         )}
         {tab === "payments" && canManage && <PaymentsPanel api={api} />}
+        {tab === "notifications" && canManage && <EmailTab api={api} />}
 
         {tab === "tracing" && (
           <TracingTab

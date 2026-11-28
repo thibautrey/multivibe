@@ -34,6 +34,9 @@ services:
       - SMTP_PASSWORD=${SMTP_PASSWORD:-}
       - "SMTP_FROM=${SMTP_FROM:-MultiVibe <no-reply@multivibe.cloud>}"
       - SMTP_REPLY_TO=${SMTP_REPLY_TO:-}
+      # Dashboard-managed provider (Google Workspace) and its OAuth redirect URI.
+      - MULTIVIBE_PUBLIC_URL=${MULTIVIBE_PUBLIC_URL:-}
+      - NOTIFICATION_CREDENTIALS_PATH=${NOTIFICATION_CREDENTIALS_PATH:-/data/notification-credentials.json}
       - STORE_PATH=/data/accounts.json
       - MODULES_PATH=/data/modules
       - OAUTH_STATE_PATH=/data/oauth-state.json

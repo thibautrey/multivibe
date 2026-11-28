@@ -43,6 +43,7 @@ export type StubBroker = {
   instanceId: string;
   payments: Map<string, StubPayment>;
   events: StubEvent[];
+  onboarding: Array<{ returnUrl?: string; refreshUrl?: string; email?: string }>;
   failEvents: boolean;
   failCheckout: boolean;
   close: () => Promise<void>;
@@ -89,6 +90,7 @@ export async function createStubBroker(): Promise<StubBroker> {
     instanceId,
     payments,
     events,
+    onboarding: [],
     failEvents: false,
     failCheckout: false,
     close: async () => {},
@@ -190,10 +192,13 @@ export async function createStubBroker(): Promise<StubBroker> {
     }
     if (method === "POST" && url.pathname === "/v1/connect/onboarding") {
       const input = payload as { returnUrl?: string; refreshUrl?: string; email?: string };
-      if (!input.returnUrl?.startsWith("http://instance.test/")) {
+      // Stripe only accepts an HTTPS redirect in live mode; the broker stores
+      // what the instance sends and the tests assert it.
+      if (input.returnUrl && !input.returnUrl.startsWith("https://")) {
         send(res, 400, { error: "invalid_url" }, secret);
         return;
       }
+      state.onboarding.push(input);
       send(res, 200, {
         url: "https://connect.stripe.test/onboard",
         accountId: "acct_test",

@@ -189,7 +189,10 @@ const catalog: Record<string, string> = {
   "Commission": "Commission",
   "Connect Stripe": "Connecter Stripe",
   "Continue Stripe onboarding": "Continuer l’intégration Stripe",
-  "Create a marketplace ticket, approve it on the marketplace site, then come back to finish the connection.": "Créez un ticket sur la place de marché, approuvez-le sur son site, puis revenez terminer la connexion.",
+  "Activate the marketplace": "Activer la place de marché",
+  "Billing stays off until Stripe is connected. The marketplace keeps {rate} commission per payment.": "La facturation reste désactivée tant que Stripe n’est pas connecté. La place de marché retient {rate} de commission par paiement.",
+  "One click joins this instance to the MultiVibe marketplace. You then connect your own Stripe account to get paid.": "Un clic suffit pour rejoindre la place de marché MultiVibe. Vous connectez ensuite votre propre compte Stripe pour être payé.",
+  "This marketplace requires operator approval. The page asks for its operator token: the MARKETPLACE_OPERATOR_TOKEN value in services/marketplace/.env on the host that runs the marketplace. It is not an instance admin token.": "Cette place de marché exige l’approbation de son opérateur. La page demande son jeton opérateur : la valeur MARKETPLACE_OPERATOR_TOKEN dans services/marketplace/.env sur l’hôte qui exécute la place de marché. Ce n’est pas un jeton d’administration d’instance.",
   "Credit (USD)": "Crédit (USD)",
   "Credit packs saved.": "Packs de crédit enregistrés.",
   "Currency": "Devise",
@@ -242,10 +245,11 @@ const catalog: Record<string, string> = {
   "This instance is disconnected. Members can no longer buy credit.": "Cette instance est déconnectée. Les membres ne peuvent plus acheter de crédit.",
   "This instance is not enrolled": "Cette instance n’est pas enrôlée",
   "This instance is now connected to the marketplace.": "Cette instance est maintenant connectée à la place de marché.",
+  "This instance is now connected. Connect Stripe to start charging members.": "Cette instance est maintenant connectée. Connectez Stripe pour commencer à facturer les membres.",
   "What your Stripe account keeps after the marketplace commission and refunds.": "Ce que votre compte Stripe conserve après la commission de la place de marché et les remboursements.",
   "{count} paid checkouts": "{count} paiements validés",
   "The Stripe onboarding link expired. Start a new one from Connect Stripe.": "Le lien d’intégration Stripe a expiré. Relancez-en un avec « Connecter Stripe ».",
-  "Stripe onboarding finished. Refresh the status to see the new capabilities.": "L’intégration Stripe est terminée. Actualisez le statut pour voir les nouvelles capacités.",
+  "Stripe onboarding finished. Payout capabilities are updating.": "L’intégration Stripe est terminée. Les capacités de versement se mettent à jour.",
   "Add user": "Ajouter un utilisateur",
   "Create the first account with the Add user button. The admin token still works as a fallback.":
     "Créez le premier compte avec le bouton Ajouter un utilisateur. Le jeton d’administration fonctionne toujours comme solution de repli.",
@@ -277,6 +281,28 @@ const catalog: Record<string, string> = {
   "Send the invitation link": "Envoyer le lien d’invitation",
   "This link is single-use: it stops working once {email} sets a password.":
     "Ce lien est à usage unique : il cesse de fonctionner dès que {email} définit un mot de passe.",
+  "Admin token sign-in": "Connexion par jeton d’administration",
+  "Admin token sign-in is retired because an administrator account can sign in. Use your email and password.":
+    "La connexion par jeton d’administration est retirée car un compte administrateur peut se connecter. Utilisez votre adresse e-mail et votre mot de passe.",
+  "Admin token sign-in is retired. Use your administrator account.":
+    "La connexion par jeton d’administration est retirée. Utilisez votre compte administrateur.",
+  "The legacy ADMIN_TOKEN form is a fallback for the first setup. Automatic mode retires it as soon as an administrator account can sign in.":
+    "Le formulaire ADMIN_TOKEN historique sert de secours pour la première installation. Le mode automatique le retire dès qu’un compte administrateur peut se connecter.",
+  "Token sign-in active": "Connexion par jeton active",
+  "Token sign-in retired": "Connexion par jeton retirée",
+  "Automatic": "Automatique",
+  "Always enabled": "Toujours activée",
+  "Admin token sign-in updated.": "Connexion par jeton d’administration mise à jour.",
+  "Retired: an active administrator can sign in with a password or passkey.":
+    "Retirée : un administrateur actif peut se connecter avec un mot de passe ou une clé d’accès.",
+  "Active: no administrator account can sign in yet, so it stays available until one can.":
+    "Active : aucun compte administrateur ne peut encore se connecter, elle reste donc disponible jusqu’à ce que ce soit le cas.",
+  "Forced on. Choose Automatic to retire it once an admin account exists.":
+    "Forcée. Choisissez Automatique pour la retirer dès qu’un compte administrateur existe.",
+  "Disabled by policy. Server integrations that send the x-admin-token header are unaffected.":
+    "Désactivée par la politique. Les intégrations serveur qui envoient l’en-tête x-admin-token ne sont pas affectées.",
+  "MULTIVIBE_ADMIN_TOKEN_LOGIN overrides this setting.":
+    "MULTIVIBE_ADMIN_TOKEN_LOGIN est prioritaire sur ce réglage.",
 };
 
 export default catalog;
