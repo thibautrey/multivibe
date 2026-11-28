@@ -606,6 +606,21 @@ export type UserInvite = {
   expiresAt: number;
 };
 
+/**
+ * Per-member state of the onboarding journey (product-tip emails).
+ *
+ * `sent` is the idempotency record: a step id with the time it was delivered.
+ * The token authenticates the one-click unsubscribe link, so it is persisted
+ * before the send so the link works the moment the message arrives. Only the
+ * journey engine writes this record; the account page only flips `optedOutAt`.
+ */
+export type UserOnboardingEmails = {
+  sent: Record<string, number>;
+  lastSentAt?: number;
+  optedOutAt?: number;
+  token?: string;
+};
+
 export type User = {
   id: string;
   email: string;
@@ -641,6 +656,8 @@ export type User = {
    * the in-process trace observer; this bounded ring keeps a replay idempotent.
    */
   accountedTraceIds?: string[];
+  /** Onboarding product-tip journey state; absent means nothing sent yet. */
+  onboardingEmails?: UserOnboardingEmails;
   createdAt: number;
   updatedAt: number;
   lastLoginAt?: number;
@@ -667,6 +684,8 @@ export type PublicUser = {
   quotaWindows?: PublicUserQuotaWindow[];
   invitePending?: boolean;
   inviteExpiresAt?: number;
+  /** False when the member opted out of onboarding product tips. */
+  productTips: boolean;
 };
 
 export type StoreFile = {

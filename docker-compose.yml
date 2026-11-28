@@ -34,6 +34,8 @@ services:
       - SMTP_PASSWORD=${SMTP_PASSWORD:-}
       - "SMTP_FROM=${SMTP_FROM:-MultiVibe <no-reply@multivibe.cloud>}"
       - SMTP_REPLY_TO=${SMTP_REPLY_TO:-}
+      # Onboarding product-tip journey; enabled unless set to false.
+      - MULTIVIBE_ONBOARDING_EMAILS=${MULTIVIBE_ONBOARDING_EMAILS:-}
       # Dashboard-managed provider (Google Workspace) and its OAuth redirect URI.
       - MULTIVIBE_PUBLIC_URL=${MULTIVIBE_PUBLIC_URL:-}
       # Passkeys bind to the origin the browser sees. Behind a proxy set the

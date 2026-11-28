@@ -758,6 +758,8 @@ export type DashboardUser = {
   quotaWindows?: DashboardUserQuotaWindowState[];
   invitePending?: boolean;
   inviteExpiresAt?: number;
+  /** False when the member opted out of onboarding product tips. */
+  productTips: boolean;
 };
 
 export type DashboardSession = {

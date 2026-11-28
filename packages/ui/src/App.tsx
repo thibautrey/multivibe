@@ -134,6 +134,10 @@ const demo = import.meta.env.DEV && import.meta.env.MODE === "demo";
 const initialTab = tabFromSearch(window.location.search);
 const initialActivityView = activityViewFromSearch(window.location.search);
 const initialTraceUserFilter = new URLSearchParams(window.location.search).get("user") ?? "";
+/** A journey email can land directly on the Providers page with its add dialog. */
+const initialProviderSetup =
+  initialTab === "accounts" &&
+  new URLSearchParams(window.location.search).get("setup") === "provider";
 
 const USAGE_REFRESH_MIN_INTERVAL_MS = 50_000;
 const USAGE_REFRESH_MAX_INTERVAL_MS = 60_000;
@@ -239,7 +243,7 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
     hasCompletedHostOnboarding(localStorage),
   );
   const [modelSetupTarget, setModelSetupTarget] = useState<ModelRoute | undefined>();
-  const [providerSetupRequest, setProviderSetupRequest] = useState(0);
+  const [providerSetupRequest, setProviderSetupRequest] = useState(initialProviderSetup ? 1 : 0);
   const [providerSetupActive, setProviderSetupActive] = useState(false);
   const [traces, setTraces] = useState<Trace[]>([]);
   const [traceStatsLoading, setTraceStatsLoading] = useState(true);
@@ -441,6 +445,16 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
 
   useEffect(() => {
     localStorage.removeItem("adminToken");
+  }, []);
+
+  // The add-provider dialog consumes the deep link once; a later reload must
+  // land on the Providers page without reopening it.
+  useEffect(() => {
+    if (!initialProviderSetup) return;
+    const url = new URL(window.location.href);
+    url.searchParams.delete("setup");
+    window.history.replaceState({}, "", url.toString());
+    setLocationSearch(url.search);
   }, []);
 
   const closeGitHubPromotion = () => {

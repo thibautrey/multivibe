@@ -132,6 +132,10 @@ English subject, an HTML alternative and a plain-text alternative.
 | `credit_added` | `{ amountUsd, balanceUsd?, note?, ctaUrl? }` | `Credit added to your MultiVibe account` |
 | `spend_limit_reached` | `{ limitUsd, spentUsd?, periodLabel?, ctaUrl? }` | `You reached your MultiVibe spend limit` |
 | `test_email` | `{ ctaUrl? }` | `Your MultiVibe email notifications are working` |
+| `onboarding_connect_provider` | `{ ctaUrl?, unsubscribeUrl? }` | `Connect your own AI provider accounts` |
+| `onboarding_create_api_key` | `{ ctaUrl?, unsubscribeUrl? }` | `Create your first MultiVibe API key` |
+| `onboarding_first_request` | `{ ctaUrl?, unsubscribeUrl? }` | `Make your first request through MultiVibe` |
+| `onboarding_explore_features` | `{ ctaUrl?, unsubscribeUrl? }` | `Get more out of MultiVibe` |
 
 Amounts are rendered in USD with `Intl.NumberFormat("en-US", { style:
 "currency", currency: "USD" })`. `ctaUrl` is optional; only absolute `http:` or
@@ -143,6 +147,50 @@ a member's prepaid balance from **Users → Credit**. The call is fire-and-forge
 and its CTA opens the member's dashboard credit tab, using `MULTIVIBE_PUBLIC_URL`
 when configured and the request origin otherwise. Debits and direct quota edits
 send no email.
+
+### Onboarding journey
+
+`src/onboarding/journey.ts` owns a small state machine for product-tip emails.
+A background tick runs at startup and hourly; it never fires a one-off event,
+so a missed tick is caught up on the next run. For every active member it reads:
+
+| State | Source |
+| --- | --- |
+| Account age | `user.createdAt` |
+| Own provider accounts | `Account.ownerId` |
+| Own API keys | `StoredProxyApiKey.ownerId` |
+| Requests | `user.usage.requests` |
+| Opt-out | `user.onboardingEmails.optedOutAt` |
+
+The declarative `ONBOARDING_STEPS` list gates each email by day and by state:
+
+| Step | Day window | Sends when |
+| --- | --- | --- |
+| `connect_provider` | 3–21 | The member owns no provider account |
+| `create_api_key` | 5–21 | The member owns no API key |
+| `first_request` | 7–24 | No request has been recorded |
+| `explore_features` | 14–30 | Requests have started flowing |
+
+Every send is capped at one per member per run and separated by
+`ONBOARDING_MIN_GAP_MS` (two days), so a late sequence catches up over days
+instead of arriving as a burst. The step id is written to
+`onboardingEmails.sent` only after the transport reports `sent`; a failed
+delivery is retried on the next tick. Older accounts outside every window are
+never onboarded, so upgrading an instance does not email the existing base.
+
+Emails carry absolute links to the member's own instance: Providers with the
+add dialog open (`?tab=accounts&setup=provider`), API keys, the quick start and
+Activity. The CTA origin comes from `MULTIVIBE_PUBLIC_URL`; without it the
+template falls back to `MULTIVIBE_CLOUD_API_BASE_URL`.
+
+Delivery is opt-out. The journey stores a random `onboardingEmails.token` before
+the send, and every email footer links to
+`GET /unsubscribe/onboarding?token=…`. That GET only renders a confirmation
+page; a link prefetcher cannot unsubscribe anyone. The `POST` behind its button,
+or the **Product emails** toggle in Account settings, sets `optedOutAt` and
+stops the journey. Transactional account emails are unaffected.
+
+Disable the whole journey with `MULTIVIBE_ONBOARDING_EMAILS=false`.
 
 ### Adding an event
 

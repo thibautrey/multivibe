@@ -62,10 +62,20 @@ function LockIcon() {
   );
 }
 
+function MailIcon() {
+  return (
+    <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+      <rect x="3" y="5" width="18" height="14" rx="2" />
+      <path d="m3.5 6.5 8.5 6 8.5-6" />
+    </svg>
+  );
+}
+
 /**
- * The user's own surface: profile, password and passkeys. Credentials that
- * belong to the instance (providers, keys, members) live elsewhere; this page is
- * limited to what the signed-in person may change about themselves.
+ * The user's own surface: profile, email preferences, password and passkeys.
+ * Credentials that belong to the instance (providers, keys, members) live
+ * elsewhere; this page is limited to what the signed-in person may change about
+ * themselves.
  */
 export function AccountTab({
   api,
@@ -96,6 +106,10 @@ export function AccountTab({
 
   const [passkeyBusy, setPasskeyBusy] = useState(false);
   const [passkeyStatus, setPasskeyStatus] = useState("");
+
+  const [tipsBusy, setTipsBusy] = useState(false);
+  const [tipsError, setTipsError] = useState("");
+  const [tipsStatus, setTipsStatus] = useState("");
 
   // The page receives the session record; keep the draft in sync when the
   // server returns a normalized value (lowercased email, trimmed name) or when
@@ -141,6 +155,27 @@ export function AccountTab({
       );
     } finally {
       setProfileBusy(false);
+    }
+  };
+
+  const saveProductTips = async (enabled: boolean) => {
+    if (!user || readOnly) return;
+    setTipsBusy(true);
+    setTipsError("");
+    setTipsStatus("");
+    try {
+      const result = (await api("auth/account", {
+        method: "PATCH",
+        body: JSON.stringify({ productTips: enabled }),
+      })) as { user: DashboardUser };
+      if (result?.user) onUser(result.user);
+      setTipsStatus(
+        enabled ? t("Product tips are on.") : t("Product tips are off."),
+      );
+    } catch {
+      setTipsError(t("Your email preferences could not be saved."));
+    } finally {
+      setTipsBusy(false);
     }
   };
 
@@ -314,6 +349,28 @@ export function AccountTab({
                 </button>
               </div>
             </form>
+          </section>
+
+          <section className="panel" aria-labelledby="account-emails-title">
+            <div className="section-split-header">
+              <div>
+                <h2 id="account-emails-title" className="account-section-title"><MailIcon /> {t("Product emails")}</h2>
+                <p className="muted">
+                  {t("Occasional tips that help you discover providers, API keys and features. Account, security and billing emails are always sent.")}
+                </p>
+              </div>
+            </div>
+            <label className="inline">
+              <input
+                type="checkbox"
+                checked={user.productTips !== false}
+                disabled={tipsBusy || readOnly}
+                onChange={(event) => void saveProductTips(event.target.checked)}
+              />
+              <span>{t("Send me product tips and onboarding guidance")}</span>
+            </label>
+            {tipsError && <div className="error" role="alert">{tipsError}</div>}
+            {tipsStatus && <div className="notice" role="status">{tipsStatus}</div>}
           </section>
 
           <section className="panel" aria-labelledby="account-password-title">

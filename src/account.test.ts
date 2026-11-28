@@ -102,3 +102,35 @@ test("an unchanged profile is a no-op and never re-hashes anything", async (t) =
   const after = await store.findUser(user.id);
   assert.deepEqual(after, before);
 });
+
+test("product tips can be turned off and on without losing journey history", async (t) => {
+  const { store, user } = await makeStore(t);
+  await store.patchUser(user.id, {
+    onboardingEmails: {
+      sent: { connect_provider: NOW - 1_000 },
+      lastSentAt: NOW - 1_000,
+      token: "unsubscribe-token-value",
+    },
+  });
+
+  const off = await updateOwnAccount(store, user.id, { productTips: false });
+  assert.equal(off.ok, true);
+  if (!off.ok) return;
+  assert.ok(off.user.onboardingEmails?.optedOutAt);
+  assert.equal(off.user.onboardingEmails?.sent.connect_provider, NOW - 1_000);
+  assert.equal(off.user.onboardingEmails?.token, "unsubscribe-token-value");
+
+  const on = await updateOwnAccount(store, user.id, { productTips: true });
+  assert.equal(on.ok, true);
+  if (!on.ok) return;
+  assert.equal(on.user.onboardingEmails?.optedOutAt, undefined);
+  assert.equal(on.user.onboardingEmails?.token, "unsubscribe-token-value");
+});
+
+test("product tips reject a value that is not a boolean", async (t) => {
+  const { store, user } = await makeStore(t);
+  assert.deepEqual(
+    await updateOwnAccount(store, user.id, { productTips: "yes" }),
+    { ok: false, status: 400, error: "invalid_product_tips" },
+  );
+});

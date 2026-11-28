@@ -195,6 +195,14 @@ see [`docs/notifications/email.md`](./docs/notifications/email.md) and
 [`.env.example`](./.env.example) for the full configuration, event API and
 security notes. A disabled or incomplete configuration is a silent no-op.
 
+With email configured, new members also receive a short onboarding journey that
+reads their account state: connect a provider account after three days without
+one, create an API key, make a first request, then discover Activity and model
+aliases once traffic flows. It sends at most one tip per member every two days,
+stops after 30 days, and every email carries a one-click unsubscribe link.
+Members can turn tips off in **Account settings → Product emails**; operators
+can disable the whole journey with `MULTIVIBE_ONBOARDING_EMAILS=false`.
+
 </details>
 
 ### Find your way
