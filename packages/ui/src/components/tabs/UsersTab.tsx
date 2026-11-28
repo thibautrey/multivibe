@@ -21,6 +21,8 @@ type Api = (path: string, init?: RequestInit) => Promise<any>;
 type Props = {
   api: Api;
   readOnly?: boolean;
+  /** Reload the dashboard identity after the token session becomes a user. */
+  onSession?: () => void | Promise<void>;
 };
 
 type QuotaDraft = {
@@ -183,6 +185,8 @@ function errorMessage(error: unknown): string {
       cannot_delete_self: t("You cannot delete your own account."),
       cannot_suspend_self: t("You cannot suspend your own account."),
       not_found: t("That user no longer exists."),
+      admin_account_exists: t("An administrator account already exists."),
+      session_already_linked: t("This session is already linked to a user account."),
     };
     return map[String((error as any).code ?? error.message)] ?? error.message;
   }
@@ -319,7 +323,7 @@ function ModelAccessPicker({
   );
 }
 
-export function UsersTab({ api, readOnly = false }: Props) {
+export function UsersTab({ api, readOnly = false, onSession }: Props) {
   const tr = useT();
   const [users, setUsers] = useState<DashboardUser[]>([]);
   const [tokenLogin, setTokenLogin] = useState<{
@@ -328,6 +332,7 @@ export function UsersTab({ api, readOnly = false }: Props) {
     reason: "explicit_enabled" | "explicit_disabled" | "no_admin_account" | "admin_account";
   } | null>(null);
   const [tokenMode, setTokenMode] = useState<"auto" | "enabled" | "disabled">("auto");
+  const [claimDraft, setClaimDraft] = useState({ email: "", name: "", password: "", confirm: "" });
   const [catalog, setCatalog] = useState<ExposedModel[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -523,6 +528,34 @@ export function UsersTab({ api, readOnly = false }: Props) {
       });
       setNotice(tr("Admin token sign-in updated."));
       await refresh();
+    });
+  };
+
+  const claimAdmin = (event: React.FormEvent) => {
+    event.preventDefault();
+    setError("");
+    setNotice("");
+    if (claimDraft.password !== claimDraft.confirm) {
+      setError(tr("The passwords do not match."));
+      return;
+    }
+    void run(async () => {
+      const result = await api("users/claim", {
+        method: "POST",
+        body: JSON.stringify({
+          email: claimDraft.email,
+          name: claimDraft.name || undefined,
+          password: claimDraft.password,
+        }),
+      });
+      setClaimDraft({ email: "", name: "", password: "", confirm: "" });
+      if (result?.adminTokenLogin) {
+        setTokenLogin(result.adminTokenLogin);
+        setTokenMode(result.adminTokenLogin.mode);
+      }
+      setNotice(tr("Administrator account created. You are now signed in with your email."));
+      await refresh();
+      await onSession?.();
     });
   };
 
@@ -797,6 +830,72 @@ export function UsersTab({ api, readOnly = false }: Props) {
             </span>
           )}
         </div>
+        {tokenLogin?.reason === "no_admin_account" && !readOnly && (
+          <div className="claim-admin">
+            <div>
+              <h3>{tr("Use your own email and password")}</h3>
+              <p className="muted">
+                {tr("Create your administrator account to replace the ADMIN_TOKEN form. Every account, key, model, setting and trace on this instance stays in place. You will be signed in with this account, and the token remains available as a fallback.")}
+              </p>
+            </div>
+            <form onSubmit={claimAdmin}>
+              <div className="form-grid">
+                <label className="control-field">
+                  <span className="control-label">{tr("Email")}</span>
+                  <input
+                    type="email"
+                    required
+                    autoComplete="email"
+                    value={claimDraft.email}
+                    disabled={busy}
+                    onChange={(event) => setClaimDraft((current) => ({ ...current, email: event.target.value }))}
+                  />
+                </label>
+                <label className="control-field">
+                  <span className="control-label">{tr("Name")}</span>
+                  <input
+                    autoComplete="name"
+                    value={claimDraft.name}
+                    disabled={busy}
+                    onChange={(event) => setClaimDraft((current) => ({ ...current, name: event.target.value }))}
+                  />
+                </label>
+                <label className="control-field">
+                  <span className="control-label">{tr("Password")}</span>
+                  <input
+                    type="password"
+                    required
+                    minLength={8}
+                    autoComplete="new-password"
+                    value={claimDraft.password}
+                    disabled={busy}
+                    onChange={(event) => setClaimDraft((current) => ({ ...current, password: event.target.value }))}
+                  />
+                </label>
+                <label className="control-field">
+                  <span className="control-label">{tr("Confirm password")}</span>
+                  <input
+                    type="password"
+                    required
+                    minLength={8}
+                    autoComplete="new-password"
+                    value={claimDraft.confirm}
+                    disabled={busy}
+                    onChange={(event) => setClaimDraft((current) => ({ ...current, confirm: event.target.value }))}
+                  />
+                </label>
+              </div>
+              <div className="inline claim-admin-actions">
+                <button className="btn primary" type="submit" disabled={busy}>
+                  {busy ? tr("Creating…") : tr("Create my administrator account")}
+                </button>
+                <span className="field-help">
+                  {tr("At least 8 characters. The token form is retired automatically once this account can sign in.")}
+                </span>
+              </div>
+            </form>
+          </div>
+        )}
         <div className="form-grid">
           <label className="control-field">
             <span className="control-label">{tr("Policy")}</span>

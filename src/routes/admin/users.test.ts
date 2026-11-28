@@ -9,26 +9,48 @@ import { AccountStore } from "../../store.js";
 import type { NotificationEvent } from "../../notifications/types.js";
 import { createAdminUsersRouter, type AdminUserNotifier } from "./users.js";
 
+type TestAuth = { role: "admin"; via: "token" } | { role: "admin" | "member"; via: "session"; userId: string };
+
 async function withUsersServer(
-  run: (baseUrl: string, store: AccountStore) => Promise<void>,
-  options: { notifyUser?: AdminUserNotifier; publicBaseUrl?: string } = {},
+  run: (
+    baseUrl: string,
+    store: AccountStore,
+    sessions: Array<{ userId: string; role: string }>,
+  ) => Promise<void>,
+  options: {
+    notifyUser?: AdminUserNotifier;
+    publicBaseUrl?: string;
+    /** Identity the dashboard guard would attach; defaults to a token session. */
+    auth?: TestAuth;
+  } = {},
 ) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "multivibe-users-routes-"));
   const store = new AccountStore(path.join(root, "accounts.json"));
   await store.init();
+  const sessions: Array<{ userId: string; role: string }> = [];
+  const { auth, ...routerOptions } = options;
   const app = express();
   app.use(express.json());
   // The dashboard guard normally attaches this identity.
   app.use((req, _res, next) => {
-    req.auth = { role: "admin", via: "token" };
+    req.auth = auth ?? { role: "admin", via: "token" };
     next();
   });
-  app.use("/admin/users", createAdminUsersRouter({ store, ...options }));
+  app.use(
+    "/admin/users",
+    createAdminUsersRouter({
+      store,
+      ...routerOptions,
+      startSession: (_req, _res, user) => {
+        sessions.push({ userId: user.id, role: user.role });
+      },
+    }),
+  );
   const server = app.listen(0, "127.0.0.1");
   await new Promise<void>((resolve) => server.once("listening", resolve));
   const address = server.address() as AddressInfo;
   try {
-    await run(`http://127.0.0.1:${address.port}`, store);
+    await run(`http://127.0.0.1:${address.port}`, store, sessions);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     await fs.rm(root, { recursive: true, force: true });
@@ -378,4 +400,124 @@ test("a configured public URL is used for the credit email link", async () => {
     },
     { notifyUser, publicBaseUrl: "https://dash.example.test/" },
   );
+});
+
+test("a token session can claim an administrator account without touching the rest of the instance", async () => {
+  await withUsersServer(async (baseUrl, store, sessions) => {
+    // Existing instance state: a member account and settings that must survive.
+    await store.addUser({
+      id: "usr_member",
+      email: "member@example.com",
+      role: "member",
+      status: "active",
+      quota: { period: "month" },
+      usage: { periodStart: undefined, requests: 4, tokens: 120, costUsd: 0.02 },
+      walletUsd: 7,
+      createdAt: 1,
+      updatedAt: 1,
+    });
+    await store.patchSettings({ voiceLocalModel: "llama3" });
+
+    const claimed = await json(
+      await fetch(`${baseUrl}/admin/users/claim`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          email: "Owner@Example.com",
+          name: "Owner",
+          password: "longenough",
+        }),
+      }),
+    );
+    assert.equal(claimed.status, 201);
+    assert.equal(claimed.body.user.email, "owner@example.com");
+    assert.equal(claimed.body.user.role, "admin");
+    assert.equal(claimed.body.user.password, undefined, "the password hash never leaves the server");
+    // Creating the account retires the token form under the automatic policy.
+    assert.deepEqual(claimed.body.adminTokenLogin, {
+      enabled: false,
+      mode: "auto",
+      reason: "admin_account",
+    });
+    assert.equal(sessions.length, 1, "the claim signs the operator in");
+    assert.equal(sessions[0].userId, claimed.body.user.id);
+    assert.equal(sessions[0].role, "admin");
+
+    const member = await store.findUser("usr_member");
+    assert.equal(member?.walletUsd, 7, "member balances are untouched");
+    assert.equal((await store.getSettings()).voiceLocalModel, "llama3");
+
+    // A second claim is refused: the replacement credential now exists.
+    const second = await json(
+      await fetch(`${baseUrl}/admin/users/claim`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ email: "other@example.com", password: "longenough" }),
+      }),
+    );
+    assert.equal(second.status, 409);
+    assert.equal(second.body.error, "admin_account_exists");
+    assert.equal(sessions.length, 1);
+  });
+});
+
+test("claiming refuses an already linked session and invalid credentials", async () => {
+  await withUsersServer(
+    async (baseUrl, store, sessions) => {
+      const linked = await json(
+        await fetch(`${baseUrl}/admin/users/claim`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ email: "owner@example.com", password: "longenough" }),
+        }),
+      );
+      assert.equal(linked.status, 409);
+      assert.equal(linked.body.error, "session_already_linked");
+      assert.equal(sessions.length, 0);
+    },
+    { auth: { role: "admin", via: "session", userId: "usr_existing" } },
+  );
+
+  await withUsersServer(async (baseUrl, store) => {
+    const weak = await json(
+      await fetch(`${baseUrl}/admin/users/claim`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ email: "owner@example.com", password: "short" }),
+      }),
+    );
+    assert.equal(weak.status, 400);
+    assert.equal(weak.body.error, "weak_password");
+
+    const invalid = await json(
+      await fetch(`${baseUrl}/admin/users/claim`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ email: "not-an-email", password: "longenough" }),
+      }),
+    );
+    assert.equal(invalid.status, 400);
+    assert.equal(invalid.body.error, "invalid_email");
+
+    await store.addUser({
+      id: "usr_taken",
+      email: "taken@example.com",
+      role: "member",
+      status: "active",
+      quota: { period: "month" },
+      usage: { periodStart: undefined, requests: 0, tokens: 0, costUsd: 0 },
+      createdAt: 1,
+      updatedAt: 1,
+    });
+    const taken = await json(
+      await fetch(`${baseUrl}/admin/users/claim`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ email: "taken@example.com", password: "longenough" }),
+      }),
+    );
+    assert.equal(taken.status, 409);
+    assert.equal(taken.body.error, "email_in_use");
+    assert.equal((await store.getCachedUsers()).filter((user) => user.role === "admin").length, 0);
+  });
 });
