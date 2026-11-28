@@ -20,7 +20,6 @@ DEPLOY.local.md
 # Claude Code local settings
 .claude/
 assets/brand/.DS_Store
-native/ios/.DS_Store
 artifacts/local-macos/*.dmg
 # Locally built installers are hundreds of megabytes and belong on a release, not
 # in the tree. `git add -A` silently swept one in and GitHub rejected the push.

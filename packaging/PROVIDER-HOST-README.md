@@ -1,10 +1,11 @@
 # MultiVibe Host
 
-MultiVibe Host connects your AI provider accounts through an API proxy, chat,
-and account dashboard. The bundle contains the Core application, pinned Node.js,
+MultiVibe Host connects your AI provider accounts through an API proxy and
+account dashboard. The bundle contains the Core application, pinned Node.js,
 platform launchers, the updater, and the Security module. macOS also includes
-its native interface and Chromium browser panel. No local inference engine,
-model weights, GPU driver, or system Node.js installation is required.
+the status-bar menu and its account overview; there is no separate chat client.
+No local inference engine, model weights, GPU driver, or system Node.js
+installation is required.
 
 ## Verify a release
 
@@ -111,5 +112,5 @@ start their engines or download replacements.
 
 ## Licenses
 
-MultiVibe Core uses Apache-2.0; see `LICENSE` and `NOTICE`. Bundled Node.js,
-Chromium, and application dependencies retain their own upstream licenses.
+MultiVibe Core uses Apache-2.0; see `LICENSE` and `NOTICE`. Bundled Node.js and application dependencies retain their own upstream
+licenses.

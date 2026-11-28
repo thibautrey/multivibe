@@ -1,6 +1,6 @@
 # Voice through an account-owned instance
 
-iOS uses the selected remote chat's machine for voice. The account token goes to
+A paired client uses the selected remote chat's machine for voice. The account token goes to
 the fixed MultiVibe HTTPS/WSS origin, and the existing device credential remains
 in device-only Keychain. Cloud verifies account ownership and the registered
 machine; the companion rereads the Host's pairing file, including renewal grace,
@@ -30,7 +30,7 @@ LaunchAgent. Stopping or updating that LaunchAgent does not signal MultiVibe
 Host or oMLX. The LaunchAgent retries while either dependency is unavailable.
 
 The capability response separates transcription models, synthesis models and
-their compatible voices. iOS presents these choices before the first voice
+their compatible voices. The client presents these choices before the first voice
 session for each account and instance, then keeps the same configuration
 available from the voice settings menu. Selecting a voice also selects its
 advertised synthesis model; the Host still validates the voice against its live
@@ -44,7 +44,7 @@ four per relay process. Loss of either connection closes the media session;
 user requests are never replayed. The initial deployment uses one replica because
 its live connections are held in memory.
 
-Audio and draft transcripts are transient. The existing iOS ledger persists final
+Audio and draft transcripts are transient. The client ledger persists final
 user text and completed, played assistant text into the originating remote chat,
 with stable IDs. Cancelled speech is excluded. Cloud does not store the text in a
 voice-history service. The relay can observe transient audio, as with existing

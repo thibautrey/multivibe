@@ -4,7 +4,6 @@ final class HostPopoverController: NSViewController {
     var selectQuotaProvider: ((String?) -> Void)?
     var pinnedQuotaProvider: String?
     var openDashboard: (() -> Void)?
-    var openAssistant: (() -> Void)?
     var checkForUpdates: (() -> Void)?
     var installUpdate: (() -> Void)?
     var setStartAtLogin: ((Bool) -> Void)?
@@ -231,7 +230,6 @@ final class HostPopoverController: NSViewController {
         selectQuotaProvider?(id?.isEmpty == false ? id : nil)
     }
 
-    @objc func didOpenAssistant() { openAssistant?() }
     @objc func didOpenDashboard() { openDashboard?() }
     @objc func didCheckForUpdates() { checkForUpdates?() }
     @objc func didInstallUpdate() { installUpdate?() }

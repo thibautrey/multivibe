@@ -1,7 +1,6 @@
 import AppKit
 import Darwin
 import Foundation
-import UserNotifications
 
 let configuredHostPort: Int = {
     let configured = ProcessInfo.processInfo.environment["MULTIVIBE_HOST_PORT"] ?? "1455"
@@ -29,16 +28,12 @@ final class MultiVibeMenuBarApp: NSObject, NSApplicationDelegate, NSPopoverDeleg
     let popoverController = HostPopoverController()
     let notificationPopover = NSPopover()
     let notificationPopup = NotificationPopup()
-    var assistantWindows: [HostAssistantWindow] = []
     var refreshTimer: Timer?
     var quotaTimer: Timer?
     var quotaSelection = QuotaSelection(pin: UserDefaults.standard.string(forKey: "quotaProviderPin"))
     var providerActivity: ProviderActivity?
     var pollingActivity = false
     var quotaTicks = 0
-    var pairingWindow: NSWindow?
-    var pollingPairing = false
-    var announcedPairings = Set<String>()
 
     var signalSources: [DispatchSourceSignal] = []
     var ownedService: Process?
@@ -68,26 +63,17 @@ final class MultiVibeMenuBarApp: NSObject, NSApplicationDelegate, NSPopoverDeleg
 
     static func main() {
         let app = NSApplication.shared
-        // Info.plist selects MVCEFApplication. Instantiate that principal class
-        // before CEF initialization so Chromium receives the macOS event hooks.
-        _ = ChromiumRuntime.start()
         let delegate = MultiVibeMenuBarApp()
         app.delegate = delegate
-        app.setActivationPolicy(.regular)
+        // Menu-bar-only: no Dock icon and no chat window.
+        app.setActivationPolicy(.accessory)
         app.run()
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         didFinishLaunching = true
-        UNUserNotificationCenter.current().delegate = self
         configureStatusItem()
-        configureAssistantIntegration()
         configurePopover()
-        // Login launches keep the Host in the background; explicit launches open the chat.
-        let launchedAtLogin = NSAppleEventManager.shared().currentAppleEvent?.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem
-        if !launchedAtLogin && !isMenuPreview {
-            Task { @MainActor in self.showAssistant() }
-        }
         popoverController.selectQuotaProvider = { [weak self] id in
             guard let self else { return }
             self.quotaSelection.pin = id
@@ -98,7 +84,7 @@ final class MultiVibeMenuBarApp: NSObject, NSApplicationDelegate, NSPopoverDeleg
             guard let self else { return }
             self.renderQuota()
             self.quotaTicks += 1
-            if self.quotaTicks % 2 == 0 { self.pollProviderActivity(); self.pollInstancePairing() }
+            if self.quotaTicks % 2 == 0 { self.pollProviderActivity() }
         }
         RunLoop.main.add(quotaTimer!, forMode: .common)
         configureTerminationSignals()
@@ -114,8 +100,6 @@ final class MultiVibeMenuBarApp: NSObject, NSApplicationDelegate, NSPopoverDeleg
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        assistantWindows.forEach { $0.store.stop(); $0.store.computer.browser.close() }
-        ChromiumRuntime.stop()
         refreshTimer?.invalidate()
         quotaTimer?.invalidate()
         notificationCloseWorkItem?.cancel()
@@ -147,10 +131,6 @@ final class MultiVibeMenuBarApp: NSObject, NSApplicationDelegate, NSPopoverDeleg
         popover.contentSize = NSSize(width: MenuBarLayoutMetrics.width, height: MenuBarLayoutMetrics.height)
         popover.contentViewController = popoverController
         popover.delegate = self
-        popoverController.openAssistant = { [weak self] in
-            self?.popover.performClose(nil)
-            Task { @MainActor [weak self] in self?.showAssistant() }
-        }
         popoverController.openDashboard = { [weak self] in
             self?.openDashboard()
         }

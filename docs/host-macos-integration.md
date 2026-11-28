@@ -1,62 +1,41 @@
 # MultiVibe Host on macOS
 
-MultiVibe Host exposes its configured models through native App Intents on macOS
-13 and later. This makes Host actions available to Siri and Shortcuts; it does not
-replace Siri's language model or register MultiVibe as an Apple model provider.
+MultiVibe Host installs a status-bar application and a background local
+gateway. The application is menu-bar-only: it has no chat window, embedded
+browser, App Intents, Services action or share extension.
 
-## Entry points
+## Menu bar
 
-- **Ask…** in the menu-bar popover opens a native question window. Select a
-  model, enter text, and send. Responses can be selected or copied. Cancel stops
-  the client request; a provider may already have incurred usage.
-- **Ask MultiVibe** in Shortcuts accepts a question and a model and returns
-  its text, with a Siri dialog. The model picker queries the live Host catalog.
-- **Set the default MultiVibe model** saves a model for the native window
-  and the Shortcuts model parameter's default suggestion.
-- **List MultiVibe models** returns model entities for further actions.
-- **Open a MultiVibe request** prepares editable text without sending it.
-- **Query a text file with MultiVibe** accepts a UTF-8 file, question and
-  model, and returns a response. Input is limited to 32,000 characters including
-  the question (128 KB maximum file data).
-- **Services → Ask MultiVibe** prepares text selected in an application
-  supporting macOS text services. Keyboard shortcuts for Services can be assigned
-  in macOS Keyboard settings.
-- **Share → MultiVibe** prepares shared text or web addresses in the Host. Enable
-  the share extension in macOS extension settings if it is not visible. Web
-  addresses are supplied as text, not automatically fetched.
-- Opening Host from Finder or Spotlight again opens the native question window.
-  `multivibe://ask` opens an empty window; `multivibe://compose#…` prepares a
-  percent-encoded text fragment. External links never send a model request.
+The status item shows the provider used most recently and its remaining
+capacity: quota windows for a subscription provider, or the remaining prepaid
+credit for pay-as-you-go. Clicking it opens a popover with:
 
-## Privacy and execution
+- Host status and the current version.
+- The provider and account overview, including quota windows, balances, reset
+  times and health. Account tokens never cross into the interface process.
+- Optional earnings and extension widgets.
+- Update state, and explicit check/install actions.
+- Launch-at-login, **Open Dashboard**, and **Quit**.
 
-Only explicit Send or the **Ask** / file interrogation actions execute
-inference. Input may reach the selected model's remote provider. Services and
-sharing prepare drafts for review. The share extension is sandboxed and has no
-network or Host credential access. Drafts and replies are held in memory, not
-indexed or written into conversation history by this integration.
+The popover is the only application window. Launching the app again leaves it in
+the status bar; it does not open a separate chat surface. `LSUIElement` is set,
+so the app has no Dock icon.
 
-The native Host reads its existing proxy credential and uses authenticated
-loopback `/v1/models` and `/v1/chat/completions` calls. It follows the Host's actual
-port, including its fallback port, rejects HTTP redirects, and uses an ephemeral
-session. Credentials never enter Shortcut parameters or outputs. A missing saved
-model produces an error rather than silently routing to a different model.
+## Dashboard
 
-App Intents foreground the Host and inference actions require local device
-authentication. Explicit invocation can start the service even with launch at
-login disabled. Discovery may require the Host to be started first. Model replies
-are returned to Shortcuts; subsequent actions control where that text goes.
+**Open Dashboard** asks the Host for a one-time `desktop-session` link and opens
+the local web dashboard in the default browser. The dashboard owns chat,
+history, providers and settings; the menu-bar app only reports status and
+controls the Host lifecycle.
 
 ## Packaging and verification
 
-`scripts/provider-host/build-macos-native.mjs` compiles the native executable,
-extracts `Metadata.appintents` from Swift constant values, and builds the nested
-share extension. Release packaging signs the extension with its sandbox
-entitlement before sealing the Host app. The share extension inherits the Host's
-version and build number.
+`scripts/provider-host/build-macos-native.mjs` compiles the remaining
+`packaging/macos/*.swift` sources into the `MultiVibe Host` executable with
+`swiftc`; no Chromium, face-recognition or App Intents resources are built.
 
-`node --test scripts/provider-host/macos-assistant-client.test.mjs` executes the
-real Swift HTTP client against an authenticated loopback fixture, covering model
-listing, input limits, stale models, response decoding, HTTP errors, redirect
-rejection and cancellation. This does not establish Siri recognition, extension
-visibility or a provider's live answer; those require installed-app acceptance.
+The release packager signs, in order, the bundled Node binary check, updater,
+Host launcher, Rust edge and the outer application bundle, then verifies the
+sealed app. `scripts/provider-host/macos-menu-popover.test.mjs` compiles the
+popover sources with a layout harness; `npm run test:provider-host` runs the
+menu, updater, archive and packaging checks.

@@ -754,8 +754,6 @@ async function validateNativeFiles(root, manifest) {
   const prefix = mac ? "MultiVibe Host.app/Contents/" : "";
   const explicit = mac ? [
     `${prefix}Frameworks/node`, `${prefix}Helpers/multivibe-host-updater`,
-    `${prefix}Frameworks/Chromium Embedded Framework.framework/Chromium Embedded Framework`,
-    `${prefix}Frameworks/MultiVibe Chromium Helper.app/Contents/MacOS/MultiVibe Chromium Helper`,
     `${prefix}Helpers/multivibe-v1-edge`,
     `${prefix}MacOS/multivibe-host`,
     `${prefix}MacOS/MultiVibe Host`,
@@ -850,9 +848,6 @@ async function validateTree(root, options, archiveInspection) {
     `${macPrefix}/Helpers/multivibe-host-updater`, `${macPrefix}/Helpers/multivibe-v1-edge`,
     `${macPrefix}/Resources/app/bin/multivibe-hermes-bridge`,
     `${macPrefix}/Resources/MultiVibeMenuBarTemplate.png`, `${macPrefix}/Resources/MultiVibe.icns`,
-    `${macPrefix}/Frameworks/Chromium Embedded Framework.framework/Chromium Embedded Framework`,
-    `${macPrefix}/Frameworks/MultiVibe Chromium Helper.app/Contents/MacOS/MultiVibe Chromium Helper`,
-    `${macPrefix}/Resources/ChromiumEmbeddedFramework-LICENSE.txt`,
     `${macPrefix}/Resources/app/dist/server.js`, `${macPrefix}/Resources/app/dist/instrument.js`,
     `${macPrefix}/Resources/app/modules/security/multivibe.module.json`,
     `${macPrefix}/Resources/app/modules/security/dist/index.js`,
@@ -1000,11 +995,9 @@ async function validateMacDiskImage(diskImage, work, options) {
       path.join(application, "Contents", "Info.plist")], { capture: true, captureLimit: 4096 });
     const minimumSystemVersion = await command("plutil", ["-extract", "LSMinimumSystemVersion", "raw", "-o", "-",
       path.join(application, "Contents", "Info.plist")], { capture: true, captureLimit: 4096 });
-    const workerHandoffScheme = await command("plutil", ["-extract", "CFBundleURLTypes.0.CFBundleURLSchemes.0", "raw", "-o", "-",
-      path.join(application, "Contents", "Info.plist")], { capture: true, captureLimit: 4096 });
     if (plistVersion !== metadata.version || bundleIdentifier !== "cloud.multivibe.host" ||
-      bundleExecutable !== "MultiVibe Host" || bundleIcon !== "MultiVibe.icns" || menuBarOnly !== "false" ||
-      minimumSystemVersion !== "13.0" || workerHandoffScheme !== "multivibe") {
+      bundleExecutable !== "MultiVibe Host" || bundleIcon !== "MultiVibe.icns" || menuBarOnly !== "true" ||
+      minimumSystemVersion !== "13.0") {
       throw new Error("provider-host disk image application identity is invalid");
     }
     if (metadata.macOSSignature !== "unsigned-development") {
