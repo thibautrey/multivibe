@@ -108,6 +108,7 @@ export default {
   "Onboarding · API key": "Démarrage · clé API",
   "Onboarding · first request": "Démarrage · première requête",
   "Onboarding · features": "Démarrage · fonctionnalités",
+  "Member invitation": "Invitation de membre",
   "Notifications are disabled.": "Les notifications sont désactivées.",
   "Configuration is incomplete.": "La configuration est incomplète.",
   "No valid address.": "Aucune adresse valide.",

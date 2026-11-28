@@ -521,3 +521,97 @@ test("claiming refuses an already linked session and invalid credentials", async
     assert.equal((await store.getCachedUsers()).filter((user) => user.role === "admin").length, 0);
   });
 });
+
+test("creating an invited member sends the invitation email and keeps the link", async () => {
+  const events: Array<{ userId: string; event: NotificationEvent }> = [];
+  const notifyUser: AdminUserNotifier = async (_store, userId, event) => {
+    events.push({ userId, event });
+    return { status: "sent", type: event.type, to: "invitee@example.com" };
+  };
+  await withUsersServer(
+    async (baseUrl, store) => {
+      const created = await json(
+        await fetch(`${baseUrl}/admin/users`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ email: "invitee@example.com", role: "member" }),
+        }),
+      );
+      assert.equal(created.status, 201);
+      assert.equal(created.body.inviteEmail.status, "sent");
+      assert.match(created.body.invitePath, /^\/\?invite=/);
+      assert.equal(events.length, 1);
+      const sent = events[0].event;
+      assert.equal(sent.type, "member_invite");
+      if (sent.type !== "member_invite") return;
+      assert.ok(
+        sent.data.inviteUrl.startsWith("https://dash.example.test/?invite="),
+      );
+      assert.ok((sent.data.expiresAt ?? 0) > Date.now());
+      assert.equal(events[0].userId, created.body.user.id);
+
+      // The invitation record still has only the token hash, never the token.
+      const user = await store.findUserByEmail("invitee@example.com");
+      assert.ok(user?.invite?.tokenHash);
+      assert.equal((user as unknown as { inviteToken?: string }).inviteToken, undefined);
+
+      // Re-inviting an existing member emails a fresh single-use link too.
+      const resent = await json(
+        await fetch(`${baseUrl}/admin/users/${created.body.user.id}/invite`, {
+          method: "POST",
+        }),
+      );
+      assert.equal(resent.status, 200);
+      assert.equal(resent.body.inviteEmail.status, "sent");
+      assert.equal(events.length, 2);
+      assert.notEqual(resent.body.invitePath, created.body.invitePath);
+    },
+    { notifyUser, publicBaseUrl: "https://dash.example.test" },
+  );
+});
+
+test("a failing invitation email never blocks account creation", async () => {
+  const notifyUser: AdminUserNotifier = async () => {
+    throw new Error("relay down");
+  };
+  await withUsersServer(
+    async (baseUrl, store) => {
+      const created = await json(
+        await fetch(`${baseUrl}/admin/users`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ email: "invitee@example.com" }),
+        }),
+      );
+      assert.equal(created.status, 201);
+      assert.equal(created.body.inviteEmail.status, "failed");
+      assert.ok(created.body.invitePath);
+      assert.ok(await store.findUserByEmail("invitee@example.com"));
+    },
+    { notifyUser, publicBaseUrl: "https://dash.example.test" },
+  );
+});
+
+test("a member created with a password receives no invitation email", async () => {
+  let calls = 0;
+  const notifyUser: AdminUserNotifier = async (_store, _userId, event) => {
+    calls += 1;
+    return { status: "sent", type: event.type, to: "member@example.com" };
+  };
+  await withUsersServer(
+    async (baseUrl) => {
+      const created = await json(
+        await fetch(`${baseUrl}/admin/users`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ email: "member@example.com", password: "secret12" }),
+        }),
+      );
+      assert.equal(created.status, 201);
+      assert.equal(created.body.invitePath, undefined);
+      assert.equal(created.body.inviteEmail, undefined);
+      assert.equal(calls, 0);
+    },
+    { notifyUser, publicBaseUrl: "https://dash.example.test" },
+  );
+});

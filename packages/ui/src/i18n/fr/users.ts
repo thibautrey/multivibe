@@ -94,7 +94,7 @@ const catalog: Record<string, string> = {
   "Add credit (USD)": "Ajouter du crédit (USD)",
   "Grant credit": "Accorder du crédit",
   "Create user": "Créer un utilisateur",
-  "Set a password to create the account immediately, or leave it blank to send an invite.": "Définissez un mot de passe pour créer immédiatement le compte, ou laissez vide pour envoyer une invitation.",
+  "Set a password to create the account immediately, or leave it blank to email a single-use invitation.": "Définissez un mot de passe pour créer immédiatement le compte, ou laissez vide pour envoyer une invitation à usage unique par e-mail.",
   "Password": "Mot de passe",
   "Optional — invite instead": "Facultatif — inviter à la place",
   "Creating…": "Création…",
@@ -411,6 +411,15 @@ const catalog: Record<string, string> = {
   "Turn new checkouts on or off without deleting the packs.": "Activez ou désactivez les nouveaux paiements sans supprimer les packs.",
   "Weekly window": "Fenêtre hebdomadaire",
   "{price} USD / month": "{price} USD / mois",
+  "An invitation email was sent to {email}. You can also share this single-use link; it expires in 7 days.": "Un e-mail d’invitation a été envoyé à {email}. Vous pouvez aussi partager ce lien à usage unique ; il expire dans 7 jours.",
+  "Email delivery is not configured. Copy this single-use link and share it with {email}; it expires in 7 days.": "L’envoi d’e-mails n’est pas configuré. Copiez ce lien à usage unique et transmettez-le à {email} ; il expire dans 7 jours.",
+  "Invitation email sent": "E-mail d’invitation envoyé",
+  "Invitation email sent. The link expires in 7 days.": "E-mail d’invitation envoyé. Le lien expire dans 7 jours.",
+  "Invitation sent": "Invitation envoyée",
+  "Invite link generated. Email delivery is not configured, so copy the link below.": "Lien d’invitation généré. L’envoi d’e-mails n’est pas configuré ; copiez le lien ci-dessous.",
+  "The invitation email could not be sent. Copy this single-use link and share it with {email}; it expires in 7 days.": "L’e-mail d’invitation n’a pas pu être envoyé. Copiez ce lien à usage unique et transmettez-le à {email} ; il expire dans 7 jours.",
+  "User created and invitation email sent.": "Utilisateur créé et e-mail d’invitation envoyé.",
+  "The invitation email could not be sent. Copy the link below.": "L’e-mail d’invitation n’a pas pu être envoyé. Copiez le lien ci-dessous.",
 };
 
 export default catalog;

@@ -69,6 +69,15 @@ export type NotificationPayloads = {
     ctaUrl?: string;
     unsubscribeUrl?: string;
   };
+  /** An administrator created or refreshed a single-use account invitation. */
+  member_invite: {
+    /** Absolute accept link containing the one-time token. */
+    inviteUrl: string;
+    /** Epoch ms when the invitation stops working. */
+    expiresAt?: number;
+    /** Display name of the inviting instance, when known. */
+    instanceName?: string;
+  };
 };
 
 export type NotificationEventType = keyof NotificationPayloads;
