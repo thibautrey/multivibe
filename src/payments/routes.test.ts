@@ -237,6 +237,27 @@ test("a member buys a pack, the return credits it, and only the owner sees it", 
   }
 });
 
+test("the member billing API is closed to an administrator session", async () => {
+  const harness = await start();
+  try {
+    for (const path of ["", "/history"]) {
+      const response = await fetch(`${harness.baseUrl}/admin/billing${path}`, { headers: admin() });
+      assert.equal(response.status, 403, path);
+      assert.equal(response.headers.get("cache-control"), null, path);
+    }
+    const checkout = await fetch(`${harness.baseUrl}/admin/billing/checkout`, {
+      method: "POST",
+      headers: { ...admin(), "content-type": "application/json" },
+      body: JSON.stringify({ packId: "pack_10" }),
+    });
+    assert.equal(checkout.status, 403);
+    const returned = await fetch(`${harness.baseUrl}/admin/billing/return?session_id=cs_test_1`, { headers: admin() });
+    assert.equal(returned.status, 403);
+  } finally {
+    await harness.close();
+  }
+});
+
 test("member checkout refuses unknown packs and missing sessions", async () => {
   const harness = await start();
   try {

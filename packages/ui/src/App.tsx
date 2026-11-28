@@ -3,6 +3,7 @@ import { useDashboardApi, useDashboardRuntime } from "./adapter";
 import { InvoicesTab } from "./components/tabs/InvoicesTab";
 import { configuredInvoiceProviders, type InvoiceOverview } from "./domain/provider-invoices";
 import { canManageWorkspace, workspaceLabel, type TeamWorkspace } from "./lib/teamWorkspace";
+import { tabVisibleForRole } from "./lib/tabAccess";
 import { getRangeBounds } from "./lib/trace-range";
 import { ModelsTab } from "./components/tabs/ModelsTab";
 import type { ModelRoute } from "./lib/modelCatalog";
@@ -417,6 +418,7 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
   }, [baseLoaded, authenticated, canViewInvoices, isMember, invoiceAccountSignature, multivibeCloud.status, invoiceRefresh]);
   const availableTabItems = allTabs.filter(item =>
     (!isMember || MEMBER_TAB_IDS.includes(item.id)) &&
+    tabVisibleForRole(item.id, isMember) &&
     (item.id !== "users" || (capabilities.localAuthentication && canManage)) &&
     (item.id !== "updates" || (capabilities.hostUpdates && hostApplication)) &&
     (item.id !== "plugins" || capabilities.plugins) &&
