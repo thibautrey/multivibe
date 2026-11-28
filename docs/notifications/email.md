@@ -1,9 +1,10 @@
 # Email notifications
 
 MultiVibe can send transactional account emails (low balance, successful
-top-up, spend limit) over SMTP or through a connected Google Workspace / Gmail
-mailbox. The feature is opt-in and safe to call from billing code: a disabled or
-incomplete configuration returns a `skipped` result instead of throwing.
+top-up, administrator credit, spend limit) over SMTP or through a connected
+Google Workspace / Gmail mailbox. The feature is opt-in and safe to call from
+billing code: a disabled or incomplete configuration returns a `skipped` result
+instead of throwing.
 
 Two delivery providers exist:
 
@@ -128,6 +129,7 @@ English subject, an HTML alternative and a plain-text alternative.
 | --- | --- | --- |
 | `balance_low` | `{ balanceUsd, thresholdUsd?, ctaUrl? }` | `Your MultiVibe balance is low` |
 | `topup_succeeded` | `{ amountUsd, balanceUsd?, ctaUrl? }` | `Your MultiVibe top-up succeeded` |
+| `credit_added` | `{ amountUsd, balanceUsd?, note?, ctaUrl? }` | `Credit added to your MultiVibe account` |
 | `spend_limit_reached` | `{ limitUsd, spentUsd?, periodLabel?, ctaUrl? }` | `You reached your MultiVibe spend limit` |
 | `test_email` | `{ ctaUrl? }` | `Your MultiVibe email notifications are working` |
 
@@ -135,6 +137,12 @@ Amounts are rendered in USD with `Intl.NumberFormat("en-US", { style:
 "currency", currency: "USD" })`. `ctaUrl` is optional; only absolute `http:` or
 `https:` URLs are accepted. Anything else falls back to
 `<MULTIVIBE_CLOUD_API_BASE_URL>/billing`.
+
+`credit_added` is emitted when an administrator grants an allowance or tops up
+a member's prepaid balance from **Users → Credit**. The call is fire-and-forget
+and its CTA opens the member's dashboard credit tab, using `MULTIVIBE_PUBLIC_URL`
+when configured and the request origin otherwise. Debits and direct quota edits
+send no email.
 
 ### Adding an event
 

@@ -6,9 +6,13 @@ import path from "node:path";
 import test from "node:test";
 import express from "express";
 import { AccountStore } from "../../store.js";
-import { createAdminUsersRouter } from "./users.js";
+import type { NotificationEvent } from "../../notifications/types.js";
+import { createAdminUsersRouter, type AdminUserNotifier } from "./users.js";
 
-async function withUsersServer(run: (baseUrl: string, store: AccountStore) => Promise<void>) {
+async function withUsersServer(
+  run: (baseUrl: string, store: AccountStore) => Promise<void>,
+  options: { notifyUser?: AdminUserNotifier; publicBaseUrl?: string } = {},
+) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "multivibe-users-routes-"));
   const store = new AccountStore(path.join(root, "accounts.json"));
   await store.init();
@@ -19,7 +23,7 @@ async function withUsersServer(run: (baseUrl: string, store: AccountStore) => Pr
     req.auth = { role: "admin", via: "token" };
     next();
   });
-  app.use("/admin/users", createAdminUsersRouter({ store }));
+  app.use("/admin/users", createAdminUsersRouter({ store, ...options }));
   const server = app.listen(0, "127.0.0.1");
   await new Promise<void>((resolve) => server.once("listening", resolve));
   const address = server.address() as AddressInfo;
@@ -269,4 +273,109 @@ test("the prepaid wallet is credited, debited and audit-logged", async () => {
     assert.equal(persisted?.creditLedger?.[0]?.kind, "allowance");
     assert.equal(persisted?.creditLedger?.[0]?.amountUsd, 2);
   });
+});
+
+test("crediting a member emails them, unless the movement is a debit", async () => {
+  const sent: Array<{ userId: string; event: NotificationEvent }> = [];
+  const notifyUser: AdminUserNotifier = async (_store, userId, event) => {
+    sent.push({ userId, event });
+    return { status: "sent", type: event.type, to: "member@example.com" };
+  };
+
+  await withUsersServer(
+    async (baseUrl, store) => {
+      const created = await json(
+        await fetch(`${baseUrl}/admin/users`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ email: "member@example.com", password: "secret12" }),
+        }),
+      );
+      const id = created.body.user.id as string;
+
+      const granted = await json(
+        await fetch(`${baseUrl}/admin/users/${id}/credit`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ amountUsd: 12.5 }),
+        }),
+      );
+      assert.equal(granted.status, 200);
+      assert.equal(granted.body.user.quota.creditUsd, 12.5);
+
+      const topped = await json(
+        await fetch(`${baseUrl}/admin/users/${id}/wallet`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ amountUsd: 20, note: "Pack Starter" }),
+        }),
+      );
+      assert.equal(topped.status, 200);
+
+      // A debit is a correction, not a credit: it stays silent.
+      const debited = await json(
+        await fetch(`${baseUrl}/admin/users/${id}/wallet`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ amountUsd: -5 }),
+        }),
+      );
+      assert.equal(debited.status, 200);
+
+      // Invalid amounts never reach the notifier.
+      await fetch(`${baseUrl}/admin/users/${id}/credit`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ amountUsd: 0 }),
+      });
+
+      assert.equal(sent.length, 2);
+      assert.deepEqual(
+        sent.map((entry) => entry.userId),
+        [id, id],
+      );
+      const creditEvents = sent
+        .map((entry) => entry.event)
+        .filter((event): event is Extract<NotificationEvent, { type: "credit_added" }> =>
+          event.type === "credit_added",
+        );
+      assert.equal(creditEvents.length, 2);
+      const [allowance, topup] = creditEvents;
+      assert.equal(allowance.data.amountUsd, 12.5);
+      assert.match(allowance.data.ctaUrl ?? "", /^http:\/\/127\.0\.0\.1:\d+\/\?tab=billing$/);
+      assert.equal(topup.data.amountUsd, 20);
+      assert.equal(topup.data.balanceUsd, 20);
+      assert.equal(topup.data.note, "Pack Starter");
+
+      assert.equal((await store.findUser(id))?.walletUsd, 15);
+    },
+    { notifyUser, publicBaseUrl: "" },
+  );
+});
+
+test("a configured public URL is used for the credit email link", async () => {
+  const links: string[] = [];
+  const notifyUser: AdminUserNotifier = async (_store, _userId, event) => {
+    if (event.type === "credit_added") links.push(event.data.ctaUrl ?? "");
+    return { status: "sent", type: event.type, to: "member@example.com" };
+  };
+
+  await withUsersServer(
+    async (baseUrl) => {
+      const created = await json(
+        await fetch(`${baseUrl}/admin/users`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ email: "public@example.com", password: "secret12" }),
+        }),
+      );
+      await fetch(`${baseUrl}/admin/users/${created.body.user.id}/wallet`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ amountUsd: 5 }),
+      });
+      assert.deepEqual(links, ["https://dash.example.test/?tab=billing"]);
+    },
+    { notifyUser, publicBaseUrl: "https://dash.example.test/" },
+  );
 });
