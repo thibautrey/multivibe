@@ -180,9 +180,9 @@ export class BrokerClient {
   }): Promise<{ url: string; accountId: string; expiresAt?: number }> {
     return this.call("POST", "/v1/connect/onboarding", {
       body: input,
-      // Onboarding links expire after a few minutes: bucket the key so a click
-      // hours later creates a fresh link instead of replaying a dead one.
-      idempotencyKey: idempotency("connect", { ...input, bucket: timeBucket() }),
+      // A Stripe account link is single-use: each click must mint a new one, so
+      // the key is unique per request instead of a replayable bucket.
+      idempotencyKey: `connect-${crypto.randomUUID()}`,
     });
   }
 

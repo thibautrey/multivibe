@@ -313,7 +313,8 @@ const catalog: Record<string, string> = {
   "This instance is now connected. Connect Stripe to start charging members.": "Cette instance est maintenant connectée. Connectez Stripe pour commencer à facturer les membres.",
   "What your Stripe account keeps after the marketplace commission and refunds.": "Ce que votre compte Stripe conserve après la commission de la place de marché et les remboursements.",
   "{count} paid checkouts": "{count} paiements validés",
-  "The Stripe onboarding link expired. Start a new one from Connect Stripe.": "Le lien d’intégration Stripe a expiré. Relancez-en un avec « Connecter Stripe ».",
+  "The Stripe onboarding link expired. Start a new one with the Stripe button below.": "Le lien d’intégration Stripe a expiré. Relancez-en un avec le bouton Stripe ci-dessous.",
+  "The Stripe onboarding link expired. Opening a new one…": "Le lien d’intégration Stripe a expiré. Ouverture d’un nouveau lien…",
   "Stripe onboarding finished. Payout capabilities are updating.": "L’intégration Stripe est terminée. Les capacités de versement se mettent à jour.",
   "Add user": "Ajouter un utilisateur",
   "Create the first account with the Add user button. The admin token still works as a fallback.":
