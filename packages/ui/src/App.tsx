@@ -254,6 +254,8 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
     byApiKey: [],
   });
   const [traceApiKeyFilter, setTraceApiKeyFilter] = useState<string>("");
+  const [traceUserFilter, setTraceUserFilter] = useState<string>("");
+  const [dashboardUsers, setDashboardUsers] = useState<DashboardUser[]>([]);
   const [sessionStats, setSessionStats] = useState<SessionsResponse>(EMPTY_SESSIONS_RESPONSE);
   const [sessionStatsLoading, setSessionStatsLoading] = useState(false);
   const sessionStatsLoadedRef = useRef<string | null>(null);
@@ -345,6 +347,7 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
   const traceRangeRef = useRef(traceRange);
   // The 10s pollers keep their own closure; a ref keeps them on the selected key.
   const traceApiKeyFilterRef = useRef(traceApiKeyFilter);
+  const traceUserFilterRef = useRef(traceUserFilter);
   const mobileNavigationRef = useRef<HTMLDialogElement>(null);
   const mobileNavigationTriggerRef = useRef<HTMLButtonElement>(null);
   const [invoiceData, setInvoiceData] = useState<InvoiceOverview>({ providers: [], cloudUnavailable: false });
@@ -666,7 +669,7 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
         });
     if (capabilities.host) void workspace.catch(() => setTeamWorkspace({ state: "personal", role: null }));
     else await workspace;
-    const [acc, cloudRes, cfg, mdl, aliasRes, settingsRes, apiKeysRes, policiesRes, modulesRes] = await Promise.all([
+    const [acc, cloudRes, cfg, mdl, aliasRes, settingsRes, apiKeysRes, usersRes, policiesRes, modulesRes] = await Promise.all([
       api("accounts"),
       member
         ? Promise.resolve({ status: "unavailable", topupUrl: "https://app.multivibe.cloud/billing" })
@@ -676,6 +679,7 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
       api("model-aliases").catch(() => ({ modelAliases: [] })),
       api("settings").catch(() => ({ settings: {} })),
       api("proxy-api-keys"),
+      member ? Promise.resolve({ users: [] }) : api("users").catch(() => ({ users: [] })),
       member
         ? Promise.resolve({ applicationPolicies: [] })
         : api("application-policies").catch(() => ({ applicationPolicies: [] })),
@@ -705,6 +709,7 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
     setAliases((aliasRes.modelAliases ?? []) as ModelAlias[]);
     setSettings((settingsRes.settings ?? {}) as StoreSettings);
     setProxyApiKeys((apiKeysRes.proxyApiKeys ?? []) as ProxyApiKey[]);
+    setDashboardUsers((usersRes.users ?? []) as DashboardUser[]);
     setApplicationPolicies((policiesRes.applicationPolicies ?? []) as ApplicationPolicy[]);
     setModules((modulesRes.modules ?? []) as ModuleView[]);
     setMarketplaceModules((modulesRes.marketplace ?? []) as MarketplaceModule[]);
@@ -768,6 +773,7 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
     if (typeof sinceMs === "number") params.set("sinceMs", String(sinceMs));
     if (typeof untilMs === "number") params.set("untilMs", String(untilMs));
     if (traceApiKeyFilterRef.current) params.set("apiKeyId", traceApiKeyFilterRef.current);
+    if (traceUserFilterRef.current) params.set("userId", traceUserFilterRef.current);
     return params;
   };
 
@@ -907,10 +913,14 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
     traceApiKeyFilterRef.current = traceApiKeyFilter;
   }, [traceApiKeyFilter]);
 
-  // A key filter narrows every tracing panel at once; reload the visible view.
-  const apiKeyFilterReadyRef = useRef(false);
   useEffect(() => {
-    if (!apiKeyFilterReadyRef.current) { apiKeyFilterReadyRef.current = true; return; }
+    traceUserFilterRef.current = traceUserFilter;
+  }, [traceUserFilter]);
+
+  // A filter narrows every tracing panel at once; reload the visible view.
+  const traceFilterReadyRef = useRef(false);
+  useEffect(() => {
+    if (!traceFilterReadyRef.current) { traceFilterReadyRef.current = true; return; }
     if (tab !== "tracing") return;
     if (activityView === "sessions") {
       sessionStatsLoadedRef.current = null;
@@ -920,7 +930,7 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
     } else {
       void loadTracing(tracePagination.page, traceRangeRef.current, true).catch(handleError);
     }
-  }, [traceApiKeyFilter]);
+  }, [traceApiKeyFilter, traceUserFilter]);
 
   useEffect(() => {
     // A retired token form must never stay selected: fall back to the account
@@ -1231,7 +1241,7 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
       }
     }, 10_000);
     return () => window.clearInterval(timer);
-  }, [tab, tracePagination.page, traceRange, activityView, traceApiKeyFilter]);
+  }, [tab, tracePagination.page, traceRange, activityView, traceApiKeyFilter, traceUserFilter]);
 
   useEffect(() => {
     const timer = window.setInterval(() => {
@@ -2150,6 +2160,14 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
               traceRequestEpochRef.current += 1;
               sessionStatsLoadedRef.current = null;
             }}
+            users={dashboardUsers}
+            userFilter={traceUserFilter}
+            setUserFilter={(value) => {
+              setTraceUserFilter(value);
+              traceRequestEpochRef.current += 1;
+              sessionStatsLoadedRef.current = null;
+            }}
+            showUserFilter={sessionRole === "admin"}
             sessionStats={sessionStats}
             sessionStatsLoading={sessionStatsLoading}
             expandedSessionKey={expandedSessionKey}

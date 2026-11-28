@@ -61,9 +61,20 @@ function options(traces: TraceEntry[]): AdminRoutesOptions {
 async function withServer(
   adminOptions: AdminRoutesOptions,
   run: (baseUrl: string) => Promise<void>,
+  auth?: { role: "admin" | "member"; userId?: string },
 ) {
   const app = express();
   app.use(express.json());
+  if (auth) {
+    app.use((req, _res, next) => {
+      req.auth = {
+        role: auth.role,
+        ...(auth.userId ? { userId: auth.userId } : {}),
+        via: auth.role === "admin" ? "token" : "session",
+      };
+      next();
+    });
+  }
   app.use("/admin", createAdminRouter(adminOptions));
   const server = app.listen(0, "127.0.0.1");
   await new Promise<void>((resolve, reject) => {
@@ -169,8 +180,50 @@ test("indexed admin endpoints expose complete totals, account metadata and pagin
   });
 });
 
-test("admin trace stats expose analytics declared by extensions over the selected range", async (t) => {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "multivibe-admin-extension-stats-"));
+test("admin activity views filter by user, and members stay scoped to themselves", async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "multivibe-admin-user-filter-"));
+  const historyFilePath = path.join(dir, "history.jsonl");
+  const records = [
+    attempt({ id: "a-1", at: BASE, userId: "usr_a", clientRequestId: "request-a", codexSessionId: "thread-a", tokensInput: 100, tokensOutput: 10 }),
+    attempt({ id: "b-1", at: BASE + 1, userId: "usr_b", clientRequestId: "request-b1", codexSessionId: "thread-b", tokensInput: 200, tokensOutput: 20 }),
+    attempt({ id: "b-2", at: BASE + 2, userId: "usr_b", clientRequestId: "request-b2", codexSessionId: "thread-b", tokensInput: 300, tokensOutput: 30 }),
+  ];
+  await fs.writeFile(historyFilePath, records.map((record) => JSON.stringify(record)).join("\n") + "\n");
+  const manager = createTraceManager({ filePath: path.join(dir, "journal.jsonl"), historyFilePath, indexedHistoryPath: path.join(dir, "index.sqlite"), externalWriter: true });
+  t.after(async () => { await manager.close(); await fs.rm(dir, { recursive: true, force: true }); });
+  const opts = options([]);
+  opts.traceManager = manager;
+  opts.store = { listAccounts: async () => [] } as any;
+  await manager.initialize();
+  await manager.queryAnalytics!("sync", {});
+
+  await withServer(opts, async (base) => {
+    const [traces, usage, sessions] = await Promise.all([
+      fetch(`${base}/admin/stats/traces?userId=usr_b`).then((r) => r.json()),
+      fetch(`${base}/admin/stats/usage?userId=usr_b`).then((r) => r.json()),
+      fetch(`${base}/admin/stats/sessions?userId=usr_b`).then((r) => r.json()),
+    ]);
+    assert.equal(traces.filters.userId, "usr_b");
+    assert.equal(traces.stats.totals.upstreamAttempts, 2);
+    assert.equal(usage.filters.userId, "usr_b");
+    assert.equal(usage.totals.requests, 2);
+    assert.equal(sessions.filters.userId, "usr_b");
+    assert.equal(sessions.summary.turns, 2);
+  });
+
+  // A member cannot widen their own scope by asking for someone else.
+  await withServer(
+    opts,
+    async (base) => {
+      const scoped = await fetch(`${base}/admin/stats/usage?userId=usr_a`).then((r) => r.json());
+      assert.equal(scoped.filters.userId, "usr_b");
+      assert.equal(scoped.totals.requests, 2);
+    },
+    { role: "member", userId: "usr_b" },
+  );
+});
+
+test("admin trace stats expose analytics declared by extensions over the selected range", async (t) => {  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "multivibe-admin-extension-stats-"));
   const historyFilePath = path.join(dir, "history.jsonl");
   const records = [
     attempt({ id: "compressed", at: BASE, tokensInput: 300, compression: {
