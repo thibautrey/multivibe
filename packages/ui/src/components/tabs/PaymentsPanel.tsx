@@ -860,7 +860,7 @@ export function PaymentsPanel({ api }: Props) {
       </section>
 
       {enrolled ? (
-        <section className="panel marketplace-settings">
+        <section className="panel payment-settings">
           <div className="section-split-header">
             <div>
               <h2>{tr("Marketplace settings")}</h2>
@@ -868,7 +868,7 @@ export function PaymentsPanel({ api }: Props) {
                 {tr("Members see these packs on their Credit page once Stripe accepts charges.")}
               </p>
             </div>
-            <label className="inline marketplace-switch">
+            <label className="inline payment-settings-switch">
               <input
                 type="checkbox"
                 checked={enabled}
@@ -884,10 +884,10 @@ export function PaymentsPanel({ api }: Props) {
             </label>
           </div>
 
-          <div className="marketplace-section">
+          <div className="payment-settings-section">
             <h3>{tr("Currency")}</h3>
             <div className="form-grid">
-              <label className="control-field marketplace-currency">
+              <label className="control-field payment-settings-currency">
                 <input
                   value={currency}
                   maxLength={3}
@@ -906,7 +906,7 @@ export function PaymentsPanel({ api }: Props) {
             </div>
           </div>
 
-          <div className="marketplace-section">
+          <div className="payment-settings-section">
             <div className="section-split-header">
               <div>
                 <h3>{tr("Credit packs")}</h3>
@@ -921,11 +921,11 @@ export function PaymentsPanel({ api }: Props) {
                 <span>{tr("Add a pack so members have something to buy.")}</span>
               </div>
             ) : (
-              <div className="marketplace-cards">
+              <div className="payment-settings-list">
                 {packs.map((draft, index) => (
-                  <article className="marketplace-card" key={index}>
-                    <div className="marketplace-card-head">
-                      <div className="marketplace-card-title">
+                  <article className="payment-settings-card" key={index}>
+                    <div className="payment-settings-card-head">
+                      <div className="payment-settings-card-title">
                         <strong>{draft.label || draft.id || tr("New pack")}</strong>
                         <small className="muted">
                           {currency} · {draft.credit ? `${draft.credit} USD` : tr("No credit yet")}
@@ -944,7 +944,7 @@ export function PaymentsPanel({ api }: Props) {
                         {tr("Remove")}
                       </button>
                     </div>
-                    <div className="form-grid marketplace-card-fields">
+                    <div className="form-grid payment-settings-card-fields">
                       <label className="control-field">
                         <span className="control-label">{tr("Pack id")}</span>
                         <input
@@ -995,7 +995,7 @@ export function PaymentsPanel({ api }: Props) {
                 ))}
               </div>
             )}
-            <div className="inline wrap marketplace-actions">
+            <div className="inline wrap payment-settings-actions">
               <button className="btn secondary" type="button" disabled={Boolean(busy)} onClick={addPack}>
                 {tr("Add pack")}
               </button>
@@ -1007,7 +1007,7 @@ export function PaymentsPanel({ api }: Props) {
         </section>
       ) : null}
 
-      <section className="panel marketplace-settings">
+      <section className="panel payment-settings">
         <div className="section-split-header">
           <div>
             <h2>{tr("Subscription plans")}</h2>
@@ -1022,11 +1022,11 @@ export function PaymentsPanel({ api }: Props) {
             <span>{tr("Add a plan to reuse the same quotas across members.")}</span>
           </div>
         ) : (
-          <div className="marketplace-cards">
+          <div className="payment-settings-list">
             {plans.map((draft, index) => (
-              <article className="marketplace-card" key={index}>
-                <div className="marketplace-card-head">
-                  <div className="marketplace-card-title">
+              <article className="payment-settings-card" key={index}>
+                <div className="payment-settings-card-head">
+                  <div className="payment-settings-card-title">
                     <strong>{draft.name || tr("New plan")}</strong>
                     <small className="muted">
                       {draft.price
@@ -1047,7 +1047,7 @@ export function PaymentsPanel({ api }: Props) {
                     {tr("Remove")}
                   </button>
                 </div>
-                <div className="form-grid marketplace-card-fields">
+                <div className="form-grid payment-settings-card-fields">
                   <label className="control-field">
                     <span className="control-label">{tr("Plan id")}</span>
                     <input
@@ -1078,13 +1078,13 @@ export function PaymentsPanel({ api }: Props) {
                     />
                   </label>
                 </div>
-                <div className="marketplace-windows">
+                <div className="payment-settings-windows">
                   {(["fiveHour", "week"] as const).map((window) => (
-                    <fieldset className="marketplace-window" key={window}>
+                    <fieldset className="payment-settings-window" key={window}>
                       <legend>
                         {window === "fiveHour" ? tr("5-hour window") : tr("Weekly window")}
                       </legend>
-                      <div className="form-grid marketplace-card-fields">
+                      <div className="form-grid payment-settings-card-fields">
                         <label className="control-field">
                           <span className="control-label">{tr("Credit cap (USD)")}</span>
                           <input
@@ -1132,7 +1132,7 @@ export function PaymentsPanel({ api }: Props) {
             ))}
           </div>
         )}
-        <div className="inline wrap marketplace-actions">
+        <div className="inline wrap payment-settings-actions">
           <button className="btn secondary" type="button" disabled={Boolean(busy)} onClick={addPlan}>
             {tr("Add plan")}
           </button>

@@ -50,6 +50,8 @@ type PlanDraft = {
   name: string;
   priceUsd: string;
   windows: WindowDraft[];
+  /** Saved-plan template this draft started from, if any. */
+  preset?: string;
 };
 
 const DEFAULT_PLAN: PlanDraft = { mode: "usage", name: "", priceUsd: "", windows: [] };
@@ -164,6 +166,7 @@ function planDraftFromSavedPlan(plan: DashboardSubscriptionPlan): PlanDraft {
     name: plan.name,
     priceUsd: plan.priceUsd === undefined ? "" : String(plan.priceUsd),
     windows,
+    preset: plan.id,
   };
 }
 
@@ -663,6 +666,7 @@ export function UsersTab({ api, readOnly = false, onSession, onViewAnalytics }: 
   const updateWindow = (id: string, patch: Partial<WindowDraft>) => {
     setEditPlan((current) => ({
       ...current,
+      preset: undefined,
       windows: current.windows.map((window) => (window.id === id ? { ...window, ...patch } : window)),
     }));
   };
@@ -1220,13 +1224,14 @@ export function UsersTab({ api, readOnly = false, onSession, onViewAnalytics }: 
                       <label className="control-field">
                         <span className="control-label">{tr("Saved plan")}</span>
                         <select
-                          value={savedPlans.find((plan) => plan.name === editPlan.name)?.id ?? ""}
+                          value={editPlan.preset ?? ""}
                           disabled={readOnly || busy}
                           onChange={(event) => {
                             const plan = savedPlans.find(
                               (candidate) => candidate.id === event.target.value,
                             );
                             if (plan) setEditPlan(planDraftFromSavedPlan(plan));
+                            else setEditPlan((current) => ({ ...current, preset: undefined }));
                           }}
                         >
                           <option value="">{tr("Custom")}</option>
@@ -1245,7 +1250,13 @@ export function UsersTab({ api, readOnly = false, onSession, onViewAnalytics }: 
                           value={editPlan.name}
                           disabled={readOnly || busy}
                           placeholder={tr("Pro")}
-                          onChange={(event) => setEditPlan((current) => ({ ...current, name: event.target.value }))}
+                          onChange={(event) =>
+                            setEditPlan((current) => ({
+                              ...current,
+                              name: event.target.value,
+                              preset: undefined,
+                            }))
+                          }
                         />
                       </label>
                       <label className="control-field">
@@ -1764,7 +1775,7 @@ export function UsersTab({ api, readOnly = false, onSession, onViewAnalytics }: 
                 <label className="control-field">
                   <span className="control-label">{tr("Saved plan")}</span>
                   <select
-                    value={savedPlans.find((plan) => plan.name === createDraft.plan.name)?.id ?? ""}
+                    value={createDraft.plan.preset ?? ""}
                     disabled={readOnly || creating}
                     onChange={(event) => {
                       const plan = savedPlans.find(
@@ -1774,6 +1785,11 @@ export function UsersTab({ api, readOnly = false, onSession, onViewAnalytics }: 
                         setCreateDraft((current) => ({
                           ...current,
                           plan: planDraftFromSavedPlan(plan),
+                        }));
+                      } else {
+                        setCreateDraft((current) => ({
+                          ...current,
+                          plan: { ...current.plan, preset: undefined },
                         }));
                       }
                     }}
@@ -1799,7 +1815,11 @@ export function UsersTab({ api, readOnly = false, onSession, onViewAnalytics }: 
                     onChange={(event) =>
                       setCreateDraft((current) => ({
                         ...current,
-                        plan: { ...current.plan, name: event.target.value },
+                        plan: {
+                          ...current.plan,
+                          name: event.target.value,
+                          preset: undefined,
+                        },
                       }))
                     }
                   />
