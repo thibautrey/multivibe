@@ -26,11 +26,11 @@ and no longer starts local-model catalog or memory-estimation services.
 
 ## Expected size
 
-The [v0.2.133 inventory](macos-release-size-2026-10-26.md) measured
+The v0.2.133 inventory measured
 545,308,739 bytes of bundled Ollama on Apple Silicon and 545,919,811 bytes on
 Intel. Removing that payload plus the agent and benchmark helpers should bring
 the app to approximately 570–600 MB. This is an estimate from the old release,
-not a measurement of a newly signed application. CEF and Node remain bundled.
+not a measurement of a newly signed application. Node remains bundled.
 
 ## Validation
 

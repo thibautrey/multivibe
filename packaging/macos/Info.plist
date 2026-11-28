@@ -18,42 +18,18 @@
   <string>MultiVibe Host</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
-  <key>NSPrincipalClass</key>
-  <string>MVCEFApplication</string>
   <key>CFBundleShortVersionString</key>
   <string>__MULTIVIBE_VERSION__</string>
   <key>CFBundleVersion</key>
   <string>__MULTIVIBE_BUILD__</string>
-  <key>CFBundleURLTypes</key>
-  <array>
-    <dict>
-      <key>CFBundleTypeRole</key>
-      <string>Viewer</string>
-      <key>CFBundleURLName</key>
-      <string>cloud.multivibe.host.url</string>
-      <key>CFBundleURLSchemes</key>
-      <array>
-        <string>multivibe</string>
-      </array>
-    </dict>
-  </array>
-  <key>NSServices</key>
-  <array><dict>
-    <key>NSMenuItem</key><dict><key>default</key><string>Demander à MultiVibe</string></dict>
-    <key>NSMessage</key><string>askSelection</string>
-    <key>NSPortName</key><string>MultiVibe Host</string>
-    <key>NSSendTypes</key><array><string>NSStringPboardType</string></array>
-  </dict></array>
   <key>LSMinimumSystemVersion</key>
   <string>__MULTIVIBE_MACOS_MINIMUM_VERSION__</string>
   <key>LSUIElement</key>
-  <false/>
+  <true/>
   <key>LSMultipleInstancesProhibited</key>
   <true/>
   <key>NSHighResolutionCapable</key>
   <true/>
-  <key>NSCameraUsageDescription</key>
-  <string>MultiVibe peut reconnaître votre compte sur ce Mac, si vous activez cette option. La caméra ne s’allume que quelques secondes et aucune photo n’est conservée ni envoyée.</string>
   <key>NSLocalNetworkUsageDescription</key>
   <string>MultiVibe utilise le réseau local pour joindre vos serveurs d’inférence privés.</string>
 </dict>

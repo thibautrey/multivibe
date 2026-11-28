@@ -582,7 +582,7 @@ test("all nested and outer app signatures use the job keychain without changing 
         run: async (program, args) => { calls.push({ program, args }); },
       });
       const signatures = calls.filter(({ args }) => args.includes("--sign"));
-      assert.equal(signatures.length, 8);
+      assert.equal(signatures.length, 5);
       for (const { program, args } of signatures) {
         assert.equal(program, "codesign");
         assert.equal(args[args.indexOf("--sign") + 1], "release-identity");

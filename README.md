@@ -231,8 +231,8 @@ can disable the whole journey with `MULTIVIBE_ONBOARDING_EMAILS=false`.
 ## ⬇️ Download MultiVibe Host
 
 MultiVibe Host is the fastest way to run the complete, security-bounded local
-Host: gateway, dashboard, private device identity, provider agent, and managed
-model runtime. Official builds are published together in one verified release.
+Host: gateway, dashboard, provider agent, and managed model runtime. Official
+builds are published together in one verified release.
 
 | Platform | Official package | Requirements | Download |
 | --- | --- | --- | --- |
@@ -252,13 +252,13 @@ Open the latest release and choose the disk image for your Mac:
 - `darwin_amd64.dmg` for Intel
 
 Open the DMG, drag **MultiVibe Host** to **Applications**, then launch it. The
-app is signed with Developer ID, notarized by Apple, and runs from the menu bar.
-Its menu-bar label follows the provider used most recently and shows that
-provider's remaining capacity: quota windows when it bills a subscription, or
-the remaining prepaid credit in its own currency when it bills pay-as-you-go.
-Opening it presents a native account overview with per-account quota windows,
-credit balances, reset times, and health without exposing account tokens to the
-interface process.
+app is signed with Developer ID, notarized by Apple, and runs only from the
+status bar: there is no separate chat window. Its label follows the provider
+used most recently and shows that provider's remaining capacity: quota windows
+when it bills a subscription, or the remaining prepaid credit in its own
+currency when it bills pay-as-you-go. Clicking it presents the account overview
+with per-account quota windows, credit balances, reset times, and health without
+exposing account tokens to the interface process.
 
 </details>
 

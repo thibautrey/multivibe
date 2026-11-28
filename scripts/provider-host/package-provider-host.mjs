@@ -412,18 +412,6 @@ export async function signMacApplication(application, identity, { keychain = pro
     "--entitlements", path.join(repositoryRoot, "packaging", "macos", "Edge.entitlements"),
     edge,
   ]);
-  const cefFramework = path.join(contents, "Frameworks", "Chromium Embedded Framework.framework");
-  const cefHelper = path.join(contents, "Frameworks", "MultiVibe Chromium Helper.app");
-  await run("codesign", [...signingArguments, cefFramework]);
-  await run("codesign", [
-    ...signingArguments,
-    "--entitlements", path.join(repositoryRoot, "packaging", "macos", "chromium", "ChromiumHelper.entitlements"), cefHelper,
-  ]);
-  await run("codesign", [
-    ...signingArguments,
-    "--entitlements", path.join(repositoryRoot, "packaging", "macos", "share", "Share.entitlements"),
-    path.join(contents, "PlugIns", "MultiVibeShare.appex"),
-  ]);
   await run("codesign", [
     ...signingArguments,
     "--entitlements", path.join(repositoryRoot, "packaging", "macos", "MultiVibe.entitlements"),
@@ -619,15 +607,6 @@ async function assemble(options, selectedTarget, work, dependencies, sourceCommi
       path.join(repositoryRoot, "packaging", "macos", "MultiVibeMenuBarTemplate.png"),
       path.join(contents, "Resources", "MultiVibeMenuBarTemplate.png"),
     );
-    await cp(
-      path.join(repositoryRoot, "packaging", "macos", "resources", "harnesses"),
-      path.join(contents, "Resources", "harnesses"),
-      { recursive: true },
-    );
-    await cp(
-      path.join(repositoryRoot, "packaging", "macos", "resources", "OpenIntelligentUI-LICENSE.txt"),
-      path.join(contents, "Resources", "OpenIntelligentUI-LICENSE.txt"),
-    );
     await mkdir(path.join(contents, "Resources", "update"), { recursive: true, mode: 0o755 });
     await cp(
       path.join(repositoryRoot, "packaging", "macos", "install.sh"),
@@ -707,7 +686,6 @@ exec "$here/${relativeNode}" "$here/${relativeScript}" "$@"
     const swiftArchitecture = selectedTarget.goarch === "arm64" ? "arm64" : "x86_64";
     await buildMacOSNative({
       binary: menuBarDestination,
-      resources: path.join(macApplication, "Contents", "Resources"),
       architecture: swiftArchitecture,
       minimum: macOSMinimumVersion,
     });
