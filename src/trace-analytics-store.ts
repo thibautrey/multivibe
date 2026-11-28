@@ -724,6 +724,34 @@ export class TraceAnalyticsStore {
     return {turns,total,limit,offset};
   }
 
+  /**
+   * Completed, identity-attributed traces after an accounting cursor. The
+   * revision ledger is append-only and committed with the entry, so a batch is
+   * replayable without scanning the whole history.
+   */
+  private userUsage(args: { after?: number; limit?: number }) {
+    const after = Math.max(0, Math.floor(Number(args.after) || 0));
+    const limit = Math.min(Math.max(1, Math.floor(Number(args.limit) || 200)), 2000);
+    const rows = this.db.prepare(
+      `SELECT e.payload AS payload, r.revision AS revision
+         FROM entry_revisions r
+         JOIN entries e ON e.id = r.id
+        WHERE r.revision > ? AND e.user_id IS NOT NULL
+        ORDER BY r.revision
+        LIMIT ?`,
+    ).all(after, limit) as Array<{ payload: string; revision: number }>;
+    const traces: TraceEntry[] = [];
+    let next = after;
+    for (const row of rows) {
+      next = Math.max(next, Number(row.revision) || 0);
+      let trace: TraceEntry;
+      try { trace = JSON.parse(row.payload); } catch { continue; }
+      if (!trace || typeof trace.status !== "number" || trace.status < 200) continue;
+      traces.push(trace);
+    }
+    return { next, traces, count: rows.length };
+  }
+
   query(action: string, args: any): any {
     if (action === "append") { this.append(args.entries); return; }
     if (action === "status") return this.status;
@@ -731,6 +759,11 @@ export class TraceAnalyticsStore {
     if (this.retyping) throw new Error("Analytics API-key backfill is in progress");
     if (action === "recent") return (this.db.prepare("SELECT payload FROM recent ORDER BY seq").all() as any[]).map(r=>JSON.parse(r.payload));
     if (action === "trace") { const row=this.db.prepare("SELECT payload FROM recent WHERE id=?").get(args.id) as any; return row ? JSON.parse(row.payload) : null; }
+    // Per-user quota accounting reads the index because the Rust edge owns the
+    // journal: the in-process completion callback never sees those traces.
+    if (action === "user-usage") return this.userUsage(args);
+    if (action === "user-usage-cursor") return Number((this.db.prepare("SELECT value FROM metadata WHERE key='user_usage_cursor'").get() as any)?.value ?? 0);
+    if (action === "set-user-usage-cursor") { this.saveMeta("user_usage_cursor", String(Math.max(0, Math.floor(Number(args.value) || 0)))); return true; }
     if (action === "range") return [...this.range(args)];
     const key = JSON.stringify([action,args]); const cached = this.cache.get(key);
     if (cached && cached.generation === this.generation && cached.expires > Date.now()) return cached.value;

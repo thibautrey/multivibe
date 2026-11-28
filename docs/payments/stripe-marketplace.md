@@ -366,6 +366,11 @@ Current state:
   `reasonsFor()` / `remainingFor()` in `src/users.ts`.
 - The cost is recorded by `store.recordUserUsage()` from the `onCompleted`
   callback of `createTraceManager` (`src/server.ts`).
+- When the Rust edge owns the trace journal (`MULTIVIBE_CONTROL_PLANE`), that
+  callback never sees inference traces. The control plane reconciles them from
+  the analytics index every ten seconds instead: the indexed revision is the
+  cursor, the cursor only advances after the affected usage is flushed, and
+  `User.accountedTraceIds` keeps a replayed batch idempotent.
 
 Additions:
 

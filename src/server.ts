@@ -47,6 +47,7 @@ import crypto from "node:crypto";
 import { AccountStore, OAuthStateStore, cleanupOrphanedTmpFiles } from "./store.js";
 import { createAnonymousUsageSharingWorker } from "./anonymous-usage-sharing.js";
 import { createTraceManager } from "./traces.js";
+import { drainUserUsage, userUsageDelta } from "./user-usage-accounting.js";
 import { MultivibeTeamSyncService } from "./team-sync.js";
 import { AccountStoreManagedEnrollmentInstaller, ManagedTeamEnrollmentService } from "./managed-team-enrollment.js";
 import { createAdminRouter } from "./routes/admin/index.js";
@@ -321,12 +322,7 @@ const traceManager = createTraceManager({
     if (trace.userId) {
       // Quota accounting: one client request, and the provider attempt's tokens
       // and priced cost. Attempts carry the usage; client traces carry the count.
-      const isAttempt = !trace.traceKind || trace.traceKind === "upstream-attempt";
-      store.recordUserUsage(trace.userId, {
-        requests: trace.traceKind === "client-request" ? 1 : 0,
-        tokens: isAttempt ? trace.tokensTotal ?? 0 : 0,
-        costUsd: isAttempt ? trace.costUsd ?? 0 : 0,
-      });
+      store.recordUserUsage(trace.userId, userUsageDelta(trace), trace.id);
     }
     const principal = trace.application
       ? store.getCachedProxyApiKeys().find((entry) => entry.application === trace.application)?.principal
@@ -363,6 +359,38 @@ await Promise.all([
   traceManager.initialize(),
   moduleManager.initialize(),
 ]);
+/**
+ * The Rust edge owns the trace journal, so its inference traces never reach
+ * the in-process `onCompleted` observer. Reconcile member quota from the
+ * analytics index instead, in idempotent batches: the indexed revision is the
+ * cursor and each applied trace id is recorded with the usage it produced.
+ */
+let userUsageSync: Promise<void> | undefined;
+function reconcileUserUsage(): Promise<void> {
+  const query = traceManager.queryAnalytics;
+  if (!MULTIVIBE_CONTROL_PLANE || !query || userUsageSync) return userUsageSync ?? Promise.resolve();
+  userUsageSync = drainUserUsage({
+    query,
+    record: (trace) => {
+      if (trace.userId) store.recordUserUsage(trace.userId, userUsageDelta(trace), trace.id);
+    },
+    flush: () => store.flushIfDirty(),
+  })
+    .then(() => undefined)
+    .catch((error: unknown) => {
+      console.warn(
+        "Member usage reconciliation failed",
+        error instanceof Error ? error.message : String(error),
+      );
+    })
+    .finally(() => {
+      userUsageSync = undefined;
+    });
+  return userUsageSync;
+}
+const userUsageReconcileTimer = setInterval(() => { void reconcileUserUsage(); }, 10_000);
+userUsageReconcileTimer.unref();
+void reconcileUserUsage();
 // Admin-set billed rates are independent of the upstream catalog and must be
 // live before the first trace is priced.
 setModelBillingOverrides(store.getCachedSettings().modelBilling);

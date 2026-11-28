@@ -625,6 +625,12 @@ export type User = {
   /** Model ids this member may call. Absent or empty means every exposed model. */
   allowedModels?: string[];
   windowUsage?: Record<string, UserWindowUsage>;
+  /**
+   * Recently accounted trace ids. The Rust edge writes the journal the control
+   * plane reads, so usage is reconciled from the analytics index instead of
+   * the in-process trace observer; this bounded ring keeps a replay idempotent.
+   */
+  accountedTraceIds?: string[];
   createdAt: number;
   updatedAt: number;
   lastLoginAt?: number;

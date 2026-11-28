@@ -307,3 +307,34 @@ test("legacy history without per-key buckets is rebuilt once by the backfill", a
   await f.store.sync();
   assert.equal(f.store.status.keyBucketBackfill?.scanned, scanned);
 });
+
+test("user usage batches follow the revision cursor and skip anonymous traces", async t => {
+  const f = await fixture(t);
+  f.store.append([
+    trace("anonymous"),
+    { ...trace("one"), userId: "usr_a" },
+    { ...trace("started"), userId: "usr_a", lifecycleState: "started" },
+    { ...trace("failed"), userId: "usr_b", status: 0 },
+    { ...trace("two"), userId: "usr_b" },
+  ]);
+  const first = f.store.query("user-usage", { after: 0, limit: 1 }) as {
+    next: number; count: number; traces: TraceEntry[];
+  };
+  assert.equal(first.count, 1);
+  assert.deepEqual(first.traces.map((entry) => entry.id), ["one"]);
+  assert.equal(first.traces[0].userId, "usr_a");
+
+  const rest = f.store.query("user-usage", { after: first.next, limit: 100 }) as {
+    next: number; count: number; traces: TraceEntry[];
+  };
+  assert.deepEqual(rest.traces.map((entry) => entry.id), ["two"], "anonymous, started and failed traces are not billable");
+  assert.equal(rest.count, 2, "the skipped failed trace still advances the cursor");
+  assert.ok(rest.next > first.next);
+
+  f.store.query("set-user-usage-cursor", { value: rest.next });
+  assert.equal(f.store.query("user-usage-cursor", {}), rest.next);
+  await f.reopen();
+  assert.equal(f.store.query("user-usage-cursor", {}), rest.next, "the accounting cursor survives a restart");
+  const none = f.store.query("user-usage", { after: rest.next, limit: 100 }) as { traces: TraceEntry[] };
+  assert.deepEqual(none.traces, []);
+});

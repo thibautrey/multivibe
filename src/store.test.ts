@@ -587,6 +587,43 @@ test("usage spends the period allowance before the prepaid wallet", async (t) =>
   assert.equal(user?.usage.costUsd, 0.5);
 });
 
+test("a replayed trace id is accounted once", async (t) => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "multivibe-store-"));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const store = new AccountStore(path.join(directory, "accounts.json"));
+  await store.init();
+  await store.addUser({
+    id: "usr_once",
+    email: "once@example.com",
+    role: "member",
+    status: "active",
+    quota: { period: "month" },
+    usage: { periodStart: "2026-11-01T00:00:00.000Z", requests: 0, tokens: 0, costUsd: 0 },
+    walletUsd: 10,
+    createdAt: 1,
+    updatedAt: 1,
+  });
+  assert.equal(
+    store.recordUserUsage("usr_once", { requests: 1, tokens: 100, costUsd: 0.25 }, "trace_one"),
+    true,
+  );
+  // Replaying the same indexed trace must not debit again.
+  assert.equal(
+    store.recordUserUsage("usr_once", { requests: 1, tokens: 100, costUsd: 0.25 }, "trace_one"),
+    false,
+  );
+  assert.equal(
+    store.recordUserUsage("usr_once", { requests: 1, tokens: 10, costUsd: 0.05 }, "trace_two"),
+    true,
+  );
+  const user = await store.findUser("usr_once");
+  assert.equal(user?.usage.requests, 2);
+  assert.equal(user?.usage.tokens, 110);
+  assert.equal(user?.usage.costUsd, 0.3);
+  assert.equal(user?.walletUsd, 9.7);
+  assert.deepEqual(user?.accountedTraceIds, ["trace_one", "trace_two"]);
+});
+
 test("a wallet-only account consumes the wallet and stops at zero", async (t) => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "multivibe-store-"));
   t.after(() => fs.rm(directory, { recursive: true, force: true }));

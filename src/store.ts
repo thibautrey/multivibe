@@ -33,6 +33,8 @@ type AccountCatalogSnapshot = Omit<Account, "usage" | "state">;
 
 const MAX_CREDIT_LEDGER = 500;
 const MAX_PAYMENT_AWARDS = 500;
+/** A replay gap spans one analytics batch; a bounded ring is plenty. */
+const MAX_ACCOUNTED_TRACES = 2000;
 const roundUsd = (value: number) => Math.round(value * 1e6) / 1e6;
 
 function appendCreditEntry(
@@ -821,13 +823,20 @@ export class AccountStore {
   /**
    * Accumulate usage for quota enforcement. Called for every completed client
    * request, so it only mutates memory; the regular flush timer persists it.
+   * Returns false when the trace was already accounted.
    */
   recordUserUsage(
     userId: string,
     delta: { requests?: number; tokens?: number; costUsd?: number },
-  ): void {
+    traceId?: string,
+  ): boolean {
     const user = this.inMemoryUsers.find((candidate) => candidate.id === userId);
-    if (!user) return;
+    if (!user) return false;
+    if (traceId) {
+      const accounted = user.accountedTraceIds;
+      if (accounted?.includes(traceId)) return false;
+      user.accountedTraceIds = [...(accounted ?? []), traceId].slice(-MAX_ACCOUNTED_TRACES);
+    }
     rollUsagePeriod(user);
     rollUserWindows(user);
     const cost = roundUsd(Math.max(0, delta.costUsd ?? 0));
@@ -879,6 +888,7 @@ export class AccountStore {
     this.dirty = true;
     this.revision += 1;
     this.scheduleFlush();
+    return true;
   }
 
   /**
