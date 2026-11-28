@@ -126,6 +126,8 @@ export type OnboardingRunResult = {
   scanned: number;
   sent: Array<{ userId: string; step: string }>;
   failed: Array<{ userId: string; step: string; error?: string }>;
+  /** Set when mail delivery is disabled or incomplete for this run. */
+  skipped?: "not_configured";
 };
 
 export type RunOnboardingJourneyOptions = {
@@ -135,6 +137,11 @@ export type RunOnboardingJourneyOptions = {
   now?: number;
   /** Dashboard origin; defaults to the public cloud URL. */
   appUrl?: string;
+  /**
+   * Whether account email is enabled and complete. Checked once per run so a
+   * disabled relay does not write a skipped delivery per member every hour.
+   */
+  mailReady?: () => Promise<boolean>;
   /** Override the journey, mostly for tests and advanced embeddings. */
   steps?: OnboardingStep[];
   logger?: { warn(message: string): void };
@@ -196,6 +203,10 @@ export async function runOnboardingJourney(
   result.scanned = users.length;
   const candidates = users.filter(isJourneyCandidate);
   if (candidates.length === 0) return result;
+
+  if (options.mailReady && !(await options.mailReady())) {
+    return { ...result, skipped: "not_configured" };
+  }
 
   const [accounts, apiKeys] = await Promise.all([
     options.store.listAccounts(),
