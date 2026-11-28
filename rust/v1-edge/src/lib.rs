@@ -17,6 +17,7 @@ mod headroom;
 mod idempotency;
 mod lease;
 mod images;
+mod model_billing;
 mod model_pricing;
 mod model_metadata;
 mod realtime_voice;
@@ -44,6 +45,7 @@ use bytes::Bytes;
 use chrono::{DateTime, Datelike, TimeZone, Utc};
 use futures_util::{StreamExt, future::join_all};
 use hmac::{Hmac, Mac};
+use model_billing::BillingRate;
 use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -4389,6 +4391,338 @@ fn parse_sse_events(text: &str) -> Vec<(String, Value)> {
         .collect()
 }
 
+/// Locate the blank line that terminates one SSE event. Returns the byte range
+/// of the event content and the range of the terminator itself.
+fn sse_event_boundary(buffer: &[u8]) -> Option<(usize, usize)> {
+    let mut index = 0;
+    while index < buffer.len() {
+        let first_end = match buffer[index] {
+            b'\r' => index + if buffer.get(index + 1) == Some(&b'\n') { 2 } else { 1 },
+            b'\n' => index + 1,
+            _ => {
+                index += 1;
+                continue;
+            }
+        };
+        match buffer.get(first_end) {
+            Some(b'\r') => {
+                let second_end =
+                    first_end + if buffer.get(first_end + 1) == Some(&b'\n') { 2 } else { 1 };
+                return Some((index, second_end));
+            }
+            Some(b'\n') => return Some((index, first_end + 1)),
+            _ => index = first_end,
+        }
+    }
+    None
+}
+
+fn usage_object_mut(value: &mut Value) -> Option<&mut Value> {
+    let Value::Object(map) = value else {
+        return None;
+    };
+    let has_usage = |container: &Value| {
+        container.get("usage").is_some_and(Value::is_object)
+    };
+    if map.get("usage").is_some_and(Value::is_object) {
+        return map.get_mut("usage");
+    }
+    let nested = ["response", "message"]
+        .into_iter()
+        .find(|key| map.get(*key).is_some_and(has_usage));
+    let key = nested?;
+    map.get_mut(key)
+        .and_then(|container| container.get_mut("usage"))
+}
+
+/// Token counts already seen in this stream. Anthropic reports input on
+/// `message_start` and only the final output on `message_delta`; keeping the
+/// input totals lets the last frame report one complete cost.
+#[derive(Default, Clone, Copy)]
+struct UsageTotals {
+    input: Option<u64>,
+    cached: u64,
+    cache_write: u64,
+}
+
+/// Add the operator-billed USD cost to the usage object the client reads.
+/// Upstream-reported costs are authoritative and left untouched.
+fn inject_usage_cost_with(
+    value: &mut Value,
+    rate: &BillingRate,
+    totals: &mut UsageTotals,
+) -> bool {
+    let Some(usage) = usage_object_mut(value) else {
+        return false;
+    };
+    if usage.get("cost").is_some_and(Value::is_number) {
+        return false;
+    }
+    let measured = [
+        "input_tokens",
+        "prompt_tokens",
+        "output_tokens",
+        "completion_tokens",
+        "total_tokens",
+    ]
+    .iter()
+    .any(|key| trace_number(usage.get(*key)).is_some());
+    if !measured && totals.input.is_none() {
+        return false;
+    }
+    let (input, cached, cache_write, output, _, _) = normalized_trace_usage(usage);
+    if let Some(input) = input {
+        totals.input = Some(input);
+        totals.cached = cached;
+        totals.cache_write = cache_write;
+    }
+    let Some(input) = totals.input else {
+        return false;
+    };
+    let cost = rate.cost(input, totals.cached, totals.cache_write, output);
+    let Some(number) = serde_json::Number::from_f64(cost) else {
+        return false;
+    };
+    usage["cost"] = Value::Number(number);
+    true
+}
+
+fn inject_usage_cost(value: &mut Value, rate: &BillingRate) -> bool {
+    inject_usage_cost_with(value, rate, &mut UsageTotals::default())
+}
+
+/// Incremental SSE rewriter that adds `usage.cost` without buffering the whole
+/// turn. Only complete events are held; a partial event stays until its blank
+/// line arrives (or the stream ends).
+struct UsageCostRewriter {
+    rate: BillingRate,
+    totals: UsageTotals,
+    buffer: Vec<u8>,
+    changed: bool,
+}
+
+impl UsageCostRewriter {
+    fn new(rate: BillingRate) -> Self {
+        Self {
+            rate,
+            totals: UsageTotals::default(),
+            buffer: Vec::new(),
+            changed: false,
+        }
+    }
+
+    fn push(&mut self, chunk: &[u8]) -> Bytes {
+        self.buffer.extend_from_slice(chunk);
+        let mut output = Vec::new();
+        while let Some((content_end, boundary_end)) = sse_event_boundary(&self.buffer) {
+            let event = self.buffer[..content_end].to_vec();
+            output.extend_from_slice(&self.rewrite_event(&event));
+            output.extend_from_slice(&self.buffer[content_end..boundary_end]);
+            self.buffer.drain(..boundary_end);
+        }
+        // A provider that never emits a blank line must not grow the buffer
+        // without bound; flush it unchanged and keep streaming.
+        if self.buffer.len() > SSE_MAX_EVENT_BYTES {
+            output.extend_from_slice(&self.buffer);
+            self.buffer.clear();
+        }
+        Bytes::from(output)
+    }
+
+    fn finish(&mut self) -> Bytes {
+        Bytes::from(std::mem::take(&mut self.buffer))
+    }
+
+    fn rewrite_event(&mut self, event: &[u8]) -> Vec<u8> {
+        let Ok(text) = std::str::from_utf8(event) else {
+            return event.to_vec();
+        };
+        let mut data = Vec::new();
+        let mut other = Vec::new();
+        for line in text.split(['\n', '\r']).filter(|line| !line.is_empty()) {
+            if let Some(value) = line.strip_prefix("data:") {
+                data.push(value.strip_prefix(' ').unwrap_or(value));
+            } else {
+                other.push(line);
+            }
+        }
+        if data.is_empty() {
+            return event.to_vec();
+        }
+        let joined = data.join("\n");
+        let mut rendered = joined.clone();
+        let mut event_changed = false;
+        if joined != "[DONE]"
+            && let Ok(mut value) = serde_json::from_str::<Value>(&joined)
+            && inject_usage_cost_with(&mut value, &self.rate, &mut self.totals)
+            && let Ok(serialized) = serde_json::to_string(&value)
+        {
+            rendered = serialized;
+            event_changed = true;
+        }
+        if !event_changed {
+            // Nothing to change in this event; keep its exact bytes.
+            return event.to_vec();
+        }
+        self.changed = true;
+        // The original blank-line terminator is appended by `push`, so the
+        // rebuilt content must not end with a line break of its own.
+        let mut output = other.join("\n");
+        if !output.is_empty() {
+            output.push('\n');
+        }
+        output.push_str("data: ");
+        output.push_str(&rendered);
+        output.into_bytes()
+    }
+}
+
+/// Rewrite a fully buffered response body (JSON or SSE) with the billed cost.
+fn with_response_cost(body: Bytes, content_type: &str, rate: Option<&BillingRate>) -> Bytes {
+    let Some(rate) = rate else {
+        return body;
+    };
+    let Ok(text) = std::str::from_utf8(&body) else {
+        return body;
+    };
+    let is_sse = content_type
+        .to_ascii_lowercase()
+        .contains("text/event-stream");
+    if is_sse {
+        let mut rewriter = UsageCostRewriter::new(*rate);
+        let mut output = rewriter.push(body.as_ref());
+        let tail = rewriter.finish();
+        if !tail.is_empty() {
+            let mut combined = Vec::with_capacity(output.len() + tail.len());
+            combined.extend_from_slice(&output);
+            combined.extend_from_slice(&tail);
+            output = Bytes::from(combined);
+        }
+        return if rewriter.changed { output } else { body };
+    }
+    let Ok(mut value) = serde_json::from_str::<Value>(text) else {
+        return body;
+    };
+    if !inject_usage_cost(&mut value, rate) {
+        return body;
+    }
+    Bytes::from(serde_json::to_vec(&value).unwrap_or_else(|_| body.to_vec()))
+}
+
+#[test]
+fn usage_cost_is_added_to_chat_and_response_usage() {
+    let rate = BillingRate {
+        input_per_1m: 10.0,
+        cached_input_per_1m: 1.0,
+        output_per_1m: 20.0,
+    };
+    let mut chat = json!({
+        "usage": {
+            "prompt_tokens": 1_000_000,
+            "completion_tokens": 100_000,
+            "prompt_tokens_details": {"cached_tokens": 400_000}
+        }
+    });
+    assert!(inject_usage_cost(&mut chat, &rate));
+    assert!((chat["usage"]["cost"].as_f64().unwrap() - 8.4).abs() < 1e-9);
+
+    let mut response = json!({
+        "response": {"usage": {"input_tokens": 1_000_000, "output_tokens": 100_000}}
+    });
+    assert!(inject_usage_cost(&mut response, &rate));
+    assert!((response["response"]["usage"]["cost"].as_f64().unwrap() - 12.0).abs() < 1e-9);
+
+    let mut anthropic = json!({
+        "type": "message",
+        "usage": {"input_tokens": 1_000_000, "output_tokens": 100_000}
+    });
+    assert!(inject_usage_cost(&mut anthropic, &rate));
+    assert!(anthropic["usage"]["cost"].as_f64().is_some());
+}
+
+#[test]
+fn upstream_cost_wins_and_empty_usage_is_ignored() {
+    let rate = BillingRate {
+        input_per_1m: 10.0,
+        cached_input_per_1m: 1.0,
+        output_per_1m: 20.0,
+    };
+    let mut reported = json!({"usage": {"prompt_tokens": 10, "cost": 1.5}});
+    assert!(!inject_usage_cost(&mut reported, &rate));
+    assert_eq!(reported["usage"]["cost"], 1.5);
+
+    let mut empty = json!({"usage": {}});
+    assert!(!inject_usage_cost(&mut empty, &rate));
+    assert!(empty["usage"].get("cost").is_none());
+}
+
+#[test]
+fn sse_rewriter_handles_partial_events_and_preserves_unrelated_frames() {
+    let rate = BillingRate {
+        input_per_1m: 10.0,
+        cached_input_per_1m: 1.0,
+        output_per_1m: 20.0,
+    };
+    let mut rewriter = UsageCostRewriter::new(rate);
+    let keepalive = "event: ping\ndata: {\"type\":\"ping\"}\n\n";
+    assert_eq!(
+        rewriter.push(keepalive.as_bytes()).as_ref(),
+        keepalive.as_bytes()
+    );
+    let frame = "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1000000,\"completion_tokens\":100000,\"prompt_tokens_details\":{\"cached_tokens\":400000}}}\n\n";
+    let split = frame.len() / 2;
+    assert!(rewriter.push(&frame.as_bytes()[..split]).is_empty());
+    let output = rewriter.push(&frame.as_bytes()[split..]);
+    let output = String::from_utf8(output.to_vec()).unwrap();
+    assert!(rewriter.changed);
+    assert!(output.ends_with("\n\n") && !output.ends_with("\n\n\n"), "{output:?}");
+    let parsed = parse_sse_events(&output);
+    let usage = &parsed[0].1["usage"];
+    assert!((usage["cost"].as_f64().unwrap() - 8.4).abs() < 1e-9);
+}
+
+#[test]
+fn buffered_json_and_sse_bodies_receive_cost() {
+    let rate = BillingRate {
+        input_per_1m: 10.0,
+        cached_input_per_1m: 1.0,
+        output_per_1m: 20.0,
+    };
+    let body = Bytes::from(
+        json!({"usage": {"prompt_tokens": 1_000_000, "completion_tokens": 0}}).to_string(),
+    );
+    let rewritten = with_response_cost(body.clone(), "application/json", Some(&rate));
+    let value: Value = serde_json::from_slice(&rewritten).unwrap();
+    assert!((value["usage"]["cost"].as_f64().unwrap() - 10.0).abs() < 1e-9);
+    assert_eq!(with_response_cost(body.clone(), "application/json", None), body);
+
+    let sse = Bytes::from(
+        "data: {\"usage\":{\"prompt_tokens\":1000000,\"completion_tokens\":0}}\n\n".to_owned(),
+    );
+    let rewritten = with_response_cost(sse, "text/event-stream", Some(&rate));
+    assert!(String::from_utf8_lossy(&rewritten).contains("\"cost\":10.0"));
+}
+
+#[test]
+fn anthropic_split_usage_reports_complete_cost() {
+    let rate = BillingRate {
+        input_per_1m: 10.0,
+        cached_input_per_1m: 1.0,
+        output_per_1m: 20.0,
+    };
+    let mut rewriter = UsageCostRewriter::new(rate);
+    let start = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1000000,\"output_tokens\":1}}}\n\n";
+    let delta = "event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":100000}}\n\n";
+    let first = rewriter.push(start.as_bytes());
+    assert!(parse_sse_events(&String::from_utf8(first.to_vec()).unwrap())[0].1
+        ["message"]["usage"]["cost"]
+        .as_f64()
+        .is_some());
+    let second = rewriter.push(delta.as_bytes());
+    let events = parse_sse_events(&String::from_utf8(second.to_vec()).unwrap());
+    assert_eq!(events[0].1["usage"]["cost"].as_f64(), Some(12.0));
+}
+
 fn response_from_sse(text: &str, model: &str) -> Value {
     let mut completed = None;
     let mut output_text = String::new();
@@ -4598,6 +4932,8 @@ struct StreamingReply {
     dialect: ClientDialect,
     requested_model: String,
     provider: String,
+    /// Operator-billed rate for this member request, when one is configured.
+    billing: Option<BillingRate>,
     trace: Option<StreamingTrace>,
     capacity_lease: AdmissionLease,
     activity_lease: Option<ActivityLease>,
@@ -5783,6 +6119,9 @@ struct TraceContext {
     requested_model: Option<String>,
     resolved_model: Option<String>,
     model: Option<String>,
+    /// Operator-billed rate for this request, when the model has one. An
+    /// operator rate replaces the catalog estimate for traces and usage quota.
+    billing: Option<BillingRate>,
     account_id: Option<String>,
     account_email: Option<String>,
     provider: Option<String>,
@@ -6758,10 +7097,15 @@ impl TraceSink {
             entry["tokensTotal"] = total.into();
             // Decisions pricing is endpoint-specific (including free output).
             // Do not apply the model's text-generation pricing to these calls.
+            let operator_priced = context.billing.is_some()
+                && !context.route.ends_with("/decisions")
+                && !context.route.contains("/images/");
             let cost = if context.route.ends_with("/decisions") {
                 None
             } else if context.route.contains("/images/") {
                 image_trace_cost(context.resolved_model.as_deref().or(context.model.as_deref()), usage)
+            } else if let Some(rate) = context.billing {
+                Some(rate.cost(input.unwrap_or(0), cached, cache_write, output))
             } else { trace_cost(
                 context
                     .resolved_model
@@ -6774,14 +7118,16 @@ impl TraceSink {
             ) };
             if let Some(cost) = cost.and_then(serde_json::Number::from_f64) {
                 entry["costUsd"] = Value::Number(cost);
-                entry["pricingVersion"] = Value::String(
+                entry["pricingVersion"] = Value::String(if operator_priced {
+                    "operator".to_owned()
+                } else {
                     context
                         .resolved_model
                         .as_deref()
                         .or(context.model.as_deref())
                         .and_then(model_pricing::version)
-                        .unwrap_or_else(|| TRACE_PRICING_VERSION.to_owned()),
-                );
+                        .unwrap_or_else(|| TRACE_PRICING_VERSION.to_owned())
+                });
                 entry["costStatus"] = Value::String("estimated".to_owned());
             } else {
                 entry["costStatus"] = Value::String(
@@ -7476,6 +7822,7 @@ fn build_trace_context(
         requested_model,
         resolved_model,
         model,
+        billing: None,
         account_id: account.map(|value| value.id.clone()),
         account_email: account.and_then(|value| value.email.clone()),
         provider: account.map(normalize_provider),
@@ -8260,6 +8607,25 @@ async fn proxy_inference(
     } else {
         image_aware_routing_model(&store, &catalog, body, &routing_model)
     };
+    // Report the operator's billed cost for any request whose model has a
+    // configured rate; catalog prices remain a client-side estimate otherwise.
+    let billing_model = if !requested_model.trim().is_empty() {
+        requested_model.as_str()
+    } else if !routing_model.trim().is_empty() {
+        routing_model.as_str()
+    } else {
+        default_model
+    };
+    let billing = if decisions_route || image_route {
+        None
+    } else {
+        model_billing::resolve(
+            store.settings.model_billing.as_ref(),
+            store.settings.off_peak.as_ref(),
+            billing_model,
+            now_ms() as i64,
+        )
+    };
     // Model access is checked after aliases and the image override have resolved
     // so a member cannot reach a blocked model through another name. Voice keeps
     // its configured local/advanced models rather than exposing them as choices.
@@ -8518,6 +8884,8 @@ async fn proxy_inference(
                     attempted,
                     "client-request",
                 );
+                trace_context.billing = billing;
+                client_context.billing = billing;
                 if account_is_confidential(&account) || image_route {
                     trace_context.request_body = None;
                     client_context.request_body = None;
@@ -8800,6 +9168,7 @@ async fn proxy_inference(
                             &clear_body,
                             confidential_reply.headers,
                             &chat_tools,
+                            billing.as_ref(),
                         )
                     } else {
                         BufferedReply {
@@ -9093,6 +9462,7 @@ async fn proxy_inference(
                         dialect: client_dialect(path),
                         requested_model: requested_model.clone().if_empty_then(default_model),
                         provider: provider.clone(),
+                        billing,
                         admission_note,
                         admission: state.config.admission_policy_enabled.then(|| {
                             StreamAdmission {
@@ -9123,6 +9493,7 @@ async fn proxy_inference(
                     &bytes,
                     response_headers,
                     &chat_tools,
+                    billing.as_ref(),
                 );
                 let outcome = buffered_trace_outcome(&reply, &content_type, bytes.is_empty());
                 let completed_at = outcome.completed_at;
@@ -9398,6 +9769,7 @@ fn render_buffered_success(
     bytes: &Bytes,
     mut upstream_headers: Vec<(String, String)>,
     chat_tools: &chat_tools::ChatTools,
+    billing: Option<&BillingRate>,
 ) -> BufferedReply {
     if path.ends_with("/embeddings") || path.ends_with("/decisions") || images::is_image_path(path) {
         return BufferedReply {
@@ -9471,7 +9843,11 @@ fn render_buffered_success(
             return BufferedReply {
                 status: StatusCode::OK,
                 headers: upstream_headers,
-                body: Bytes::from(anthropic_stream_from_response(&output, model)),
+                body: with_response_cost(
+                    Bytes::from(anthropic_stream_from_response(&output, model)),
+                    "text/event-stream",
+                    billing,
+                ),
             };
         }
         output = responses_to_anthropic(&output, model);
@@ -9483,13 +9859,21 @@ fn render_buffered_success(
             return BufferedReply {
                 status: StatusCode::OK,
                 headers: upstream_headers,
-                body: Bytes::from(chat_completion_sse(&output)),
+                body: with_response_cost(
+                    Bytes::from(chat_completion_sse(&output)),
+                    "text/event-stream",
+                    billing,
+                ),
             };
         }
         return BufferedReply {
             status: StatusCode::OK,
             headers: upstream_headers,
-            body: Bytes::from(response_completed_sse(&output)),
+            body: with_response_cost(
+                Bytes::from(response_completed_sse(&output)),
+                "text/event-stream",
+                billing,
+            ),
         };
     }
     upstream_headers.retain(|(name, _)| name != "content-type");
@@ -9497,7 +9881,11 @@ fn render_buffered_success(
     BufferedReply {
         status: StatusCode::OK,
         headers: upstream_headers,
-        body: Bytes::from(serde_json::to_vec(&output).unwrap_or_else(|_| b"{}".to_vec())),
+        body: with_response_cost(
+            Bytes::from(serde_json::to_vec(&output).unwrap_or_else(|_| b"{}".to_vec())),
+            "application/json",
+            billing,
+        ),
     }
 }
 
@@ -10639,12 +11027,14 @@ fn streaming_response(reply: StreamingReply) -> Response {
     let capacity_lease = reply.capacity_lease;
     let activity_lease = reply.activity_lease;
     let heartbeat_interval = reply.stream_heartbeat;
+    let billing = reply.billing;
     let body = stream! {
         // The lease lives for exactly as long as the response body. Dropping
         // the client body cancels this generator and releases the account.
         let _capacity_lease = capacity_lease;
         let _activity_lease = activity_lease;
         let mut stream_error: Option<String> = None;
+        let mut rewriter = billing.map(UsageCostRewriter::new);
         // Emit one heartbeat immediately: a proxied client only receives response
         // headers once the first body byte arrives. Upstream prefill on a long
         // conversation can otherwise idle past Cloudflare's 100s origin timeout.
@@ -10671,6 +11061,10 @@ fn streaming_response(reply: StreamingReply) -> Response {
                                 }
                             }
                             observer.push(&chunk);
+                            let chunk = match rewriter.as_mut() {
+                                Some(rewriter) => rewriter.push(&chunk),
+                                None => chunk,
+                            };
                             yield Ok::<Bytes, Infallible>(chunk);
                             if observer.terminal {
                                 break;
@@ -10710,7 +11104,14 @@ fn streaming_response(reply: StreamingReply) -> Response {
                         Some(Ok(chunk)) => {
                             if let Some(trace) = trace.as_mut() { trace.observe(&chunk); }
                             let output = converter.push(&chunk);
-                            if !output.is_empty() { yield Ok::<Bytes, Infallible>(Bytes::from(output)); }
+                            if !output.is_empty() {
+                                let output = Bytes::from(output);
+                                let output = match rewriter.as_mut() {
+                                    Some(rewriter) => rewriter.push(&output),
+                                    None => output,
+                                };
+                                yield Ok::<Bytes, Infallible>(output);
+                            }
                             if let Some(message) = converter.failed.clone() {
                                 stream_error = Some(message);
                                 break;
@@ -10731,7 +11132,14 @@ fn streaming_response(reply: StreamingReply) -> Response {
                             let message = error.to_string();
                             stream_error = Some(message.clone());
                             let output = converter.fail(&message);
-                            if !output.is_empty() { yield Ok::<Bytes, Infallible>(Bytes::from(output)); }
+                            if !output.is_empty() {
+                                let output = Bytes::from(output);
+                                let output = match rewriter.as_mut() {
+                                    Some(rewriter) => rewriter.push(&output),
+                                    None => output,
+                                };
+                                yield Ok::<Bytes, Infallible>(output);
+                            }
                             break;
                         }
                         None => break,
@@ -10743,10 +11151,23 @@ fn streaming_response(reply: StreamingReply) -> Response {
             }
             if stream_error.is_none() {
                 let output = converter.finish_eof();
-                if !output.is_empty() { yield Ok::<Bytes, Infallible>(Bytes::from(output)); }
+                if !output.is_empty() {
+                    let output = Bytes::from(output);
+                    let output = match rewriter.as_mut() {
+                        Some(rewriter) => rewriter.push(&output),
+                        None => output,
+                    };
+                    yield Ok::<Bytes, Infallible>(output);
+                }
                 if converter.failed.is_some() {
                     stream_error = converter.failed.clone();
                 }
+            }
+        }
+        if let Some(rewriter) = rewriter.as_mut() {
+            let tail = rewriter.finish();
+            if !tail.is_empty() {
+                yield Ok::<Bytes, Infallible>(tail);
             }
         }
         if let Some(trace) = trace.as_mut() {

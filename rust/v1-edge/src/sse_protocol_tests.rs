@@ -265,6 +265,7 @@ async fn assert_held_open_terminal_closes(transform: StreamTransform, dialect: C
         dialect,
         requested_model: "test-model".into(),
         provider: "openai-compatible".into(),
+        billing: None,
         trace: None,
         capacity_lease: AdmissionLease {
             controller: Arc::new(AdmissionController::new(Arc::new(AtomicU64::new(0)))),
@@ -311,6 +312,71 @@ async fn responses_to_chat_terminal_releases_held_open_socket() {
 async fn chat_to_responses_terminal_releases_held_open_socket() {
     assert_held_open_terminal_closes(StreamTransform::ChatToResponse, ClientDialect::Responses)
         .await;
+}
+
+#[tokio::test]
+async fn billed_passthrough_stream_reports_usage_cost() {
+    use axum::routing::get;
+    use http_body_util::BodyExt;
+    let wire = "data: {\"object\":\"chat.completion.chunk\",\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: {\"object\":\"chat.completion.chunk\",\"choices\":[],\"usage\":{\"prompt_tokens\":1000000,\"completion_tokens\":100000,\"total_tokens\":1100000}}\n\ndata: [DONE]\n\n";
+    let upstream = Router::new().route(
+        "/sse",
+        get(move || async move {
+            let body = stream! {
+                yield Ok::<Bytes, Infallible>(Bytes::from_static(wire.as_bytes()));
+            };
+            Response::builder()
+                .header("content-type", "text/event-stream")
+                .body(Body::from_stream(body))
+                .unwrap()
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let upstream = reqwest::get(format!("http://{address}/sse")).await.unwrap();
+    let response = streaming_response(StreamingReply {
+        chat_tools: chat_tools::ChatTools::default(),
+        status: StatusCode::OK,
+        headers: vec![("content-type".into(), "text/event-stream".into())],
+        upstream,
+        transform: StreamTransform::None,
+        dialect: ClientDialect::Chat,
+        requested_model: "test-model".into(),
+        provider: "openai-compatible".into(),
+        billing: Some(BillingRate {
+            input_per_1m: 10.0,
+            cached_input_per_1m: 1.0,
+            output_per_1m: 20.0,
+        }),
+        trace: None,
+        capacity_lease: AdmissionLease {
+            controller: Arc::new(AdmissionController::new(Arc::new(AtomicU64::new(0)))),
+            account_id: None,
+            application: None,
+            borrowed_from_grace: false,
+        },
+        activity_lease: None,
+        stream_heartbeat: Duration::from_secs(15),
+        admission: None,
+        admission_note: None,
+    });
+    let result =
+        tokio::time::timeout(Duration::from_secs(10), response.into_body().collect()).await;
+    task.abort();
+    let text = String::from_utf8(
+        result
+            .expect("terminal frame must close the stream")
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    let usage = parse_sse_events(&text)
+        .into_iter()
+        .find_map(|(_, event)| event.get("usage").cloned())
+        .expect("usage frame");
+    assert_eq!(usage["cost"].as_f64(), Some(12.0), "{text}");
 }
 
 #[test]
