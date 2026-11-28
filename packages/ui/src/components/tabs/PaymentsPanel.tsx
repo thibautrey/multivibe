@@ -21,6 +21,9 @@ type PackDraft = {
   enabled: boolean;
 };
 
+/** Timestamp of the last automatic onboarding retry, to stop redirect loops. */
+const STRIPE_REFRESH_GUARD = "multivibe.connect.refresh-at";
+
 function errorText(error: unknown, fallback: string): string {
   if (error instanceof ApiError) {
     if (error.message) {
@@ -300,17 +303,18 @@ export function PaymentsPanel({ api }: Props) {
     const params = new URLSearchParams(window.location.search);
     const returned = params.get("connect");
     if (returned) {
-      setNotice(
-        returned === "refresh"
-          ? tr("The Stripe onboarding link expired. Start a new one from Connect Stripe.")
-          : tr("Stripe onboarding finished. Payout capabilities are updating."),
-      );
       const url = new URL(window.location.href);
       url.searchParams.delete("connect");
       window.history.replaceState({}, "", url.toString());
     }
     void load();
     if (returned === "return") {
+      setNotice(tr("Stripe onboarding finished. Payout capabilities are updating."));
+      try {
+        window.sessionStorage.removeItem(STRIPE_REFRESH_GUARD);
+      } catch {
+        // Private modes can refuse storage; the guard is only an optimisation.
+      }
       // Coming back from Stripe: pull the fresh capabilities so the admin does
       // not have to press "refresh" right after finishing the hosted flow.
       void (async () => {
@@ -321,6 +325,50 @@ export function PaymentsPanel({ api }: Props) {
         }
         await load();
       })();
+    }
+    if (returned === "refresh") {
+      // Stripe redirects here when a single-use link expired. Mint a new one and
+      // go straight back, once per minute so a broken account cannot bounce the
+      // browser between Stripe and the dashboard.
+      let lastAttempt = 0;
+      try {
+        lastAttempt = Number(window.sessionStorage.getItem(STRIPE_REFRESH_GUARD) ?? 0);
+      } catch {
+        lastAttempt = 0;
+      }
+      if (Date.now() - lastAttempt < 60_000) {
+        setNotice(
+          tr("The Stripe onboarding link expired. Start a new one with the Stripe button below."),
+        );
+      } else {
+        try {
+          window.sessionStorage.setItem(STRIPE_REFRESH_GUARD, String(Date.now()));
+        } catch {
+          // Ignore storage failures.
+        }
+        setNotice(tr("The Stripe onboarding link expired. Opening a new one…"));
+        void (async () => {
+          try {
+            const result = (await api("payments/connect/onboarding", {
+              method: "POST",
+            })) as { url?: string };
+            if (result?.url) {
+              window.location.assign(result.url);
+              return;
+            }
+          } catch {
+            // Fall through to the manual button.
+          }
+          try {
+            window.sessionStorage.removeItem(STRIPE_REFRESH_GUARD);
+          } catch {
+            // Ignore storage failures.
+          }
+          setNotice(
+            tr("The Stripe onboarding link expired. Start a new one with the Stripe button below."),
+          );
+        })();
+      }
     }
     // `load` only depends on the stable api function.
     // eslint-disable-next-line react-hooks/exhaustive-deps

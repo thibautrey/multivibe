@@ -305,7 +305,9 @@ export function createMarketplaceApp(options: MarketplaceAppOptions): express.Ex
     res.json({ instance: instanceView(instance) });
   });
 
-  instanceRouter.post("/connect/onboarding", idempotency, async (req, res) => {
+  // No idempotency cache: a Stripe account link is single-use and expires
+  // within minutes, so replaying a cached URL bounces the admin to refresh_url.
+  instanceRouter.post("/connect/onboarding", async (req, res) => {
     try {
       const result = await broker.connectOnboarding(req.instance as Instance, {
         returnUrl: typeof req.body?.returnUrl === "string" ? req.body.returnUrl : undefined,

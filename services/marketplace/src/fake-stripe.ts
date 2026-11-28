@@ -51,7 +51,12 @@ export class FakeStripe implements StripeGateway {
 
   async createAccountLink(accountId: string): Promise<StripeAccountLink> {
     this.accountLinks += 1;
-    return { url: `https://connect.stripe.test/${accountId}`, expires_at: Date.now() + 300_000 };
+    // Real Stripe account links are single-use, so every call must look
+    // different: a replayed URL would bounce the admin to refresh_url.
+    return {
+      url: `https://connect.stripe.test/${accountId}/${this.accountLinks}`,
+      expires_at: Date.now() + 300_000,
+    };
   }
 
   async createLoginLink(accountId: string): Promise<{ url: string }> {

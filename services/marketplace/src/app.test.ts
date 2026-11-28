@@ -150,6 +150,19 @@ test("signed instance API: onboarding, checkout, idempotency and events", async 
     );
     assert.equal(onboarding.status, 200);
     assert.match(onboarding.body.url, /connect\.stripe\.test/);
+
+    // A second click must mint a fresh single-use link, not replay the first.
+    const freshLink = await signedFetch(
+      harness.baseUrl,
+      secret,
+      "POST",
+      "/v1/connect/onboarding",
+      {},
+      { "idempotency-key": "onboard-1" },
+    );
+    assert.equal(freshLink.status, 200);
+    assert.equal(freshLink.body.accountId, onboarding.body.accountId);
+    assert.notEqual(freshLink.body.url, onboarding.body.url);
     harness.stripe.enableCharges(onboarding.body.accountId);
     await harness.broker.connectStatus(harness.broker.requireInstance(secret), { refresh: true });
 
