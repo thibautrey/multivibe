@@ -19,6 +19,7 @@ import {
 import { smtpConfigFromEnv, type SmtpConfig } from "../../notifications/config.js";
 import { resolveMailConfig } from "../../notifications/settings.js";
 import { createNotificationService } from "../../notifications/service.js";
+import type { NotificationDeliveryLog } from "../../notifications/deliveries.js";
 
 /**
  * Admin-managed email delivery.
@@ -39,6 +40,8 @@ export type AdminNotificationsOptions = {
   fetchImpl?: GoogleFetch;
   /** Injectable transport for the test-send route. */
   transport?: EmailTransport;
+  /** History of attempted account emails, shared with the notification service. */
+  deliveryLog?: NotificationDeliveryLog;
   /** Environment SMTP settings; production reads `process.env` at boot. */
   env?: SmtpConfig;
   now?: () => number;
@@ -174,6 +177,22 @@ export function createAdminNotificationsRouter(
   router.get("/", async (req, res) => {
     res.setHeader("cache-control", "no-store");
     res.json(await statusPayload(req, options));
+  });
+
+  /**
+   * Newest first, bounded by the log's retention window. The dashboard shows
+   * this as its own section, next to the delivery settings that produced it.
+   */
+  router.get("/deliveries", async (req, res) => {
+    const requested = Number(req.query.limit);
+    const limit = Number.isFinite(requested)
+      ? Math.max(1, Math.min(Math.floor(requested), 200))
+      : 50;
+    const deliveries = options.deliveryLog
+      ? await options.deliveryLog.list(limit)
+      : [];
+    res.setHeader("cache-control", "no-store");
+    res.json({ deliveries });
   });
 
   router.put("/", async (req, res) => {
@@ -390,6 +409,7 @@ export function createAdminNotificationsRouter(
     const service = createNotificationService({
       loadConfig: async () => config,
       ...(options.transport ? { transport: options.transport } : {}),
+      ...(options.deliveryLog ? { deliveryLog: options.deliveryLog } : {}),
     });
     const result = await service.sendNotification(
       { to, type: "test_email", data: {} },

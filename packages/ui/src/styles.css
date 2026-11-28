@@ -2671,15 +2671,29 @@ details summary {
   align-items: start;
 }
 
-/* Three settings sections instead of one long stack of cards. */
+/* Three settings sections plus the sent history. */
 .email-settings-tabs {
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+@media (max-width: 900px) {
+  .email-settings-tabs {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 
 @media (max-width: 640px) {
   .email-settings-tabs {
     grid-template-columns: minmax(0, 1fr);
   }
+}
+
+/* Failure reasons can be long; wrap them instead of widening the table. */
+.email-delivery-detail {
+  max-width: 420px;
+  overflow-wrap: anywhere;
+  color: var(--muted-strong);
+  font-size: 12px;
 }
 
 .email-settings .form-grid + .inline,

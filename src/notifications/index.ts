@@ -3,9 +3,16 @@ export {
   createNotificationService,
   notifyUserEvent,
   sendNotification,
+  setDefaultNotificationDeliveryLog,
   type NotificationLogger,
   type NotificationServiceOptions,
 } from "./service.js";
+export {
+  NotificationDeliveryLog,
+  type NotificationDelivery,
+  type NotificationDeliveryInput,
+  type NotificationDeliveryStatus,
+} from "./deliveries.js";
 export {
   escapeHtml,
   formatUsd,

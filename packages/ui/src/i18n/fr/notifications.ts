@@ -85,4 +85,27 @@ export default {
   "Set MULTIVIBE_SMTP_ENABLED, SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD and SMTP_FROM in the container environment, then restart it.":
     "Définissez MULTIVIBE_SMTP_ENABLED, SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD et SMTP_FROM dans l'environnement du conteneur, puis redémarrez-le.",
   "Email settings sections": "Sections des réglages e-mail",
+  "Sent emails": "E-mails envoyés",
+  "Sent at": "Envoyé le",
+  Type: "Type",
+  Recipient: "Destinataire",
+  Detail: "Détail",
+  Sent: "Envoyé",
+  Failed: "Échec",
+  Skipped: "Ignoré",
+  "No email sent yet.": "Aucun e-mail envoyé pour le moment.",
+  "1 attempt": "1 tentative",
+  "Send a test email to confirm delivery, or wait for the first account notification.":
+    "Envoyez un e-mail de test pour confirmer la livraison, ou attendez la première notification de compte.",
+  "Every attempt this instance made, newest first. Message bodies are never stored here.":
+    "Toutes les tentatives de cette instance, les plus récentes en premier. Le contenu des messages n’est jamais conservé ici.",
+  "Balance low": "Solde bas",
+  "Top-up credited": "Rechargement crédité",
+  "Credit added": "Crédit ajouté",
+  "Test email": "E-mail de test",
+  "Spend limit reached": "Limite de dépenses atteinte",
+  "Notifications are disabled.": "Les notifications sont désactivées.",
+  "Configuration is incomplete.": "La configuration est incomplète.",
+  "No valid address.": "Aucune adresse valide.",
+  "Account not found.": "Compte introuvable.",
 };

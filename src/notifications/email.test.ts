@@ -1,8 +1,12 @@
 import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 import type { AccountStore } from "../store.js";
 import type { User } from "../types.js";
 import type { SmtpConfig } from "./config.js";
+import { NotificationDeliveryLog } from "./deliveries.js";
 import { NotificationService } from "./service.js";
 import { renderNotification } from "./templates.js";
 import type {
@@ -417,4 +421,89 @@ test("transport failures return failed and redact credentials from logs", async 
   assert.ok(logged[0].includes("[redacted]"));
   assert.ok(!logged[0].includes(PASSWORD));
   assert.ok(!logged[0].includes(USERNAME));
+});
+
+test("delivery outcomes are recorded without the message body", async (t) => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "multivibe-email-log-"));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const log = new NotificationDeliveryLog(path.join(directory, "notification-deliveries.jsonl"));
+  const { store } = storeWith([makeUser("usr_1", "sam@example.com")]);
+
+  const sent = new NotificationService({
+    config: smtpConfig(),
+    transport: recordingTransport().transport,
+    logger: null,
+    deliveryLog: log,
+  });
+  await sent.notifyUserEvent(store, "usr_1", {
+    type: "credit_added",
+    data: { amountUsd: 5, note: "Private note" },
+  });
+
+  const failing = new NotificationService({
+    config: smtpConfig(),
+    transport: { async send() { throw new Error("mailbox full"); } },
+    logger: null,
+    deliveryLog: log,
+  });
+  await failing.notifyUserEvent(store, "usr_1", {
+    type: "balance_low",
+    data: { balanceUsd: 1 },
+  });
+
+  const disabled = new NotificationService({
+    config: smtpConfig({ enabled: false }),
+    transport: recordingTransport().transport,
+    logger: null,
+    deliveryLog: log,
+  });
+  await disabled.notifyUserEvent(store, "usr_1", {
+    type: "topup_succeeded",
+    data: { amountUsd: 10 },
+  });
+
+  const entries = await log.list();
+  assert.deepEqual(
+    entries.map((entry) => [entry.type, entry.status]),
+    [
+      ["topup_succeeded", "skipped"],
+      ["balance_low", "failed"],
+      ["credit_added", "sent"],
+    ],
+  );
+  assert.equal(entries[0].reason, "disabled");
+  assert.equal(entries[0].userId, "usr_1");
+  assert.equal(entries[1].error, "mailbox full");
+  assert.equal(entries[2].to, "sam@example.com");
+  assert.equal(entries[2].provider, "smtp");
+  assert.equal(entries[2].messageId, "test-message-id");
+
+  // Routing metadata only: the rendered subject and body never reach disk.
+  const raw = await fs.readFile(log.path, "utf8");
+  assert.ok(!raw.includes("Private note"));
+  assert.ok(!raw.includes("amountUsd"));
+  assert.ok(!raw.includes("<html"));
+});
+
+test("an invalid recipient is recorded as a skip, not a send", async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "multivibe-email-log-"));
+  const log = new NotificationDeliveryLog(path.join(directory, "notification-deliveries.jsonl"));
+  const service = new NotificationService({
+    config: smtpConfig(),
+    transport: recordingTransport().transport,
+    logger: null,
+    deliveryLog: log,
+  });
+
+  const result = await service.sendNotification({
+    to: "not-an-address",
+    type: "test_email",
+    data: {},
+  });
+  assert.equal(result.status, "skipped");
+  const entries = await log.list();
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].status, "skipped");
+  assert.equal(entries[0].reason, "missing_email");
+  await fs.rm(directory, { recursive: true, force: true });
 });

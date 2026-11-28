@@ -225,6 +225,20 @@ The call is safe inside a request or payment poller: it never throws for
 configuration or delivery problems. Callers that need observability can inspect
 the returned `status` and log it themselves.
 
+## Delivery history
+
+Every attempt is appended to `notification-deliveries.jsonl` next to the
+credentials file; set `NOTIFICATION_DELIVERY_LOG_PATH` to move it. Each line
+holds the recipient, the event type, the outcome (`sent`, `failed`, `skipped`),
+the skip reason or sanitized error, the provider and the Message-ID. The
+rendered subject and body are never written, and the file is `0600` like the
+credentials file.
+
+The dashboard's **Notifications → Sent emails** tab lists the newest attempts,
+including the skips that explain why a member received nothing. The log is
+bounded to 500 entries and 512 KiB: past that, the oldest lines are dropped.
+An empty list only means no attempt was recorded since this version started.
+
 ## Security notes
 
 - All interpolated values are HTML-escaped before entering the layout or an
