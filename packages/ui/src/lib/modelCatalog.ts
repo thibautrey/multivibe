@@ -196,6 +196,10 @@ export function modelKey(id: string): string {
  * Member view of the catalog: only the member's allow-list, and never the
  * instance operator's MultiVibe Cloud models. A route backed by one of the
  * member's own accounts stays visible even when Cloud exposes the same id.
+ *
+ * Members never load provider accounts, so account health cannot mark a route
+ * ready here. The edge only lists the models a member may route, so every
+ * surviving route is usable.
  */
 export function memberCatalog(catalog: CatalogEntry[], cloudModelIds: string[], allowedModels?: string[]): CatalogEntry[] {
   const allowed = (allowedModels ?? []).map(modelKey).filter(Boolean);
@@ -204,11 +208,13 @@ export function memberCatalog(catalog: CatalogEntry[], cloudModelIds: string[], 
   return catalog
     .map((model) => ({
       ...model,
-      routes: model.routes.filter((route) => {
-        if (route.source === 'cloud' || route.accessSource === 'cloud') return false;
-        if (!route.accountId && cloudKeys.has(modelKey(route.modelId))) return false;
-        return !allowedKeys || allowedKeys.has(modelKey(model.id)) || allowedKeys.has(modelKey(route.modelId));
-      }),
+      routes: model.routes
+        .filter((route) => {
+          if (route.source === 'cloud' || route.accessSource === 'cloud') return false;
+          if (!route.accountId && cloudKeys.has(modelKey(route.modelId))) return false;
+          return !allowedKeys || allowedKeys.has(modelKey(model.id)) || allowedKeys.has(modelKey(route.modelId));
+        })
+        .map((route) => route.ready ? route : { ...route, ready: true }),
     }))
     .filter((model) => model.routes.length > 0);
 }
