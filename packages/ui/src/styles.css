@@ -3945,12 +3945,30 @@ body:has(> .modal-backdrop) {
 }
 
 .trace-view-tabs {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  display: flex;
   gap: 5px;
+  min-width: 0;
   padding: 6px;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scroll-snap-type: x proximity;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-strong) transparent;
   border-top: 1px solid var(--line);
   background: color-mix(in srgb, var(--surface-muted) 78%, transparent);
+}
+
+.trace-view-tabs::-webkit-scrollbar {
+  height: 6px;
+}
+
+.trace-view-tabs::-webkit-scrollbar-thumb {
+  border-radius: 999px;
+  background: var(--line-strong);
+}
+
+.trace-view-tabs::-webkit-scrollbar-track {
+  background: transparent;
 }
 
 .trace-sharing-setting {
@@ -4008,14 +4026,16 @@ body:has(> .modal-backdrop) {
 
 .trace-view-tab {
   display: grid;
+  flex: 1 1 auto;
   gap: 2px;
-  min-width: 0;
+  min-width: 124px;
   padding: 9px 11px;
   border: 1px solid transparent;
   border-radius: 9px;
   background: transparent;
   color: var(--muted);
   text-align: left;
+  scroll-snap-align: start;
   box-shadow: none;
 }
 
@@ -5220,12 +5240,11 @@ body:has(> .modal-backdrop) {
   }
 
   .trace-view-tabs {
-    display: flex;
-    overflow-x: auto;
+    scroll-snap-type: none;
   }
 
   .trace-view-tab {
-    flex: 0 0 138px;
+    flex: 0 0 128px;
   }
 
   .trace-view-heading {
