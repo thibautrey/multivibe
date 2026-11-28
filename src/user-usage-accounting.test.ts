@@ -1,0 +1,119 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { drainUserUsage, userUsageDelta } from "./user-usage-accounting.js";
+import type { TraceEntry } from "./traces.js";
+
+const BASE = 1_790_000_000_000;
+function trace(id: string, userId: string | undefined, patch: Partial<TraceEntry> = {}): TraceEntry {
+  return {
+    id,
+    at: BASE,
+    completedAt: BASE + 10,
+    route: "/v1/chat/completions",
+    status: 200,
+    isError: false,
+    lifecycleState: "completed",
+    traceKind: "upstream-attempt",
+    stream: false,
+    model: "gpt-4o-mini",
+    provider: "openai",
+    usageStatus: "measured",
+    tokensInput: 10,
+    tokensOutput: 5,
+    tokensTotal: 15,
+    costUsd: 0.01,
+    ...(userId ? { userId } : {}),
+    ...patch,
+  } as TraceEntry;
+}
+
+function index(rows: Array<{ revision: number; trace: TraceEntry }>) {
+  const state = { cursor: 0, calls: [] as string[] };
+  return {
+    state,
+    async query(action: string, args: Record<string, unknown>): Promise<unknown> {
+      state.calls.push(action);
+      if (action === "user-usage-cursor") return state.cursor;
+      if (action === "user-usage") {
+        const after = Number(args.after) || 0;
+        const limit = Number(args.limit) || 200;
+        const page = rows.filter((row) => row.revision > after).slice(0, limit);
+        return {
+          next: page.length ? page[page.length - 1].revision : after,
+          count: page.length,
+          traces: page.map((row) => row.trace).filter((entry) => entry.userId),
+        };
+      }
+      if (action === "set-user-usage-cursor") {
+        state.cursor = Number(args.value) || 0;
+        return true;
+      }
+      throw new Error(`unexpected action ${action}`);
+    },
+  };
+}
+
+test("drained batches apply every user trace once and advance the cursor", async () => {
+  const source = index(
+    Array.from({ length: 5 }, (_, index) => ({
+      revision: index + 1,
+      trace: trace(`trace-${index}`, index === 2 ? undefined : "usr_a"),
+    })),
+  );
+  const applied: TraceEntry[] = [];
+  let flushes = 0;
+  const result = await drainUserUsage({
+    query: source.query,
+    record: (entry) => applied.push(entry),
+    flush: async () => { flushes += 1; },
+    batchSize: 2,
+  });
+  assert.deepEqual(applied.map((entry) => entry.id), ["trace-0", "trace-1", "trace-3", "trace-4"]);
+  assert.equal(result.applied, 4);
+  assert.equal(result.cursor, 5);
+  assert.equal(source.state.cursor, 5);
+  // Two full batches plus the final partial one.
+  assert.equal(flushes, 3);
+});
+
+test("a batch of unattributed traces still advances the cursor", async () => {
+  const source = index([
+    { revision: 1, trace: trace("anonymous-1", undefined) },
+    { revision: 2, trace: trace("anonymous-2", undefined) },
+    { revision: 3, trace: trace("owned", "usr_a") },
+  ]);
+  const applied: TraceEntry[] = [];
+  const result = await drainUserUsage({
+    query: source.query,
+    record: (entry) => applied.push(entry),
+    flush: async () => undefined,
+    batchSize: 2,
+  });
+  assert.deepEqual(applied.map((entry) => entry.id), ["owned"]);
+  assert.equal(result.cursor, 3);
+});
+
+test("a failed flush leaves the cursor untouched so the batch is replayed", async () => {
+  const source = index([{ revision: 1, trace: trace("one", "usr_a") }]);
+  await assert.rejects(
+    drainUserUsage({
+      query: source.query,
+      record: () => undefined,
+      flush: async () => { throw new Error("disk full"); },
+    }),
+    /disk full/,
+  );
+  assert.equal(source.state.cursor, 0);
+});
+
+test("usage deltas keep attempts and client requests distinct", () => {
+  assert.deepEqual(userUsageDelta(trace("attempt", "usr_a")), {
+    requests: 0,
+    tokens: 15,
+    costUsd: 0.01,
+  });
+  assert.deepEqual(
+    userUsageDelta(trace("client", "usr_a", { traceKind: "client-request", tokensTotal: undefined, costUsd: undefined })),
+    { requests: 1, tokens: 0, costUsd: 0 },
+  );
+});
