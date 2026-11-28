@@ -82,18 +82,36 @@ export function AccountMenu({
   }, []);
 
   const open = () => {
-    const trigger = triggerRef.current;
-    if (!trigger) return;
-    // The mobile footer sits at the end of a scrollable dialog: bring the
-    // trigger into view first so the menu is placed against a visible anchor.
-    trigger.scrollIntoView({ block: "nearest", inline: "nearest" });
-    const rect = trigger.getBoundingClientRect();
+    const rect = triggerRef.current?.getBoundingClientRect();
+    if (!rect) return;
     const next = { top: rect.top, bottom: rect.bottom, right: rect.right };
     setAnchor(next);
     setPlacement(
       placeFloatingMenu(next, { width: 268, height: 372 }, currentFloatingViewport()),
     );
   };
+
+  /** Keep the popover next to its trigger while any ancestor scrolls. */
+  const follow = useCallback((menu: HTMLElement) => {
+    const trigger = triggerRef.current;
+    if (!trigger) return;
+    const rect = trigger.getBoundingClientRect();
+    const viewport = currentFloatingViewport();
+    const inView = rect.bottom > viewport.top && rect.top < viewport.top + viewport.height;
+    if (!inView) {
+      close();
+      return;
+    }
+    const nextAnchor = { top: rect.top, bottom: rect.bottom, right: rect.right };
+    setAnchor(nextAnchor);
+    setPlacement(
+      placeFloatingMenu(
+        nextAnchor,
+        { width: menu.offsetWidth, height: menu.scrollHeight },
+        viewport,
+      ),
+    );
+  }, [close]);
 
   // The first placement uses an estimate; once mounted, the real height decides
   // whether the popover opens above or below the trigger.
@@ -117,7 +135,9 @@ export function AccountMenu({
 
   useEffect(() => {
     if (!placement) return;
-    const focusTarget = popoverRef.current?.querySelector<HTMLElement>("button, a");
+    const menu = popoverRef.current;
+    if (!menu) return;
+    const focusTarget = menu.querySelector<HTMLElement>("button, a");
     focusTarget?.focus();
 
     const onPointerDown = (event: PointerEvent) => {
@@ -126,28 +146,36 @@ export function AccountMenu({
       if (target.closest(".sidebar-account-popover") || target.closest(".sidebar-account-trigger")) return;
       close();
     };
-    const onViewportChange = (event: Event) => {
-      // Scrolling inside the popover must not dismiss it.
+    // A scroll outside the popover moves the trigger with the page, so the menu
+    // follows it instead of closing; a resize re-places against the new viewport.
+    let frame = 0;
+    const onScroll = (event: Event) => {
       const target = event.target;
       if (target instanceof Element && target.closest(".sidebar-account-popover")) return;
-      close();
+      if (frame) return;
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        follow(menu);
+      });
     };
+    const onResize = () => follow(menu);
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") close(true);
     };
     window.addEventListener("pointerdown", onPointerDown);
-    window.addEventListener("resize", onViewportChange);
-    window.addEventListener("scroll", onViewportChange, true);
+    window.addEventListener("resize", onResize);
+    window.addEventListener("scroll", onScroll, true);
     document.addEventListener("keydown", onKeyDown);
-    const stopObserving = observeFloatingViewportChanges(window.visualViewport, onViewportChange);
+    const stopObserving = observeFloatingViewportChanges(window.visualViewport, onResize);
     return () => {
+      if (frame) cancelAnimationFrame(frame);
       window.removeEventListener("pointerdown", onPointerDown);
-      window.removeEventListener("resize", onViewportChange);
-      window.removeEventListener("scroll", onViewportChange, true);
+      window.removeEventListener("resize", onResize);
+      window.removeEventListener("scroll", onScroll, true);
       document.removeEventListener("keydown", onKeyDown);
       stopObserving();
     };
-  }, [close, placement]);
+  }, [close, follow, placement]);
 
   const trigger = (
     <button
