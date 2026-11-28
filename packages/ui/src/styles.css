@@ -2715,6 +2715,83 @@ details summary {
   color: var(--danger);
 }
 
+/*
+ * Stripe lists what it still needs as dotted API paths. Show them as a calm
+ * checklist instead of a red error: a restricted account before KYC is the
+ * normal path, not a failure.
+ */
+.stripe-requirements {
+  display: grid;
+  gap: 10px;
+  padding: 14px 16px;
+  border: 1px solid color-mix(in srgb, var(--warning) 26%, var(--line));
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--warning) 6%, var(--panel));
+}
+
+.stripe-requirements-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+}
+
+.stripe-requirements-head strong {
+  font-size: 13px;
+  color: var(--text);
+}
+
+.stripe-requirements-head .muted {
+  font-size: 12.5px;
+}
+
+.stripe-requirements-list {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.stripe-requirements-groups {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 14px 22px;
+}
+
+.stripe-requirements-group {
+  display: grid;
+  gap: 7px;
+  align-content: start;
+  min-width: 0;
+}
+
+.stripe-requirements-title {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: color-mix(in srgb, var(--warning) 72%, var(--muted-strong));
+}
+
+.stripe-requirements-list li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: 13px;
+  color: var(--muted-strong);
+}
+
+.stripe-requirements-list li::before {
+  content: "";
+  flex: 0 0 auto;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--warning) 70%, transparent);
+}
+
 .workspace-error {
   padding: 11px 13px;
   font-size: 13px;

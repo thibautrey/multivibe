@@ -37,6 +37,161 @@ function errorText(error: unknown, fallback: string): string {
   return error instanceof Error && error.message ? error.message : fallback;
 }
 
+/**
+ * Stripe lists what it still needs as dotted API paths. Admins should not have
+ * to read `representative.address.postal_code`, so known prefixes collapse to
+ * one actionable label grouped by the part of the account it belongs to, and
+ * anything new degrades to a readable phrase.
+ */
+type StripeRequirementGroup = "business" | "people" | "payouts" | "terms" | "other";
+
+const STRIPE_REQUIREMENT_GROUP_ORDER: StripeRequirementGroup[] = [
+  "business",
+  "people",
+  "payouts",
+  "terms",
+  "other",
+];
+
+const STRIPE_REQUIREMENT_GROUP_LABELS: Record<StripeRequirementGroup, string> = {
+  business: "Business details",
+  people: "Representative and owners",
+  payouts: "Payouts",
+  terms: "Terms",
+  other: "Other details",
+};
+
+const STRIPE_REQUIREMENT_RULES: Array<{
+  prefix: string;
+  label: string;
+  group: StripeRequirementGroup;
+}> = [
+  { prefix: "business_type", label: "Business type", group: "business" },
+  { prefix: "business_profile.mcc", label: "Industry category (MCC)", group: "business" },
+  { prefix: "business_profile.name", label: "Business display name", group: "business" },
+  {
+    prefix: "business_profile.product_description",
+    label: "Product description",
+    group: "business",
+  },
+  { prefix: "business_profile.url", label: "Business website", group: "business" },
+  { prefix: "business_profile.support_address", label: "Support address", group: "business" },
+  { prefix: "business_profile.support_email", label: "Support email", group: "business" },
+  { prefix: "business_profile.support_phone", label: "Support phone", group: "business" },
+  { prefix: "business_profile.support_url", label: "Support website", group: "business" },
+  { prefix: "company.address", label: "Business address", group: "business" },
+  { prefix: "company.name", label: "Legal business name", group: "business" },
+  { prefix: "company.phone", label: "Business phone", group: "business" },
+  { prefix: "company.tax_id_registrar", label: "Tax ID registrar", group: "business" },
+  { prefix: "company.tax_id", label: "Business tax ID", group: "business" },
+  { prefix: "company.structure", label: "Business structure", group: "business" },
+  { prefix: "company.vat_id", label: "VAT number", group: "business" },
+  {
+    prefix: "company.verification.document",
+    label: "Business verification document",
+    group: "business",
+  },
+  { prefix: "individual.address", label: "Home address", group: "people" },
+  { prefix: "individual.dob", label: "Date of birth", group: "people" },
+  { prefix: "individual.email", label: "Email address", group: "people" },
+  { prefix: "individual.first_name", label: "First name", group: "people" },
+  { prefix: "individual.id_number", label: "Identity number", group: "people" },
+  { prefix: "individual.last_name", label: "Last name", group: "people" },
+  { prefix: "individual.phone", label: "Phone number", group: "people" },
+  {
+    prefix: "individual.verification.document",
+    label: "Identity document",
+    group: "people",
+  },
+  { prefix: "representative.address", label: "Representative address", group: "people" },
+  { prefix: "representative.dob", label: "Representative date of birth", group: "people" },
+  { prefix: "representative.email", label: "Representative email", group: "people" },
+  { prefix: "representative.first_name", label: "Representative first name", group: "people" },
+  { prefix: "representative.id_number", label: "Representative ID number", group: "people" },
+  { prefix: "representative.last_name", label: "Representative last name", group: "people" },
+  { prefix: "representative.phone", label: "Representative phone", group: "people" },
+  { prefix: "representative.relationship", label: "Representative role", group: "people" },
+  {
+    prefix: "representative.verification.document",
+    label: "Representative ID document",
+    group: "people",
+  },
+  { prefix: "owners.provided", label: "Company owners", group: "people" },
+  { prefix: "company.owners_provided", label: "Company owners", group: "people" },
+  { prefix: "owners.address", label: "Owner address", group: "people" },
+  { prefix: "owners.dob", label: "Owner date of birth", group: "people" },
+  { prefix: "owners.email", label: "Owner email", group: "people" },
+  { prefix: "owners.first_name", label: "Owner first name", group: "people" },
+  { prefix: "owners.id_number", label: "Owner ID number", group: "people" },
+  { prefix: "owners.last_name", label: "Owner last name", group: "people" },
+  { prefix: "owners.phone", label: "Owner phone", group: "people" },
+  { prefix: "owners.relationship", label: "Owner role", group: "people" },
+  {
+    prefix: "owners.verification.document",
+    label: "Owner ID document",
+    group: "people",
+  },
+  { prefix: "directors.provided", label: "Company directors", group: "people" },
+  { prefix: "company.directors_provided", label: "Company directors", group: "people" },
+  { prefix: "directors.address", label: "Director address", group: "people" },
+  { prefix: "directors.dob", label: "Director date of birth", group: "people" },
+  { prefix: "directors.email", label: "Director email", group: "people" },
+  { prefix: "directors.first_name", label: "Director first name", group: "people" },
+  { prefix: "directors.id_number", label: "Director ID number", group: "people" },
+  { prefix: "directors.last_name", label: "Director last name", group: "people" },
+  { prefix: "directors.phone", label: "Director phone", group: "people" },
+  { prefix: "directors.relationship", label: "Director role", group: "people" },
+  {
+    prefix: "directors.verification.document",
+    label: "Director ID document",
+    group: "people",
+  },
+  { prefix: "executives.provided", label: "Company executives", group: "people" },
+  { prefix: "company.executives_provided", label: "Company executives", group: "people" },
+  { prefix: "external_account", label: "Bank account for payouts", group: "payouts" },
+  { prefix: "payout_schedule", label: "Payout schedule", group: "payouts" },
+  { prefix: "tos_acceptance", label: "Stripe terms acceptance", group: "terms" },
+];
+
+function stripeRequirementLabel(key: string): {
+  label: string;
+  group: StripeRequirementGroup;
+  rank: number;
+} {
+  for (let index = 0; index < STRIPE_REQUIREMENT_RULES.length; index += 1) {
+    const rule = STRIPE_REQUIREMENT_RULES[index];
+    if (key === rule.prefix || key.startsWith(`${rule.prefix}.`)) {
+      return { label: rule.label, group: rule.group, rank: index };
+    }
+  }
+  const words = key.split(".").filter(Boolean).slice(-2).join(" ").replace(/[_-]+/g, " ");
+  return {
+    label: words ? words.charAt(0).toUpperCase() + words.slice(1) : key,
+    group: "other",
+    rank: Number.MAX_SAFE_INTEGER,
+  };
+}
+
+function stripeRequirementGroups(
+  keys: readonly string[],
+): Array<{ group: StripeRequirementGroup; labels: string[] }> {
+  const buckets = new Map<StripeRequirementGroup, Array<{ label: string; rank: number }>>();
+  for (const key of keys) {
+    const { label, group, rank } = stripeRequirementLabel(key);
+    const entries = buckets.get(group) ?? [];
+    if (!entries.some((entry) => entry.label === label)) entries.push({ label, rank });
+    buckets.set(group, entries);
+  }
+  return STRIPE_REQUIREMENT_GROUP_ORDER.map((group) => ({
+    group,
+    // Follow the rule order so a section reads business → representative →
+    // owners instead of whatever order Stripe happened to list.
+    labels: (buckets.get(group) ?? [])
+      .sort((left, right) => left.rank - right.rank)
+      .map((entry) => entry.label),
+  })).filter((entry) => entry.labels.length > 0);
+}
+
 function priceInput(cents: number): string {
   return (cents / 100).toFixed(2);
 }
@@ -173,6 +328,7 @@ export function PaymentsPanel({ api }: Props) {
 
   const settings = overview?.settings;
   const connect = settings?.connect;
+  const requirements = stripeRequirementGroups(connect?.requirementsDue ?? []);
   const earnings: DashboardEarnings | undefined = overview?.earnings;
   const connected = connect?.chargesEnabled === true;
   const enrolled = settings?.secretConfigured === true;
@@ -464,9 +620,28 @@ export function PaymentsPanel({ api }: Props) {
               />
             </div>
 
-            {connect?.requirementsDue?.length ? (
-              <div className="error">
-                {tr("Stripe still needs: {items}", { items: connect.requirementsDue.join(", ") })}
+            {requirements.length ? (
+              <div className="stripe-requirements">
+                <div className="stripe-requirements-head">
+                  <strong>{tr("Finish the Stripe setup")}</strong>
+                  <span className="muted">
+                    {tr("Stripe collects these details during the hosted onboarding.")}
+                  </span>
+                </div>
+                <div className="stripe-requirements-groups">
+                  {requirements.map((entry) => (
+                    <div className="stripe-requirements-group" key={entry.group}>
+                      <span className="stripe-requirements-title">
+                        {tr(STRIPE_REQUIREMENT_GROUP_LABELS[entry.group])}
+                      </span>
+                      <ul className="stripe-requirements-list">
+                        {entry.labels.map((label) => (
+                          <li key={label}>{tr(label)}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  ))}
+                </div>
               </div>
             ) : null}
 
