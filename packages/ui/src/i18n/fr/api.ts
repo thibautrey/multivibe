@@ -15,11 +15,14 @@ const catalog: Record<string, string> = {
   "Creating...": "Création…",
   "Create secret key": "Créer la clé secrète",
   "Active keys": "Clés actives",
+  "Add a key": "Ajouter une clé",
   "No application keys yet": "Aucune clé d’application pour le moment",
   "Proxy access is unrestricted until you create the first key.":
     "L’accès au proxy reste ouvert tant que vous n’avez pas créé la première clé.",
   "Create an application key to access the API.":
     "Créez une clé d’application pour accéder à l’API.",
+  "Create the first key with the Add a key button.":
+    "Créez la première clé avec le bouton Ajouter une clé.",
   Key: "Clé",
   Created: "Créée",
   "Last used": "Dernière utilisation",

@@ -84,4 +84,5 @@ export default {
   Off: "Désactivé",
   "Set MULTIVIBE_SMTP_ENABLED, SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD and SMTP_FROM in the container environment, then restart it.":
     "Définissez MULTIVIBE_SMTP_ENABLED, SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD et SMTP_FROM dans l'environnement du conteneur, puis redémarrez-le.",
+  "Email settings sections": "Sections des réglages e-mail",
 };
