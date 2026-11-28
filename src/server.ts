@@ -47,7 +47,11 @@ import crypto from "node:crypto";
 import { AccountStore, OAuthStateStore, cleanupOrphanedTmpFiles } from "./store.js";
 import { createAnonymousUsageSharingWorker } from "./anonymous-usage-sharing.js";
 import { createTraceManager } from "./traces.js";
-import { drainUserUsage, userUsageDelta } from "./user-usage-accounting.js";
+import {
+  backfillUserTokenBreakdown,
+  drainUserUsage,
+  userUsageDelta,
+} from "./user-usage-accounting.js";
 import { MultivibeTeamSyncService } from "./team-sync.js";
 import { AccountStoreManagedEnrollmentInstaller, ManagedTeamEnrollmentService } from "./managed-team-enrollment.js";
 import { createAdminRouter } from "./routes/admin/index.js";
@@ -393,6 +397,48 @@ function reconcileUserUsage(): Promise<void> {
 }
 const userUsageReconcileTimer = setInterval(() => { void reconcileUserUsage(); }, 10_000);
 userUsageReconcileTimer.unref();
+
+/**
+ * One-time upgrade for records written before the token breakdown existed.
+ * The analytics index still holds the per-request input, cached and output
+ * tokens, so the existing period counters gain their breakdown without the
+ * quota totals being recounted. Runs before the incremental reconciler does.
+ */
+async function backfillMemberTokenBreakdown(): Promise<void> {
+  const query = traceManager.queryAnalytics;
+  if (!MULTIVIBE_CONTROL_PLANE || !query) return;
+  const result = await backfillUserTokenBreakdown({
+    users: store.getCachedUsers(),
+    stats: async (userId, sinceMs) =>
+      (await query("stats", { userId, sinceMs })) as
+        | {
+            stats?: {
+              totals?: {
+                tokensInput?: number;
+                tokensInputCached?: number;
+                tokensOutput?: number;
+              };
+            };
+          }
+        | undefined,
+    patch: async (userId, breakdown) => {
+      const user = await store.findUser(userId);
+      if (!user) return;
+      // Merge into the live record: the reconciler may have accrued a trace
+      // while the analytics index was being summed.
+      await store.patchUser(userId, { usage: { ...user.usage, ...breakdown } });
+    },
+  });
+  if (result.updated > 0) {
+    console.info(`Token breakdown restored for ${result.updated} member account(s)`);
+  }
+}
+await backfillMemberTokenBreakdown().catch((error: unknown) => {
+  console.warn(
+    "Token breakdown backfill failed",
+    error instanceof Error ? error.message : String(error),
+  );
+});
 void reconcileUserUsage();
 // Admin-set billed rates are independent of the upstream catalog and must be
 // live before the first trace is priced.

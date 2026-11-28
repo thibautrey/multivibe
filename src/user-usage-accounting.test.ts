@@ -1,6 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { drainUserUsage, userUsageDelta } from "./user-usage-accounting.js";
+import {
+  backfillUserTokenBreakdown,
+  drainUserUsage,
+  userUsageDelta,
+} from "./user-usage-accounting.js";
 import type { TraceEntry } from "./traces.js";
 
 const BASE = 1_790_000_000_000;
@@ -110,10 +114,77 @@ test("usage deltas keep attempts and client requests distinct", () => {
   assert.deepEqual(userUsageDelta(trace("attempt", "usr_a")), {
     requests: 0,
     tokens: 15,
+    tokensInput: 10,
+    tokensInputCached: 0,
+    tokensOutput: 5,
     costUsd: 0.01,
   });
   assert.deepEqual(
     userUsageDelta(trace("client", "usr_a", { traceKind: "client-request", tokensTotal: undefined, costUsd: undefined })),
-    { requests: 1, tokens: 0, costUsd: 0 },
+    {
+      requests: 1,
+      tokens: 0,
+      tokensInput: 0,
+      tokensInputCached: 0,
+      tokensOutput: 0,
+      costUsd: 0,
+    },
   );
+  // The cached part is a subset of the input tokens, not extra volume.
+  assert.deepEqual(
+    userUsageDelta(trace("cached", "usr_a", { tokensInput: 12, tokensInputCached: 8, tokensOutput: 3, tokensTotal: 15 })),
+    {
+      requests: 0,
+      tokens: 15,
+      tokensInput: 12,
+      tokensInputCached: 8,
+      tokensOutput: 3,
+      costUsd: 0.01,
+    },
+  );
+});
+
+test("the token breakdown is restored from analytics without touching totals", async () => {
+  const calls: Array<{ userId: string; sinceMs: number }> = [];
+  const patched: Record<string, unknown> = {};
+  const periodStart = "2026-11-01T00:00:00.000Z";
+  const result = await backfillUserTokenBreakdown({
+    users: [
+      // No usage yet: nothing to restore.
+      { id: "usr_new", usage: { tokens: 0 } },
+      // Already carries a breakdown.
+      { id: "usr_done", usage: { tokens: 500, tokensInput: 500, tokensInputCached: 0, tokensOutput: 0 } },
+      { id: "usr_old", usage: { tokens: 900, periodStart } },
+      // Analytics no longer has the traces: leave the record as it is.
+      { id: "usr_gone", usage: { tokens: 100, periodStart } },
+    ],
+    stats: async (userId, sinceMs) => {
+      calls.push({ userId, sinceMs });
+      if (userId === "usr_gone") return { stats: { totals: {} } };
+      return { stats: { totals: { tokensInput: 812.4, tokensInputCached: 300.2, tokensOutput: 87.6 } } };
+    },
+    patch: async (userId, breakdown) => {
+      patched[userId] = breakdown;
+    },
+  });
+
+  assert.deepEqual(calls.map((call) => call.userId), ["usr_old", "usr_gone"]);
+  assert.equal(calls[0].sinceMs, Date.parse(periodStart));
+  assert.deepEqual(patched, {
+    usr_old: { tokensInput: 812, tokensInputCached: 300, tokensOutput: 88 },
+  });
+  assert.equal(result.updated, 1);
+});
+
+test("an analytics failure leaves the recorded totals alone", async () => {
+  const result = await backfillUserTokenBreakdown({
+    users: [{ id: "usr_a", usage: { tokens: 10 } }],
+    stats: async () => {
+      throw new Error("analytics unavailable");
+    },
+    patch: async () => {
+      throw new Error("must not patch");
+    },
+  });
+  assert.equal(result.updated, 0);
 });

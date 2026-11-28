@@ -624,6 +624,60 @@ test("a replayed trace id is accounted once", async (t) => {
   assert.deepEqual(user?.accountedTraceIds, ["trace_one", "trace_two"]);
 });
 
+test("recorded usage keeps the input, cached and output split", async (t) => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "multivibe-store-"));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const store = new AccountStore(path.join(directory, "accounts.json"));
+  await store.init();
+  await store.addUser({
+    id: "usr_split",
+    email: "split@example.com",
+    role: "member",
+    status: "active",
+    quota: { period: "month" },
+    usage: { periodStart: "2026-11-01T00:00:00.000Z", requests: 0, tokens: 0, costUsd: 0 },
+    createdAt: 1,
+    updatedAt: 1,
+  });
+  await store.addUser({
+    id: "usr_legacy",
+    email: "legacy@example.com",
+    role: "member",
+    status: "active",
+    quota: { period: "month" },
+    usage: { periodStart: "2026-11-01T00:00:00.000Z", requests: 0, tokens: 0, costUsd: 0 },
+    createdAt: 1,
+    updatedAt: 1,
+  });
+
+  store.recordUserUsage("usr_split", {
+    requests: 0,
+    tokens: 15,
+    tokensInput: 10,
+    tokensInputCached: 4,
+    tokensOutput: 5,
+  });
+  store.recordUserUsage("usr_split", {
+    requests: 0,
+    tokens: 3,
+    tokensInput: 2,
+    tokensInputCached: 0,
+    tokensOutput: 1,
+  });
+  const split = await store.findUser("usr_split");
+  assert.equal(split?.usage.tokens, 18);
+  assert.equal(split?.usage.tokensInput, 12);
+  assert.equal(split?.usage.tokensInputCached, 4);
+  assert.equal(split?.usage.tokensOutput, 6);
+
+  // A caller that never reports the split does not materialize zeros, so a
+  // later backfill can still recognise the record as incomplete.
+  store.recordUserUsage("usr_legacy", { requests: 1, tokens: 10, costUsd: 0.1 });
+  const legacy = await store.findUser("usr_legacy");
+  assert.equal(legacy?.usage.tokens, 10);
+  assert.equal(legacy?.usage.tokensInput, undefined);
+});
+
 test("a wallet-only account consumes the wallet and stops at zero", async (t) => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "multivibe-store-"));
   t.after(() => fs.rm(directory, { recursive: true, force: true }));

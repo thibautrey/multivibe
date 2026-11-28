@@ -129,6 +129,7 @@ const demo = import.meta.env.DEV && import.meta.env.MODE === "demo";
 
 const initialTab = tabFromSearch(window.location.search);
 const initialActivityView = activityViewFromSearch(window.location.search);
+const initialTraceUserFilter = new URLSearchParams(window.location.search).get("user") ?? "";
 
 const USAGE_REFRESH_MIN_INTERVAL_MS = 50_000;
 const USAGE_REFRESH_MAX_INTERVAL_MS = 60_000;
@@ -254,7 +255,7 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
     byApiKey: [],
   });
   const [traceApiKeyFilter, setTraceApiKeyFilter] = useState<string>("");
-  const [traceUserFilter, setTraceUserFilter] = useState<string>("");
+  const [traceUserFilter, setTraceUserFilter] = useState<string>(initialTraceUserFilter);
   const [dashboardUsers, setDashboardUsers] = useState<DashboardUser[]>([]);
   const [sessionStats, setSessionStats] = useState<SessionsResponse>(EMPTY_SESSIONS_RESPONSE);
   const [sessionStatsLoading, setSessionStatsLoading] = useState(false);
@@ -627,11 +628,19 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
     if (onNavigate || !baseLoaded || (requestedTab === "invoices" && invoicesLoading)) return;
     const u = new URL(window.location.href);
     u.searchParams.set("tab", tab);
-    if (tab === "tracing" && activityView !== "overview") u.searchParams.set("view", activityView);
-    else u.searchParams.delete("view");
+    if (tab === "tracing") {
+      if (activityView !== "overview") u.searchParams.set("view", activityView);
+      else u.searchParams.delete("view");
+      // Keep a filtered analytics view linkable and reload-safe.
+      if (traceUserFilter) u.searchParams.set("user", traceUserFilter);
+      else u.searchParams.delete("user");
+    } else {
+      u.searchParams.delete("view");
+      u.searchParams.delete("user");
+    }
     window.history.replaceState({}, "", u.toString());
     setLocationSearch(u.search);
-  }, [activityView, tab, baseLoaded, requestedTab, invoicesLoading]);
+  }, [activityView, tab, traceUserFilter, baseLoaded, requestedTab, invoicesLoading]);
 
   useEffect(() => {
     const onPopstate = () => {
@@ -639,10 +648,18 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
       setLocationSearch(search);
       if (!onNavigate) setTab(tabFromSearch(search));
       setActivityView(activityViewFromSearch(search));
+      setTraceUserFilter(new URLSearchParams(search).get("user") ?? "");
     };
     window.addEventListener("popstate", onPopstate);
     return () => window.removeEventListener("popstate", onPopstate);
   }, []);
+
+  /** Jump from a member row to the analytics view already filtered to them. */
+  const openUserAnalytics = (userId: string) => {
+    setTraceUserFilter(userId);
+    setActivityView("usage");
+    setTab("tracing");
+  };
 
   const openModelInDocs = (modelId: string) => {
     if (onNavigate) { const query = new URLSearchParams(window.location.search); query.set("endpoint", "create-response"); query.set("model", modelId); setLocationSearch(query.toString()); updateTab("docs"); onNavigate("docs", {endpoint: "create-response", model: modelId}); return; }
@@ -2132,7 +2149,7 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
         )}
 
         {tab === "users" && canManage && (
-          <UsersTab api={api} onSession={refreshIdentity} />
+          <UsersTab api={api} onSession={refreshIdentity} onViewAnalytics={openUserAnalytics} />
         )}
         {tab === "payments" && canManage && <PaymentsPanel api={api} />}
         {tab === "notifications" && canManage && <EmailTab api={api} />}

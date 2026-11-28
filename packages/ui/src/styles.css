@@ -1019,6 +1019,23 @@ button:active {
   box-shadow: none;
 }
 
+/* A text-only action that keeps dense rows on one line. */
+.btn.text {
+  padding: 0;
+  border-color: transparent;
+  background: transparent;
+  color: var(--accent);
+  box-shadow: none;
+  font: inherit;
+}
+
+.btn.text:hover {
+  border-color: transparent;
+  background: transparent;
+  text-decoration: underline;
+  box-shadow: none;
+}
+
 .btn.danger,
 button.danger {
   background: var(--danger);
@@ -3752,6 +3769,12 @@ body:has(> .modal-backdrop) {
   margin-top: 16px;
   align-items: center;
   flex-wrap: wrap;
+}
+
+/* Compact token split under the total in the users table. */
+.usage-token-breakdown {
+  font-size: 12px;
+  overflow-wrap: anywhere;
 }
 
 .api-key-secret {

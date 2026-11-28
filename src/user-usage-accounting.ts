@@ -8,18 +8,99 @@ export type UserUsageQuery = (
 /**
  * Quota delta for one completed trace. Attempts carry the tokens and the
  * priced cost; a client trace carries the request count.
+ *
+ * `tokensInput` already includes the cached part; `tokensInputCached` is the
+ * subset the provider served from its prompt cache, kept separately so the
+ * dashboard can show where the volume came from.
  */
 export function userUsageDelta(trace: TraceEntry): {
   requests: number;
   tokens: number;
+  tokensInput: number;
+  tokensInputCached: number;
+  tokensOutput: number;
   costUsd: number;
 } {
   const isAttempt = !trace.traceKind || trace.traceKind === "upstream-attempt";
   return {
     requests: trace.traceKind === "client-request" ? 1 : 0,
     tokens: isAttempt ? trace.tokensTotal ?? 0 : 0,
+    tokensInput: isAttempt ? Math.max(0, trace.tokensInput ?? 0) : 0,
+    tokensInputCached: isAttempt ? Math.max(0, trace.tokensInputCached ?? 0) : 0,
+    tokensOutput: isAttempt ? Math.max(0, trace.tokensOutput ?? 0) : 0,
     costUsd: isAttempt ? trace.costUsd ?? 0 : 0,
   };
+}
+
+export type UserTokenBreakdown = {
+  tokensInput: number;
+  tokensInputCached: number;
+  tokensOutput: number;
+};
+
+type StoredUsage = {
+  tokens: number;
+  periodStart?: string;
+  tokensInput?: number;
+  tokensInputCached?: number;
+  tokensOutput?: number;
+};
+
+/**
+ * Restore the token breakdown for usage recorded before it was tracked.
+ *
+ * The analytics index still holds every request's input, cached and output
+ * tokens, so one sum per user over the current period fills the new counters
+ * without touching totals the quota already enforced. Users that already have
+ * a breakdown, or no usage at all, are left untouched.
+ */
+export async function backfillUserTokenBreakdown(options: {
+  users: Array<{ id: string; usage: StoredUsage }>;
+  stats: (
+    userId: string,
+    sinceMs: number,
+  ) => Promise<
+    | {
+        stats?: {
+          totals?: {
+            tokensInput?: number;
+            tokensInputCached?: number;
+            tokensOutput?: number;
+          };
+        };
+      }
+    | undefined
+  >;
+  patch: (userId: string, breakdown: UserTokenBreakdown) => Promise<unknown>;
+}): Promise<{ updated: number }> {
+  let updated = 0;
+  for (const user of options.users) {
+    const usage = user.usage;
+    if (usage.tokensInput !== undefined) continue;
+    if (!(Number(usage.tokens) > 0)) continue;
+    const started = usage.periodStart ? Date.parse(usage.periodStart) : Number.NaN;
+    const sinceMs = Number.isFinite(started) ? started : 0;
+    const result = await options.stats(user.id, sinceMs).catch(() => undefined);
+    const totals = result?.stats?.totals;
+    if (!totals) continue;
+    const breakdown: UserTokenBreakdown = {
+      tokensInput: Math.max(0, Math.round(totals.tokensInput ?? 0)),
+      tokensInputCached: Math.max(0, Math.round(totals.tokensInputCached ?? 0)),
+      tokensOutput: Math.max(0, Math.round(totals.tokensOutput ?? 0)),
+    };
+    // Nothing in the index covers this usage (retention, missing identity):
+    // leave the record alone rather than assert zeros we cannot prove.
+    if (
+      breakdown.tokensInput === 0 &&
+      breakdown.tokensInputCached === 0 &&
+      breakdown.tokensOutput === 0
+    ) {
+      continue;
+    }
+    await options.patch(user.id, breakdown);
+    updated += 1;
+  }
+  return { updated };
 }
 
 type UserUsageBatch = {

@@ -707,6 +707,11 @@ export type DashboardUserUsage = {
   requests: number;
   tokens: number;
   costUsd: number;
+  /** Input tokens, cached part included. Absent on records from before the breakdown. */
+  tokensInput?: number;
+  /** Part of `tokensInput` served from the provider prompt cache. */
+  tokensInputCached?: number;
+  tokensOutput?: number;
   remainingCreditUsd?: number;
 };
 
