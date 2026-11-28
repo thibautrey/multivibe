@@ -2671,6 +2671,17 @@ details summary {
   align-items: start;
 }
 
+/* Three settings sections instead of one long stack of cards. */
+.email-settings-tabs {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+@media (max-width: 640px) {
+  .email-settings-tabs {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
 .email-settings .form-grid + .inline,
 .email-settings .form-grid + .field-help,
 .email-settings .form-grid + .email-steps,
@@ -3707,6 +3718,26 @@ body:has(> .modal-backdrop) {
   align-items: end;
   gap: 10px;
   margin-top: 14px;
+}
+
+/* The create form lives in a modal so the key table stays the page's focus. */
+.api-key-create-modal {
+  width: min(560px, 100%);
+}
+
+.api-key-create-modal .form-grid {
+  margin-top: 13px;
+}
+
+.api-key-create-option {
+  margin-top: 12px;
+  align-items: flex-start;
+}
+
+.api-key-create-modal form > .inline {
+  margin-top: 16px;
+  align-items: center;
+  flex-wrap: wrap;
 }
 
 .api-key-secret {

@@ -1,6 +1,6 @@
 import { useDashboardRuntime } from "../../adapter";
 import ModalPortal from "../ModalPortal";
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { HostHarnessCards } from "../../host/HostHarnessCarousel";
 import { copyTextToClipboard } from "../../lib/clipboard";
 import { buildAgentSetupPrompt } from "../../lib/agentSetupPrompt";
@@ -65,6 +65,9 @@ export function ApiKeysTab({
   const showError = (value: unknown) => setError(value instanceof Error ? value.message : t("The action could not be completed."));
   const [extraFields, setExtraFields] = useState<Record<string, unknown>>({});
   const [application, setApplication] = useState("");
+  const [createOpen, setCreateOpen] = useState(false);
+  const createButtonRef = useRef<HTMLButtonElement>(null);
+  const applicationRef = useRef<HTMLInputElement>(null);
   const [isCreating, setIsCreating] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [createdKey, setCreatedKey] = useState<CreatedProxyApiKey | null>(null);
@@ -99,6 +102,7 @@ export function ApiKeysTab({
       }
       const result = await createApiKey(name, extras);
       setCreatedKey(result);
+      setCreateOpen(false);
       setApplication("");
       setExtraFields({});
       setCopied(false);
@@ -109,6 +113,27 @@ export function ApiKeysTab({
       setIsCreating(false);
     }
   };
+
+  const closeCreate = () => {
+    if (isCreating) return;
+    setCreateOpen(false);
+    setError("");
+    createButtonRef.current?.focus();
+  };
+
+  useEffect(() => {
+    if (!createOpen) return;
+    applicationRef.current?.focus();
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !isCreating) {
+        setCreateOpen(false);
+        setError("");
+        createButtonRef.current?.focus();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [createOpen, isCreating]);
 
   const revoke = async (entry: ProxyApiKey) => {
     const message = entry.cloudflareAccess
@@ -167,72 +192,31 @@ export function ApiKeysTab({
 
   return (
     <>
-      {error && <div className="panel error" role="alert">{error}</div>}
+      {error && !createOpen && <div className="panel error" role="alert">{error}</div>}
       {capabilities.hostHarnesses && <HostHarnessCards onApiKeysChanged={onHarnessesChanged} />}
-      <section className="panel">
-        <div className="section-split-header">
-          <div>
-            <h2>{t("Create an API key")}</h2>
-            <p className="muted">{t("Use a short application name such as mobile, litellm, or staging-worker.")}</p>
-          </div>
-        </div>
-        <form className="api-key-create" onSubmit={create}>
-          <label className="control-field">
-            <span className="control-label">{t("Application")}</span>
-            <input
-              value={application}
-              onChange={(event) => setApplication(event.target.value)}
-              placeholder="staging-worker"
-              pattern="[a-zA-Z0-9][a-zA-Z0-9._-]*"
-              maxLength={80}
-              autoComplete="off"
-            />
-          </label>
-          {extensions?.renderCreateFields?.({value:extraFields,onChange:setExtraFields})}
-          {showCloudflareField && (
-            <label className="inline">
-              <input
-                type="checkbox"
-                checked={cloudflareMapped && extraFields.provisionCloudflareAccess === true}
-                disabled={!cloudflareAccess?.configured || !cloudflareMapped}
-                onChange={(event) =>
-                  setExtraFields((current) => ({
-                    ...current,
-                    provisionCloudflareAccess: event.target.checked,
-                  }))
-                }
-              />
-              <span>
-                {t("Also create a Cloudflare Access service token")}
-                <small className="muted">
-                  {" — "}
-                  {cloudflareAccess?.error
-                    ? cloudflareAccess.error
-                    : !cloudflareAccess?.configured
-                      ? t("Cloudflare Access provisioning is not configured.")
-                      : application.trim() && !cloudflareMapped
-                        ? t("No Access application is mapped for “{application}”.", { application: application.trim() })
-                        : t("One token per key, scoped to the mapped application.")}
-                </small>
-              </span>
-            </label>
-          )}
-          <button className="btn" type="submit" disabled={isCreating || !application.trim()}>
-            {isCreating ? t("Creating...") : t("Create secret key")}
-          </button>
-        </form>
-      </section>
-
       <section className="panel api-key-list-panel">
         <div className="section-split-header">
           <div>
             <h2>{t("Active keys")}</h2>
           </div>
+          <button
+            ref={createButtonRef}
+            className="btn"
+            type="button"
+            aria-haspopup="dialog"
+            aria-expanded={createOpen}
+            onClick={() => {
+              setError("");
+              setCreateOpen(true);
+            }}
+          >
+            {t("Add a key")}
+          </button>
         </div>
         {!apiKeys.length ? (
           <div className="compact-empty-state">
             <strong>{t("No application keys yet")}</strong>
-            <span>{extensions?.emptyDescription ?? (capabilities.host ? t("Proxy access is unrestricted until you create the first key.") : t("Create an application key to access the API."))}</span>
+            <span>{extensions?.emptyDescription ?? (capabilities.host ? t("Proxy access is unrestricted until you create the first key.") : t("Create the first key with the Add a key button."))}</span>
           </div>
         ) : <div className="table-wrap">
           <table className="data-table">
@@ -346,6 +330,95 @@ export function ApiKeysTab({
         </div>}
         </div>
       </details>
+
+      {createOpen && (
+        <ModalPortal>
+          <div
+            className="modal-backdrop"
+            role="presentation"
+            onMouseDown={(event) => {
+              if (event.target === event.currentTarget) closeCreate();
+            }}
+          >
+            <div
+              className="modal panel api-key-create-modal"
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="create-key-title"
+            >
+              <div className="section-split-header">
+                <div>
+                  <h2 id="create-key-title">{t("Create an API key")}</h2>
+                  <p className="muted">{t("Use a short application name such as mobile, litellm, or staging-worker.")}</p>
+                </div>
+                <button
+                  className="btn ghost"
+                  type="button"
+                  disabled={isCreating}
+                  aria-label={t("Close")}
+                  onClick={closeCreate}
+                >
+                  ×
+                </button>
+              </div>
+              {error && <div className="error" role="alert">{error}</div>}
+              <form onSubmit={create}>
+                <div className="form-grid">
+                  <label className="control-field">
+                    <span className="control-label">{t("Application")}</span>
+                    <input
+                      ref={applicationRef}
+                      value={application}
+                      onChange={(event) => setApplication(event.target.value)}
+                      placeholder="staging-worker"
+                      pattern="[a-zA-Z0-9][a-zA-Z0-9._-]*"
+                      maxLength={80}
+                      autoComplete="off"
+                    />
+                  </label>
+                  {extensions?.renderCreateFields?.({value:extraFields,onChange:setExtraFields})}
+                </div>
+                {showCloudflareField && (
+                  <label className="inline api-key-create-option">
+                    <input
+                      type="checkbox"
+                      checked={cloudflareMapped && extraFields.provisionCloudflareAccess === true}
+                      disabled={!cloudflareAccess?.configured || !cloudflareMapped}
+                      onChange={(event) =>
+                        setExtraFields((current) => ({
+                          ...current,
+                          provisionCloudflareAccess: event.target.checked,
+                        }))
+                      }
+                    />
+                    <span>
+                      {t("Also create a Cloudflare Access service token")}
+                      <small className="muted">
+                        {" — "}
+                        {cloudflareAccess?.error
+                          ? cloudflareAccess.error
+                          : !cloudflareAccess?.configured
+                            ? t("Cloudflare Access provisioning is not configured.")
+                            : application.trim() && !cloudflareMapped
+                              ? t("No Access application is mapped for “{application}”.", { application: application.trim() })
+                              : t("One token per key, scoped to the mapped application.")}
+                      </small>
+                    </span>
+                  </label>
+                )}
+                <div className="inline">
+                  <button className="btn" type="submit" disabled={isCreating || !application.trim()}>
+                    {isCreating ? t("Creating...") : t("Create secret key")}
+                  </button>
+                  <button className="btn ghost" type="button" disabled={isCreating} onClick={closeCreate}>
+                    {t("Cancel")}
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+        </ModalPortal>
+      )}
 
       {createdKey && (
         <ModalPortal><div className="modal-backdrop" role="presentation">

@@ -7,6 +7,9 @@ type Api = (path: string, init?: RequestInit) => Promise<any>;
 
 type Props = { api: Api };
 
+/** Settings cards are split into one section per delivery concern. */
+type EmailSection = "delivery" | "google" | "smtp";
+
 type Draft = {
   provider: "smtp" | "gmail";
   enabled: boolean;
@@ -91,6 +94,7 @@ export function EmailTab({ api }: Props) {
   const [notice, setNotice] = useState("");
   const [copied, setCopied] = useState(false);
   const [testTo, setTestTo] = useState("");
+  const [section, setSection] = useState<EmailSection>("delivery");
 
   const load = async () => {
     setLoading(true);
@@ -118,6 +122,8 @@ export function EmailTab({ api }: Props) {
       params.delete("reason");
       const next = `${window.location.pathname}${params.toString() ? `?${params}` : ""}${window.location.hash}`;
       window.history.replaceState({}, "", next);
+      // The result belongs to the Google section, not the delivery form.
+      setSection("google");
     }
     void load().then(() => {
       if (!google) return;
@@ -272,6 +278,23 @@ export function EmailTab({ api }: Props) {
   const providerLabel =
     data?.provider === "gmail" ? tr("Google Workspace") : tr("SMTP (environment)");
   const mailbox = data?.gmail.account ?? tr("None");
+  const sections: Array<{ id: EmailSection; label: string; description: string }> = [
+    {
+      id: "delivery",
+      label: tr("Delivery settings"),
+      description: ready ? tr("Ready") : tr("Needs setup"),
+    },
+    {
+      id: "google",
+      label: tr("Google Workspace mailbox"),
+      description: connected ? tr("Connected") : tr("Not connected"),
+    },
+    {
+      id: "smtp",
+      label: tr("SMTP relay"),
+      description: data?.smtp.configured ? tr("Configured") : tr("Not configured"),
+    },
+  ];
 
   return (
     <div className="tab-stack email-settings">
@@ -311,209 +334,248 @@ export function EmailTab({ api }: Props) {
         </div>
       </section>
 
-      <section className="panel">
-        <div className="section-split-header">
-          <div>
-            <h2>{tr("Delivery settings")}</h2>
-            <p className="muted">
-              {tr("Choose where account emails come from. The sender must be an address your provider is allowed to send for.")}
-            </p>
-          </div>
-          <label className="switch-field">
-            <input
-              type="checkbox"
-              checked={draft.enabled}
-              disabled={Boolean(busy)}
-              onChange={(event) => setDraft((current) => ({ ...current, enabled: event.target.checked }))}
-            />
-            <span>{tr("Email notifications")}</span>
-          </label>
-        </div>
-
-        <div className="form-grid">
-          <label className="control-field">
-            <span className="control-label">{tr("Provider")}</span>
-            <select
-              value={draft.provider}
-              disabled={Boolean(busy)}
-              onChange={(event) =>
-                setDraft((current) => ({ ...current, provider: event.target.value as Draft["provider"] }))
-              }
-            >
-              <option value="smtp">{tr("SMTP (environment)")}</option>
-              <option value="gmail">{tr("Google Workspace")}</option>
-            </select>
-          </label>
-          <label className="control-field">
-            <span className="control-label">{tr("Sender")}</span>
-            <input
-              value={draft.from}
-              placeholder={data?.gmail.account ? `MultiVibe <${data.gmail.account}>` : "MultiVibe <no-reply@example.com>"}
-              disabled={Boolean(busy)}
-              onChange={(event) => setDraft((current) => ({ ...current, from: event.target.value }))}
-            />
-            <span className="field-help">{tr("Leave empty to use the connected mailbox address.")}</span>
-          </label>
-          <label className="control-field">
-            <span className="control-label">{tr("Reply-to")}</span>
-            <input
-              value={draft.replyTo}
-              placeholder="support@example.com"
-              disabled={Boolean(busy)}
-              onChange={(event) => setDraft((current) => ({ ...current, replyTo: event.target.value }))}
-            />
-            <span className="field-help">{tr("Optional. Members reply there instead of the sender.")}</span>
-          </label>
-          <label className="control-field">
-            <span className="control-label">{tr("Test recipient")}</span>
-            <input
-              value={testTo}
-              placeholder="you@example.com"
-              autoComplete="off"
-              disabled={Boolean(busy)}
-              onChange={(event) => setTestTo(event.target.value)}
-            />
-            <span className="field-help">{tr("The test email is sent to this address.")}</span>
-          </label>
-        </div>
-
-        <div className="inline">
-          <button className="btn" type="button" disabled={Boolean(busy) || !dirty} onClick={() => void save()}>
-            {busy === "save" ? tr("Saving…") : tr("Save settings")}
-          </button>
-          <button className="btn secondary" type="button" disabled={Boolean(busy)} onClick={() => void sendTest()}>
-            {busy === "test" ? tr("Sending…") : tr("Send a test email")}
-          </button>
-        </div>
-      </section>
-
-      <section className="panel">
-        <div className="section-split-header">
-          <div>
-            <h2>{tr("Google Workspace mailbox")}</h2>
-            <p className="muted">
-              {tr("Authorize MultiVibe to send mail as your Google account. Only the send scope is requested; the mailbox stays unreadable.")}
-            </p>
-          </div>
-          {connected ? (
-            <span className="badge badge-live">{tr("Connected")}</span>
-          ) : (
-            <span className="badge">{tr("Not connected")}</span>
-          )}
-        </div>
-
-        {connected && data?.gmail.account && (
-          <p className="muted">
-            {tr("Connected as {email}.", { email: data.gmail.account })}
-            {data.gmail.connectedAt ? ` · ${formatDate(data.gmail.connectedAt, locale)}` : ""}
-          </p>
-        )}
-        {data?.gmail.lastError && <div className="error">{data.gmail.lastError}</div>}
-
-        <div className="form-grid">
-          <label className="control-field">
-            <span className="control-label">{tr("Google client id")}</span>
-            <input
-              value={draft.clientId}
-              placeholder="…apps.googleusercontent.com"
-              autoComplete="off"
-              disabled={Boolean(busy)}
-              onChange={(event) => setDraft((current) => ({ ...current, clientId: event.target.value }))}
-            />
-          </label>
-          <label className="control-field">
-            <span className="control-label">{tr("Google client secret")}</span>
-            <input
-              type="password"
-              value={draft.clientSecret}
-              placeholder={data?.gmail.hasClientSecret ? tr("Stored — leave empty to keep it") : tr("Paste the client secret")}
-              autoComplete="new-password"
-              disabled={Boolean(busy)}
-              onChange={(event) => setDraft((current) => ({ ...current, clientSecret: event.target.value }))}
-            />
-            <span className="field-help">{tr("Write-only: the stored secret is never sent back to this page.")}</span>
-          </label>
-          <div className="control-field field-span">
-            <span className="control-label">{tr("Authorized redirect URI")}</span>
-            <input value={redirectUri} readOnly onFocus={(event) => event.currentTarget.select()} />
-            <span className="field-help">
-              {tr("Register this exact address in Google Cloud → Credentials → OAuth client → Authorized redirect URIs.")}
-            </span>
-          </div>
-        </div>
-
-        <div className="email-steps">
-          <p className="field-help">
-            {tr("1. Enable the Gmail API in the Google Cloud project.")}
-            {" "}
-            <a href={GMAIL_API_URL} target="_blank" rel="noreferrer">{tr("Open the Gmail API")}</a>
-          </p>
-          <p className="field-help">
-            {tr("2. Create a Web application OAuth client and add the redirect URI above.")}
-            {" "}
-            <a href={GOOGLE_CONSOLE_URL} target="_blank" rel="noreferrer">{tr("Open Google credentials")}</a>
-          </p>
-          <p className="field-help">
-            {tr("3. Save the client id and secret, then connect the mailbox and approve the send-only access.")}
-          </p>
-        </div>
-
-        <div className="inline">
+      <div className="alias-tabs email-settings-tabs" role="tablist" aria-label={tr("Email settings sections")}>
+        {sections.map((entry) => (
           <button
-            className="btn"
+            key={entry.id}
+            className={`alias-tab${section === entry.id ? " active" : ""}`}
             type="button"
-            disabled={Boolean(busy) || !draft.clientId.trim() || !(data?.gmail.hasClientSecret || draft.clientSecret.trim())}
-            onClick={() => void connect()}
+            role="tab"
+            id={`email-settings-tab-${entry.id}`}
+            aria-selected={section === entry.id}
+            aria-controls={`email-settings-panel-${entry.id}`}
+            onClick={() => setSection(entry.id)}
           >
-            {busy === "connect" ? tr("Opening Google…") : connected ? tr("Reconnect Google mailbox") : tr("Connect Google mailbox")}
+            <span className="alias-tab-label">{entry.label}</span>
+            <span className="alias-tab-description">{entry.description}</span>
           </button>
-          <button className="btn ghost" type="button" disabled={Boolean(busy)} onClick={() => void copyRedirect()}>
-            {copied ? tr("Copied") : tr("Copy redirect URI")}
-          </button>
-          {connected && (
-            <button className="btn danger" type="button" disabled={Boolean(busy)} onClick={() => void disconnect()}>
-              {busy === "disconnect" ? tr("Disconnecting…") : tr("Disconnect")}
-            </button>
-          )}
-        </div>
-      </section>
+        ))}
+      </div>
 
-      <section className="panel">
-        <div className="section-split-header">
-          <div>
-            <h2>{tr("SMTP relay")}</h2>
+      {section === "delivery" && (
+        <section
+          className="panel"
+          role="tabpanel"
+          id="email-settings-panel-delivery"
+          aria-labelledby="email-settings-tab-delivery"
+        >
+          <div className="section-split-header">
+            <div>
+              <h2>{tr("Delivery settings")}</h2>
+              <p className="muted">
+                {tr("Choose where account emails come from. The sender must be an address your provider is allowed to send for.")}
+              </p>
+            </div>
+            <label className="switch-field">
+              <input
+                type="checkbox"
+                checked={draft.enabled}
+                disabled={Boolean(busy)}
+                onChange={(event) => setDraft((current) => ({ ...current, enabled: event.target.checked }))}
+              />
+              <span>{tr("Email notifications")}</span>
+            </label>
+          </div>
+
+          <div className="form-grid">
+            <label className="control-field">
+              <span className="control-label">{tr("Provider")}</span>
+              <select
+                value={draft.provider}
+                disabled={Boolean(busy)}
+                onChange={(event) =>
+                  setDraft((current) => ({ ...current, provider: event.target.value as Draft["provider"] }))
+                }
+              >
+                <option value="smtp">{tr("SMTP (environment)")}</option>
+                <option value="gmail">{tr("Google Workspace")}</option>
+              </select>
+            </label>
+            <label className="control-field">
+              <span className="control-label">{tr("Sender")}</span>
+              <input
+                value={draft.from}
+                placeholder={data?.gmail.account ? `MultiVibe <${data.gmail.account}>` : "MultiVibe <no-reply@example.com>"}
+                disabled={Boolean(busy)}
+                onChange={(event) => setDraft((current) => ({ ...current, from: event.target.value }))}
+              />
+              <span className="field-help">{tr("Leave empty to use the connected mailbox address.")}</span>
+            </label>
+            <label className="control-field">
+              <span className="control-label">{tr("Reply-to")}</span>
+              <input
+                value={draft.replyTo}
+                placeholder="support@example.com"
+                disabled={Boolean(busy)}
+                onChange={(event) => setDraft((current) => ({ ...current, replyTo: event.target.value }))}
+              />
+              <span className="field-help">{tr("Optional. Members reply there instead of the sender.")}</span>
+            </label>
+            <label className="control-field">
+              <span className="control-label">{tr("Test recipient")}</span>
+              <input
+                value={testTo}
+                placeholder="you@example.com"
+                autoComplete="off"
+                disabled={Boolean(busy)}
+                onChange={(event) => setTestTo(event.target.value)}
+              />
+              <span className="field-help">{tr("The test email is sent to this address.")}</span>
+            </label>
+          </div>
+
+          <div className="inline">
+            <button className="btn" type="button" disabled={Boolean(busy) || !dirty} onClick={() => void save()}>
+              {busy === "save" ? tr("Saving…") : tr("Save settings")}
+            </button>
+            <button className="btn secondary" type="button" disabled={Boolean(busy)} onClick={() => void sendTest()}>
+              {busy === "test" ? tr("Sending…") : tr("Send a test email")}
+            </button>
+          </div>
+        </section>
+      )}
+
+      {section === "google" && (
+        <section
+          className="panel"
+          role="tabpanel"
+          id="email-settings-panel-google"
+          aria-labelledby="email-settings-tab-google"
+        >
+          <div className="section-split-header">
+            <div>
+              <h2>{tr("Google Workspace mailbox")}</h2>
+              <p className="muted">
+                {tr("Authorize MultiVibe to send mail as your Google account. Only the send scope is requested; the mailbox stays unreadable.")}
+              </p>
+            </div>
+            {connected ? (
+              <span className="badge badge-live">{tr("Connected")}</span>
+            ) : (
+              <span className="badge">{tr("Not connected")}</span>
+            )}
+          </div>
+
+          {connected && data?.gmail.account && (
             <p className="muted">
-              {tr("An SMTP relay is configured on the host, never in the dashboard. Use it when the instance already sends mail through a provider.")}
+              {tr("Connected as {email}.", { email: data.gmail.account })}
+              {data.gmail.connectedAt ? ` · ${formatDate(data.gmail.connectedAt, locale)}` : ""}
+            </p>
+          )}
+          {data?.gmail.lastError && <div className="error">{data.gmail.lastError}</div>}
+
+          <div className="form-grid">
+            <label className="control-field">
+              <span className="control-label">{tr("Google client id")}</span>
+              <input
+                value={draft.clientId}
+                placeholder="…apps.googleusercontent.com"
+                autoComplete="off"
+                disabled={Boolean(busy)}
+                onChange={(event) => setDraft((current) => ({ ...current, clientId: event.target.value }))}
+              />
+            </label>
+            <label className="control-field">
+              <span className="control-label">{tr("Google client secret")}</span>
+              <input
+                type="password"
+                value={draft.clientSecret}
+                placeholder={data?.gmail.hasClientSecret ? tr("Stored — leave empty to keep it") : tr("Paste the client secret")}
+                autoComplete="new-password"
+                disabled={Boolean(busy)}
+                onChange={(event) => setDraft((current) => ({ ...current, clientSecret: event.target.value }))}
+              />
+              <span className="field-help">{tr("Write-only: the stored secret is never sent back to this page.")}</span>
+            </label>
+            <div className="control-field field-span">
+              <span className="control-label">{tr("Authorized redirect URI")}</span>
+              <input value={redirectUri} readOnly onFocus={(event) => event.currentTarget.select()} />
+              <span className="field-help">
+                {tr("Register this exact address in Google Cloud → Credentials → OAuth client → Authorized redirect URIs.")}
+              </span>
+            </div>
+          </div>
+
+          <div className="email-steps">
+            <p className="field-help">
+              {tr("1. Enable the Gmail API in the Google Cloud project.")}
+              {" "}
+              <a href={GMAIL_API_URL} target="_blank" rel="noreferrer">{tr("Open the Gmail API")}</a>
+            </p>
+            <p className="field-help">
+              {tr("2. Create a Web application OAuth client and add the redirect URI above.")}
+              {" "}
+              <a href={GOOGLE_CONSOLE_URL} target="_blank" rel="noreferrer">{tr("Open Google credentials")}</a>
+            </p>
+            <p className="field-help">
+              {tr("3. Save the client id and secret, then connect the mailbox and approve the send-only access.")}
             </p>
           </div>
-          {data?.smtp.configured ? (
-            <span className="badge badge-live">{tr("Configured")}</span>
-          ) : (
-            <span className="badge badge-warn">{tr("Not configured")}</span>
-          )}
-        </div>
-        <div className="form-grid">
-          <div className="control-field">
-            <span className="control-label">{tr("Host")}</span>
-            <span className="mono">{data?.smtp.host ?? "—"}</span>
+
+          <div className="inline">
+            <button
+              className="btn"
+              type="button"
+              disabled={Boolean(busy) || !draft.clientId.trim() || !(data?.gmail.hasClientSecret || draft.clientSecret.trim())}
+              onClick={() => void connect()}
+            >
+              {busy === "connect" ? tr("Opening Google…") : connected ? tr("Reconnect Google mailbox") : tr("Connect Google mailbox")}
+            </button>
+            <button className="btn ghost" type="button" disabled={Boolean(busy)} onClick={() => void copyRedirect()}>
+              {copied ? tr("Copied") : tr("Copy redirect URI")}
+            </button>
+            {connected && (
+              <button className="btn danger" type="button" disabled={Boolean(busy)} onClick={() => void disconnect()}>
+                {busy === "disconnect" ? tr("Disconnecting…") : tr("Disconnect")}
+              </button>
+            )}
           </div>
-          <div className="control-field">
-            <span className="control-label">{tr("Port")}</span>
-            <span className="mono">{data?.smtp.port ?? "—"}</span>
+        </section>
+      )}
+
+      {section === "smtp" && (
+        <section
+          className="panel"
+          role="tabpanel"
+          id="email-settings-panel-smtp"
+          aria-labelledby="email-settings-tab-smtp"
+        >
+          <div className="section-split-header">
+            <div>
+              <h2>{tr("SMTP relay")}</h2>
+              <p className="muted">
+                {tr("An SMTP relay is configured on the host, never in the dashboard. Use it when the instance already sends mail through a provider.")}
+              </p>
+            </div>
+            {data?.smtp.configured ? (
+              <span className="badge badge-live">{tr("Configured")}</span>
+            ) : (
+              <span className="badge badge-warn">{tr("Not configured")}</span>
+            )}
           </div>
-          <div className="control-field">
-            <span className="control-label">{tr("Encryption")}</span>
-            <span>{data?.smtp.secure ? tr("TLS") : tr("STARTTLS")}</span>
+          <div className="form-grid">
+            <div className="control-field">
+              <span className="control-label">{tr("Host")}</span>
+              <span className="mono">{data?.smtp.host ?? "—"}</span>
+            </div>
+            <div className="control-field">
+              <span className="control-label">{tr("Port")}</span>
+              <span className="mono">{data?.smtp.port ?? "—"}</span>
+            </div>
+            <div className="control-field">
+              <span className="control-label">{tr("Encryption")}</span>
+              <span>{data?.smtp.secure ? tr("TLS") : tr("STARTTLS")}</span>
+            </div>
+            <div className="control-field">
+              <span className="control-label">{tr("Environment switch")}</span>
+              <span>{data?.smtp.enabled ? tr("On") : tr("Off")}</span>
+            </div>
           </div>
-          <div className="control-field">
-            <span className="control-label">{tr("Environment switch")}</span>
-            <span>{data?.smtp.enabled ? tr("On") : tr("Off")}</span>
-          </div>
-        </div>
-        <p className="field-help">
-          {tr("Set MULTIVIBE_SMTP_ENABLED, SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD and SMTP_FROM in the container environment, then restart it.")}
-        </p>
-      </section>
+          <p className="field-help">
+            {tr("Set MULTIVIBE_SMTP_ENABLED, SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD and SMTP_FROM in the container environment, then restart it.")}
+          </p>
+        </section>
+      )}
     </div>
   );
 }
