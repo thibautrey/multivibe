@@ -431,7 +431,8 @@ export type Tab =
   | "billing"
   | "users"
   | "payments"
-  | "notifications";
+  | "notifications"
+  | "account";
 
 export type HostUpdateStatus = {
   schema_version: "multivibe-host-updater-state-v1";

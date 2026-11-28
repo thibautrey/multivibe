@@ -29,6 +29,20 @@ export type FloatingViewportEventSource = {
   removeEventListener(type: "resize" | "scroll", listener: EventListener): void;
 };
 
+/**
+ * The visible viewport, which shrinks when a mobile keyboard opens. Menus clamp
+ * against it so a control never lands under the keyboard or the browser chrome.
+ */
+export function currentFloatingViewport(): FloatingMenuViewport {
+  const viewport = typeof window === "undefined" ? undefined : window.visualViewport;
+  return {
+    top: viewport?.offsetTop ?? 0,
+    left: viewport?.offsetLeft ?? 0,
+    width: viewport?.width ?? (typeof window === "undefined" ? 0 : window.innerWidth),
+    height: viewport?.height ?? (typeof window === "undefined" ? 0 : window.innerHeight),
+  };
+}
+
 export function observeFloatingViewportChanges(
   viewport: FloatingViewportEventSource | null | undefined,
   onChange: EventListener,

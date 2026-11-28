@@ -27,6 +27,7 @@ import {
   verifyPassword,
   verifySession,
 } from "./users.js";
+import { updateOwnAccount } from "./account.js";
 import {
   authenticationOptions,
   finishAuthentication,
@@ -1176,6 +1177,32 @@ app.post(
     }
     await store.patchUser(user.id, { password: await hashPassword(next) });
     res.json({ ok: true });
+  },
+);
+
+/**
+ * Self-service profile: display name and email. Changing the email requires the
+ * current password when the account has one, so a borrowed session cannot move
+ * an account to an address the attacker controls.
+ */
+app.patch(
+  "/admin/auth/account",
+  adminGuard,
+  createAuthRateLimiter({ limit: 20 }),
+  async (req, res) => {
+    const auth = getAuth(req);
+    if (!auth?.userId) {
+      return res.status(400).json({ error: "account_requires_user" });
+    }
+    try {
+      const result = await updateOwnAccount(store, auth.userId, req.body ?? {});
+      if (!result.ok) return res.status(result.status).json({ error: result.error });
+      res.setHeader("cache-control", "no-store");
+      res.json({ user: publicUser(result.user) });
+    } catch (error) {
+      console.error("account update failed", error);
+      res.status(500).json({ error: "account_update_failed" });
+    }
   },
 );
 
