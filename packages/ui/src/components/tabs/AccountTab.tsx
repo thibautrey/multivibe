@@ -1,5 +1,6 @@
 import React, { useState } from "react";
 import { ApiError } from "../../lib/api";
+import { accountInitials } from "../../lib/ui";
 import { activeLocale, useT } from "../../i18n";
 import type { DashboardUser } from "../../types";
 
@@ -225,7 +226,7 @@ export function AccountTab({
     <>
       <section className="panel account-summary">
         <span className="account-summary-avatar" aria-hidden="true">
-          {(displayName.match(/[\p{L}\p{N}]/u)?.[0] ?? "?").toLocaleUpperCase()}
+          {accountInitials(user?.name, user?.email)}
         </span>
         <div>
           <span className="eyebrow">{t("Account")}</span>

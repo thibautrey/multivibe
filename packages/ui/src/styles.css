@@ -6132,6 +6132,19 @@ body:has(> .modal-backdrop) {
   font-size: 13px;
 }
 
+.sidebar-account-identity-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.sidebar-account-identity-name strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .sidebar-account-identity-copy small {
   overflow: hidden;
   color: var(--muted);
@@ -6140,8 +6153,10 @@ body:has(> .modal-backdrop) {
   white-space: nowrap;
 }
 
-.sidebar-account-identity .badge {
+.sidebar-account-identity-name .badge {
   flex: 0 0 auto;
+  padding: 2px 7px;
+  font-size: 10px;
 }
 
 .sidebar-account-item {

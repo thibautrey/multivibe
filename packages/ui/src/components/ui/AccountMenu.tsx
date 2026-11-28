@@ -9,6 +9,7 @@ import {
   type FloatingMenuPlacement,
 } from "../../lib/floatingMenu";
 import type { DashboardUser } from "../../types";
+import { accountInitials } from "../../lib/ui";
 import { LanguageSwitcher } from "./LanguageSwitcher";
 import { ThemeSwitcher, type ThemeMode } from "./ThemeSwitcher";
 
@@ -24,14 +25,6 @@ type Props = {
   showGitHub?: boolean;
   githubUrl?: string;
 };
-
-function initials(name: string | undefined, email: string | undefined): string {
-  const source = (name ?? "").trim() || (email ?? "").split("@")[0] || "";
-  const words = source.split(/[\s._-]+/).filter(Boolean);
-  if (!words.length) return "?";
-  const letters = words.length > 1 ? words[0][0] + words[words.length - 1][0] : words[0].slice(0, 2);
-  return letters.toLocaleUpperCase();
-}
 
 function PersonIcon() {
   return (
@@ -161,7 +154,7 @@ export function AccountMenu({
       aria-expanded={placement !== null}
       onClick={() => (placement ? close() : open())}
     >
-      <span className="sidebar-account-avatar" aria-hidden="true">{initials(user?.name, user?.email)}</span>
+      <span className="sidebar-account-avatar" aria-hidden="true">{accountInitials(user?.name, user?.email)}</span>
       <span className="sidebar-account-copy">
         <strong>{displayName}</strong>
         <small>{subtitle}</small>
@@ -191,12 +184,14 @@ export function AccountMenu({
             }}
           >
             <div className="sidebar-account-identity">
-              <span className="sidebar-account-avatar" aria-hidden="true">{initials(user?.name, user?.email)}</span>
+              <span className="sidebar-account-avatar" aria-hidden="true">{accountInitials(user?.name, user?.email)}</span>
               <span className="sidebar-account-identity-copy">
-                <strong>{displayName}</strong>
-                {user?.email && <small>{user.email}</small>}
+                <span className="sidebar-account-identity-name">
+                  <strong>{displayName}</strong>
+                  <span className="badge">{role === "member" ? t("Member") : t("Administrator")}</span>
+                </span>
+                {user?.email && user.email !== displayName && <small>{user.email}</small>}
               </span>
-              <span className="badge">{role === "member" ? t("Member") : t("Administrator")}</span>
             </div>
 
             <button
