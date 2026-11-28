@@ -125,6 +125,27 @@ const TEMPLATES: {
       ctaUrl: billingUrl(context, data.ctaUrl),
     };
   },
+  credit_added: (data, context) => {
+    const amount = formatUsd(data.amountUsd);
+    const details: DetailRow[] = [{ label: "Amount added", value: amount }];
+    if (Number.isFinite(data.balanceUsd)) {
+      details.push({
+        label: "New prepaid balance",
+        value: formatUsd(data.balanceUsd ?? 0),
+      });
+    }
+    const note = plainText(data.note);
+    if (note) details.push({ label: "Note", value: note });
+    return {
+      subject: "Credit added to your MultiVibe account",
+      preheader: `${amount} was added to your MultiVibe account by an administrator.`,
+      heading: "Credit added",
+      intro: `${greeting(context.recipientName)} an administrator added ${amount} to your MultiVibe account. You can keep using MultiVibe right away.`,
+      details,
+      ctaLabel: "View credit",
+      ctaUrl: billingUrl(context, data.ctaUrl),
+    };
+  },
   test_email: (data, context) => ({
     subject: "Your MultiVibe email notifications are working",
     preheader: "This is a delivery check from your MultiVibe dashboard.",
@@ -166,6 +187,8 @@ function buildTemplate(
       return TEMPLATES.balance_low(event.data, context);
     case "topup_succeeded":
       return TEMPLATES.topup_succeeded(event.data, context);
+    case "credit_added":
+      return TEMPLATES.credit_added(event.data, context);
     case "spend_limit_reached":
       return TEMPLATES.spend_limit_reached(event.data, context);
     case "test_email":

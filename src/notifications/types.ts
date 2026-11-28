@@ -23,6 +23,16 @@ export type NotificationPayloads = {
     /** Absolute http(s) link override; defaults to `<appUrl>/billing`. */
     ctaUrl?: string;
   };
+  /** An administrator added credit to the account. */
+  credit_added: {
+    amountUsd: number;
+    /** Prepaid balance after the credit, when the movement touched the wallet. */
+    balanceUsd?: number;
+    /** Note the administrator attached to the movement, when present. */
+    note?: string;
+    /** Absolute http(s) link override; defaults to `<appUrl>/billing`. */
+    ctaUrl?: string;
+  };
   /** An admin asked the dashboard to prove delivery works. */
   test_email: {
     /** Absolute http(s) link override; defaults to `<appUrl>/billing`. */

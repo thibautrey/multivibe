@@ -4,6 +4,8 @@ import type { AccountStore } from "../../store.js";
 import type { User, UserQuota } from "../../types.js";
 import { getAuth, requireAdmin } from "../../auth-context.js";
 import { adminTokenLoginState } from "../../admin-token-login.js";
+import { notifyUserEvent } from "../../notifications/service.js";
+import type { NotificationEvent, NotificationResult } from "../../notifications/types.js";
 import {
   hashPassword,
   isValidEmail,
@@ -14,7 +16,32 @@ import {
   publicUser,
 } from "../../users.js";
 
-type CreateUsersRouterOptions = { store: AccountStore };
+/** Send an account email; injectable so tests never touch a mailbox. */
+export type AdminUserNotifier = (
+  store: Pick<AccountStore, "findUser">,
+  userId: string,
+  event: NotificationEvent,
+) => Promise<NotificationResult>;
+
+type CreateUsersRouterOptions = {
+  store: AccountStore;
+  /** Public dashboard origin for email links; defaults to the request origin. */
+  publicBaseUrl?: string;
+  notifyUser?: AdminUserNotifier;
+};
+
+/**
+ * Public dashboard origin, matching the other admin routers. The edge
+ * terminates TLS and proxies over loopback, so the request alone reports
+ * `http`; prefer the configured public URL, then the forwarded scheme.
+ */
+function dashboardOrigin(req: express.Request, publicBaseUrl?: string): string {
+  const configured = publicBaseUrl?.replace(/\/+$/, "");
+  if (configured) return configured;
+  const forwarded = req.header("x-forwarded-proto")?.split(",")[0]?.trim();
+  const protocol = forwarded === "https" || forwarded === "http" ? forwarded : req.protocol;
+  return `${protocol}://${req.get("host") ?? "localhost"}`;
+}
 
 function asRecord(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value)
@@ -76,9 +103,33 @@ function invitePath(token: string): string {
   return `/?invite=${encodeURIComponent(token)}`;
 }
 
-export function createAdminUsersRouter({ store }: CreateUsersRouterOptions) {
+export function createAdminUsersRouter({
+  store,
+  publicBaseUrl,
+  notifyUser = notifyUserEvent,
+}: CreateUsersRouterOptions) {
   const router = express.Router();
   router.use(requireAdmin);
+
+  /**
+   * Tell the member an administrator credited their account. Delivery is best
+   * effort and never blocks or fails the admin request: the notifier resolves
+   * its own settings and reports failures in its result.
+   */
+  const notifyCredit = (
+    req: express.Request,
+    userId: string,
+    data: { amountUsd: number; balanceUsd?: number; note?: string },
+  ) => {
+    const event: NotificationEvent = {
+      type: "credit_added",
+      data: {
+        ...data,
+        ctaUrl: `${dashboardOrigin(req, publicBaseUrl)}/?tab=billing`,
+      },
+    };
+    void notifyUser(store, userId, event).catch(() => undefined);
+  };
 
   const activeAdmins = () =>
     store
@@ -277,6 +328,7 @@ export function createAdminUsersRouter({ store }: CreateUsersRouterOptions) {
     const updated = await store.grantUserAllowance(user.id, amount, {
       actor: getAuth(req)?.userId ?? "admin",
     });
+    if (updated) notifyCredit(req, updated.id, { amountUsd: amount });
     res.json({ user: updated ? publicUser(updated) : undefined });
   });
 
@@ -297,6 +349,14 @@ export function createAdminUsersRouter({ store }: CreateUsersRouterOptions) {
       ...(note ? { note } : {}),
     });
     if (!updated) return res.status(400).json({ error: "invalid_amount" });
+    // Debits are a correction, not a credit: only additions notify the member.
+    if (amount > 0) {
+      notifyCredit(req, updated.id, {
+        amountUsd: amount,
+        balanceUsd: updated.walletUsd ?? 0,
+        ...(note ? { note } : {}),
+      });
+    }
     res.json({
       user: publicUser(updated),
       walletUsd: updated.walletUsd ?? 0,

@@ -165,6 +165,21 @@ test("every event renders its subject, USD amounts and escaped HTML", () => {
     },
     {
       event: {
+        type: "credit_added",
+        data: { amountUsd: 15, balanceUsd: 40, note: "Goodwill" },
+      },
+      subject: "Credit added to your MultiVibe account",
+      expected: [
+        "Credit added",
+        "$15.00",
+        "$40.00",
+        "New prepaid balance",
+        "Note",
+        "Goodwill",
+      ],
+    },
+    {
+      event: {
         type: "spend_limit_reached",
         data: { limitUsd: 50, spentUsd: 50.75, periodLabel: "November 2026" },
       },
