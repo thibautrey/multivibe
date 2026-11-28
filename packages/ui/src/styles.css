@@ -6024,3 +6024,236 @@ body:has(> .modal-backdrop) {
 .session-table {
   min-width: 1180px;
 }
+
+/* Account control at the foot of the sidebar. One trigger replaces the stack of
+   theme, language, passkey, lock and repository buttons; the popover keeps the
+   frequent toggles one click away and the Account page owns the rest. */
+.sidebar-account {
+  position: relative;
+}
+
+.sidebar-account-trigger {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  padding: 8px 9px;
+  border: 1px solid var(--sidebar-line);
+  border-radius: 12px;
+  background: var(--sidebar-surface);
+  color: var(--sidebar-text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.16s ease, background 0.16s ease;
+}
+
+.sidebar-account-trigger:hover,
+.sidebar-account-trigger[aria-expanded="true"] {
+  border-color: rgba(91, 209, 194, 0.4);
+  background: rgba(91, 209, 194, 0.1);
+}
+
+.sidebar-account-avatar {
+  flex: 0 0 auto;
+  width: 30px;
+  height: 30px;
+  display: grid;
+  place-items: center;
+  border-radius: 999px;
+  background: var(--primary-soft);
+  color: var(--primary-strong);
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.02em;
+}
+
+.sidebar-account-copy {
+  flex: 1;
+  display: grid;
+  gap: 1px;
+  min-width: 0;
+}
+
+.sidebar-account-copy strong,
+.sidebar-account-copy small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sidebar-account-copy strong {
+  font-size: 12px;
+}
+
+.sidebar-account-copy small {
+  color: var(--sidebar-muted);
+  font-size: 10px;
+}
+
+.sidebar-account-chevron {
+  flex: 0 0 auto;
+  width: 14px;
+  height: 14px;
+  color: var(--sidebar-muted);
+}
+
+.sidebar-account-popover {
+  position: fixed;
+  z-index: 2000;
+  width: 268px;
+  display: grid;
+  gap: 6px;
+  padding: 8px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--line-strong);
+  border-radius: 14px;
+  background: var(--panel-strong);
+  box-shadow: var(--shadow-md);
+}
+
+.sidebar-account-identity {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 6px 6px 10px;
+  border-bottom: 1px solid var(--line);
+}
+
+.sidebar-account-identity-copy {
+  flex: 1;
+  display: grid;
+  gap: 1px;
+  min-width: 0;
+}
+
+.sidebar-account-identity-copy strong {
+  font-size: 13px;
+}
+
+.sidebar-account-identity-copy small {
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sidebar-account-identity .badge {
+  flex: 0 0 auto;
+}
+
+.sidebar-account-item {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  padding: 8px 9px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 650;
+  text-align: left;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.sidebar-account-item:hover {
+  background: var(--surface-muted);
+}
+
+.sidebar-account-item svg {
+  flex: 0 0 auto;
+  width: 16px;
+  height: 16px;
+  color: var(--muted);
+}
+
+.sidebar-account-item:hover svg {
+  color: var(--primary);
+}
+
+.sidebar-account-links .sidebar-account-item svg {
+  fill: none;
+  stroke: currentColor;
+}
+
+.sidebar-account-links a.sidebar-account-item svg {
+  fill: currentColor;
+  stroke: none;
+}
+
+.sidebar-account-section {
+  display: grid;
+  gap: 6px;
+  padding: 4px 6px 6px;
+}
+
+.sidebar-account-label {
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.sidebar-account-links {
+  display: grid;
+  gap: 4px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+}
+
+.account-summary {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.account-summary-avatar {
+  flex: 0 0 auto;
+  width: 52px;
+  height: 52px;
+  display: grid;
+  place-items: center;
+  border-radius: 16px;
+  background: var(--primary-soft);
+  color: var(--primary-strong);
+  font-size: 20px;
+  font-weight: 800;
+}
+
+.account-summary h2 {
+  margin: 2px 0 4px;
+}
+
+.account-summary p {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin: 0;
+  font-size: 13px;
+}
+
+.account-section-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.account-section-title svg {
+  flex: 0 0 auto;
+  width: 16px;
+  height: 16px;
+  color: var(--primary);
+}
+
+.account-actions {
+  gap: 8px;
+  margin-top: 12px;
+}

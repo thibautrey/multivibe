@@ -26,10 +26,11 @@ import host from "../../packages/ui/src/i18n/fr/host.js";
 import users from "../../packages/ui/src/i18n/fr/users.js";
 import audio from "../../packages/ui/src/i18n/fr/audio.js";
 import notifications from "../../packages/ui/src/i18n/fr/notifications.js";
+import account from "../../packages/ui/src/i18n/fr/account.js";
 
 const CATALOGS: Record<string, Record<string, string>> = {
   shared, app, overview, models, accounts, providers, sessions, invoices,
-  routing, activity, api, docs, plugins, updates, host, users, audio, notifications,
+  routing, activity, api, docs, plugins, updates, host, users, audio, notifications, account,
 };
 
 const UI_ROOT = new URL("../../packages/ui/src/", import.meta.url);

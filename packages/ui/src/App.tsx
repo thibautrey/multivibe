@@ -4,6 +4,8 @@ import { InvoicesTab } from "./components/tabs/InvoicesTab";
 import { configuredInvoiceProviders, type InvoiceOverview } from "./domain/provider-invoices";
 import { canManageWorkspace, workspaceLabel, type TeamWorkspace } from "./lib/teamWorkspace";
 import { tabVisibleForRole } from "./lib/tabAccess";
+import { AccountMenu } from "./components/ui/AccountMenu";
+import { AccountTab } from "./components/tabs/AccountTab";
 import { getRangeBounds } from "./lib/trace-range";
 import { ModelsTab } from "./components/tabs/ModelsTab";
 import type { ModelRoute } from "./lib/modelCatalog";
@@ -61,7 +63,6 @@ import { ReleaseAnnouncementCard, ReleaseNotesModal } from "./components/Release
 import { HostOnboarding } from "./host/HostOnboarding";
 import {
   initialThemeMode,
-  ThemeSwitcher,
   type ThemeMode,
 } from "./components/ui/ThemeSwitcher";
 import { dismissGitHubPromotion, GITHUB_NEW_ISSUE_URL, GITHUB_REPOSITORY_URL, readGitHubPromotionState } from "./github-promotion";
@@ -77,9 +78,9 @@ import {
 } from "./release-announcement";
 
 /** Pages a non-admin dashboard user may reach. Everything else is admin-only. */
-const MEMBER_TAB_IDS: ReadonlyArray<string> = ["overview", "models", "accounts", "invoices", "aliases", "tracing", "api-keys", "billing", "docs"];
+const MEMBER_TAB_IDS: ReadonlyArray<string> = ["overview", "models", "accounts", "invoices", "aliases", "tracing", "api-keys", "billing", "docs", "account"];
 
-const TAB_ITEMS: Array<{ id: Tab; label: string; description: string; group: "Operate" | "Build" | "Advanced" }> = [
+const TAB_ITEMS: Array<{ id: Tab; label: string; description: string; group: "Operate" | "Build" | "Advanced"; hiddenFromNavigation?: boolean }> = [
   { id: "overview", label: "Overview", description: "System status and next steps", group: "Operate" },
   { id: "models", label: "Models", description: "Explore providers, local models, and MultiVibe Cloud", group: "Operate" },
   { id: "accounts", label: "Providers", description: "Accounts, models and quotas", group: "Operate" },
@@ -87,6 +88,8 @@ const TAB_ITEMS: Array<{ id: Tab; label: string; description: string; group: "Op
   { id: "aliases", label: "Routing", description: "Rules and fallbacks", group: "Operate" },
   { id: "tracing", label: "Activity", description: "Requests, performance and cost", group: "Operate" },
   { id: "billing", label: "Credit", description: "Prepaid balance, usage and limits", group: "Operate" },
+  // Reached from the account menu, never listed among the workspace sections.
+  { id: "account", label: "Account", description: "Your profile, password, passkeys and email", group: "Operate", hiddenFromNavigation: true },
   { id: "api-keys", label: "API access", description: "Application keys and webhooks", group: "Build" },
   { id: "docs", label: "Playground & docs", description: "Quick start and full reference", group: "Build" },
   { id: "plugins", label: "Extensions", description: "Optional lifecycle modules", group: "Advanced" },
@@ -154,6 +157,9 @@ function TabIcon({ tab }: { tab: string }) {
   if (tab === "tracing") {
     return <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 17h3l2-7 4 10 3-13 2 10h2"/></svg>;
   }
+  if (tab === "account") {
+    return <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="3.6"/><path d="M4.8 20c.6-3.7 3.3-5.6 7.2-5.6s6.6 1.9 7.2 5.6"/></svg>;
+  }
   if (tab === "plugins") {
     return <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3v4M16 3v4M5 7h14v4a7 7 0 0 1-14 0z"/><path d="M12 18v3"/></svg>;
   }
@@ -171,14 +177,6 @@ function TabIcon({ tab }: { tab: string }) {
   }
   return <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3h10l4 4v14H5z"/><path d="M15 3v5h5M8 12h8M8 16h8"/></svg>;
 }
-function GitHubIcon() {
-  return <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2.8a9.4 9.4 0 0 0-3 18.3c.5.1.6-.2.6-.4v-1.8c-2.7.6-3.3-1.1-3.3-1.1-.4-1.1-1.1-1.4-1.1-1.4-.9-.6.1-.6.1-.6 1 0 1.5 1 1.5 1 .9 1.5 2.3 1.1 2.9.8.1-.6.4-1.1.7-1.3-2.2-.2-4.5-1.1-4.5-4.7 0-1 .4-1.9 1-2.5-.1-.3-.4-1.3.1-2.5 0 0 .8-.3 2.6 1a9 9 0 0 1 4.7 0c1.8-1.2 2.6-1 2.6-1 .5 1.2.2 2.2.1 2.5.6.6 1 1.5 1 2.5 0 3.6-2.3 4.5-4.5 4.7.4.3.7.9.7 1.8v2.6c0 .3.2.6.7.4A9.4 9.4 0 0 0 12 2.8Z" /></svg>;
-}
-
-function LockIcon() {
-  return <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg>;
-}
-
 function PasskeyIcon() {
   // Presentation attributes keep the glyph at the icon scale outside the
   // sidebar (e.g. in the auth buttons), where no sizing rule applies.
@@ -294,8 +292,6 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
   const [inviteName, setInviteName] = useState("");
   const [invitePassword, setInvitePassword] = useState("");
   const [inviteBusy, setInviteBusy] = useState(false);
-  const [passkeyBusy, setPasskeyBusy] = useState(false);
-  const [passkeyStatus, setPasskeyStatus] = useState("");
   const [sessionRole, setSessionRole] = useState<"admin" | "member" | null>(null);
   const [sessionUser, setSessionUser] = useState<DashboardUser | null>(null);
   const sessionRoleRef = useRef<"admin" | "member" | null>(null);
@@ -417,14 +413,17 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
     return () => { active = false; window.clearTimeout(timeout); controller.abort(); };
   }, [baseLoaded, authenticated, canViewInvoices, isMember, invoiceAccountSignature, multivibeCloud.status, invoiceRefresh]);
   const availableTabItems = allTabs.filter(item =>
+    // The account page exists for sessions that have local credentials to
+    // manage; a Cloud-hosted dashboard owns its own account surface.
+    (item.id === "account" ? capabilities.localAuthentication : true) &&
     (!isMember || MEMBER_TAB_IDS.includes(item.id)) &&
     tabVisibleForRole(item.id, isMember) &&
     (item.id !== "users" || (capabilities.localAuthentication && canManage)) &&
     (item.id !== "updates" || (capabilities.hostUpdates && hostApplication)) &&
     (item.id !== "plugins" || capabilities.plugins) &&
-    (allowedPages ? allowedPages.includes(item.id) :
+    (allowedPages ? (item.id === "account" || allowedPages.includes(item.id)) :
       (item.id !== "invoices" || (canViewInvoices && (isMember || Boolean(pageOverrides.invoices) || pages.some(page => page.id === "invoices") || invoiceData.providers.length > 0))) &&
-      (canManage || (item.id === "invoices" && canViewInvoices) || (isMember ? MEMBER_TAB_IDS.includes(item.id) : ["overview", "models", "updates"].includes(item.id)))));
+      (canManage || (item.id === "invoices" && canViewInvoices) || (isMember ? MEMBER_TAB_IDS.includes(item.id) : ["overview", "models", "updates", "account"].includes(item.id)))));
   const visibleTabItems = availableTabItems.filter(item => !("hiddenFromNavigation" in item && item.hiddenFromNavigation));
   const tab = requestedTab === "invoices" && canViewInvoices && (invoicesLoading || invoicesError) ? "invoices" : availableTabItems.some(item => item.id === requestedTab) ? requestedTab : (visibleTabItems[0]?.id ?? "overview");
   const activeTabItem = availableTabItems.find((item) => item.id === tab) ?? visibleTabItems[0];
@@ -1047,30 +1046,6 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
       await Promise.all([loadBase(), loadTraceStats(traceRangeRef.current)]);
     } catch (err) {
       handleError(err);
-    }
-  };
-
-  const addPasskey = async () => {
-    setPasskeyBusy(true);
-    setPasskeyStatus("");
-    try {
-      const { startRegistration } = await import("@simplewebauthn/browser");
-      const start = await api("auth/passkey/register/options", { method: "POST" });
-      const response = await startRegistration({ optionsJSON: start.options });
-      const result = await api("auth/passkey/register", {
-        method: "POST",
-        body: JSON.stringify({ flowId: start.flowId, response }),
-      });
-      if (result?.user) setSessionUser(result.user as DashboardUser);
-      setPasskeyStatus(t("Passkey added."));
-    } catch (err: any) {
-      setPasskeyStatus(
-        err?.name === "NotAllowedError"
-          ? t("Passkey registration was cancelled.")
-          : t("Passkey registration failed."),
-      );
-    } finally {
-      setPasskeyBusy(false);
     }
   };
 
@@ -1756,17 +1731,6 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
   }
 
   const pageContext = { accounts, models, refresh: loadBase };
-  const passkeyAction = sessionUser && passkeysSupported ? (
-    <button
-      className="sidebar-footer-action"
-      type="button"
-      disabled={passkeyBusy}
-      onClick={() => void addPasskey()}
-    >
-      <PasskeyIcon />
-      <span>{passkeyBusy ? t("Adding passkey…") : t("Add passkey")}</span>
-    </button>
-  ) : null;
   const customPage = pages.find(page => page.id === tab);
   // Resolve page overrides/addons through own-entry lookups: `tab` can originate
   // from the host `activePage` prop or the URL, so an unvalidated dynamic dispatch
@@ -1850,19 +1814,17 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
                   <small>{canManage ? `${accounts.length} ${accounts.length === 1 ? t("account") : t("accounts")} · ` : ""}{models.length} {models.length === 1 ? t("model") : t("models")}</small>
                 </span>
               </div>
-              <ThemeSwitcher value={themeMode} onChange={setThemeMode} />
-              <LanguageSwitcher />
               {userMenu}
-              {passkeyAction}
-              {passkeyStatus && <small className="muted" role="status">{passkeyStatus}</small>}
-              {capabilities.localAuthentication && <button className="sidebar-footer-action sidebar-lock-button" type="button" onClick={() => void logout()}>
-                <LockIcon /><span>{t("Lock dashboard")}</span>
-              </button>}
-              {capabilities.githubPromotion && githubPromotionDismissed && (
-                <a className="sidebar-footer-action github-repository-link" href={GITHUB_REPOSITORY_URL} target="_blank" rel="noreferrer">
-                  <GitHubIcon /><span>{t("View on GitHub")}</span>
-                </a>
-              )}
+              <AccountMenu
+                user={sessionUser}
+                role={sessionRole}
+                themeMode={themeMode}
+                onThemeChange={setThemeMode}
+                onOpenAccount={() => setTab("account")}
+                onLock={capabilities.localAuthentication ? () => void logout() : undefined}
+                showGitHub={capabilities.githubPromotion && githubPromotionDismissed}
+                githubUrl={GITHUB_REPOSITORY_URL}
+              />
             </div>
           </div>
         </aside>
@@ -1946,19 +1908,17 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
                   <small>{canManage ? `${accounts.length} ${accounts.length === 1 ? t("account") : t("accounts")} · ` : ""}{models.length} {models.length === 1 ? t("model") : t("models")}</small>
                 </span>
               </div>
-              <ThemeSwitcher value={themeMode} onChange={setThemeMode} />
-              <LanguageSwitcher />
               {userMenu}
-              {passkeyAction}
-              {passkeyStatus && <small className="muted" role="status">{passkeyStatus}</small>}
-              {capabilities.localAuthentication && <button className="sidebar-footer-action sidebar-lock-button" type="button" onClick={() => void logout()}>
-                <LockIcon /><span>{t("Lock dashboard")}</span>
-              </button>}
-              {capabilities.githubPromotion && githubPromotionDismissed && (
-                <a className="sidebar-footer-action github-repository-link" href={GITHUB_REPOSITORY_URL} target="_blank" rel="noreferrer">
-                  <GitHubIcon /><span>{t("View on GitHub")}</span>
-                </a>
-              )}
+              <AccountMenu
+                user={sessionUser}
+                role={sessionRole}
+                themeMode={themeMode}
+                onThemeChange={setThemeMode}
+                onOpenAccount={() => { setMobileNavigationOpen(false); setTab("account"); }}
+                onLock={capabilities.localAuthentication ? () => { setMobileNavigationOpen(false); void logout(); } : undefined}
+                showGitHub={capabilities.githubPromotion && githubPromotionDismissed}
+                githubUrl={GITHUB_REPOSITORY_URL}
+              />
             </footer>
           </div>
         </dialog>
@@ -2148,6 +2108,20 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
 
         {tab === "billing" && (
           <BillingTab api={api} />
+        )}
+
+        {tab === "account" && (
+          <AccountTab
+            api={api}
+            user={sessionUser}
+            role={sessionRole}
+            demo={demo}
+            tokenSession={!sessionUser}
+            onUser={setSessionUser}
+            onOpenUsers={() => setTab("users")}
+            passkeysSupported={passkeysSupported}
+            passkeyLocalhostUrl={passkeyLocalhostUrl}
+          />
         )}
 
         {tab === "users" && canManage && (

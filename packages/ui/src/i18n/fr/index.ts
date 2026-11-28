@@ -16,6 +16,7 @@ import host from "./host";
 import users from "./users";
 import audio from "./audio";
 import notifications from "./notifications";
+import account from "./account";
 
 /**
  * French catalog keyed by the exact English source string used in the UI.
@@ -41,6 +42,7 @@ export const FR_CATALOG: Record<string, string> = {
   ...users,
   ...audio,
   ...notifications,
+  ...account,
 };
 
 export {
@@ -62,4 +64,5 @@ export {
   users as usersCatalog,
   audio as audioCatalog,
   notifications as notificationsCatalog,
+  account as accountCatalog,
 };
