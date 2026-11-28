@@ -47,6 +47,28 @@ export type NotificationPayloads = {
     /** Absolute http(s) link override; defaults to `<appUrl>/billing`. */
     ctaUrl?: string;
   };
+  /** Journey: no provider account has been added yet. */
+  onboarding_connect_provider: {
+    /** Absolute http(s) link override; defaults to the Providers page. */
+    ctaUrl?: string;
+    /** Absolute http(s) one-click unsubscribe link for product tips. */
+    unsubscribeUrl?: string;
+  };
+  /** Journey: the member has no API key of their own yet. */
+  onboarding_create_api_key: {
+    ctaUrl?: string;
+    unsubscribeUrl?: string;
+  };
+  /** Journey: no request has been recorded yet. */
+  onboarding_first_request: {
+    ctaUrl?: string;
+    unsubscribeUrl?: string;
+  };
+  /** Journey: requests are flowing; introduce tracing, aliases and keys. */
+  onboarding_explore_features: {
+    ctaUrl?: string;
+    unsubscribeUrl?: string;
+  };
 };
 
 export type NotificationEventType = keyof NotificationPayloads;

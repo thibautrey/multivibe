@@ -20,6 +20,10 @@ const EMAIL_TYPE_LABELS: Record<string, string> = {
   credit_added: "Credit added",
   test_email: "Test email",
   spend_limit_reached: "Spend limit reached",
+  onboarding_connect_provider: "Onboarding · providers",
+  onboarding_create_api_key: "Onboarding · API key",
+  onboarding_first_request: "Onboarding · first request",
+  onboarding_explore_features: "Onboarding · features",
 };
 
 const SKIP_REASON_LABELS: Record<string, string> = {

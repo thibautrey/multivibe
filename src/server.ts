@@ -134,11 +134,22 @@ import {
   MARKETPLACE_POLL_INTERVAL_MS,
   NOTIFICATION_CREDENTIALS_PATH,
   NOTIFICATION_DELIVERY_LOG_PATH,
+  MULTIVIBE_ONBOARDING_EMAILS,
   PUBLIC_DASHBOARD_URL,
 } from "./config.js";
 import { createCloudflareAccessProvisioner } from "./cloudflare-access.js";
 import { NotificationDeliveryLog } from "./notifications/deliveries.js";
-import { setDefaultNotificationDeliveryLog } from "./notifications/service.js";
+import {
+  createNotificationService,
+  setDefaultNotificationDeliveryLog,
+} from "./notifications/service.js";
+import { resolveMailConfig } from "./notifications/settings.js";
+import { runOnboardingJourney } from "./onboarding/journey.js";
+import {
+  findUserByOnboardingToken,
+  optOutOfOnboarding,
+  renderOnboardingUnsubscribePage,
+} from "./onboarding/unsubscribe.js";
 import { ModuleManager } from "./module-manager.js";
 import { createBodyParserMiddleware } from "./middleware/decompression.js";
 import http from "node:http";
@@ -1248,6 +1259,106 @@ app.use(
 // callback alone is unauthenticated and relies on its stored single-use state.
 const notificationDeliveryLog = new NotificationDeliveryLog(NOTIFICATION_DELIVERY_LOG_PATH);
 setDefaultNotificationDeliveryLog(notificationDeliveryLog);
+
+/**
+ * The onboarding journey reads member state hourly and sends at most one tip
+ * per member per run. It reuses the account-email transport, but resolves the
+ * dashboard origin from this instance so the CTA opens the member's own
+ * Providers, API keys or Activity page instead of the hosted cloud dashboard.
+ */
+if (MULTIVIBE_ONBOARDING_EMAILS) {
+  const onboardingNotifications = createNotificationService({
+    deliveryLog: notificationDeliveryLog,
+    loadConfig: () =>
+      resolveMailConfig({
+        credentialsPath: NOTIFICATION_CREDENTIALS_PATH,
+        appUrl: PUBLIC_DASHBOARD_URL,
+      }),
+  });
+  let onboardingRun: Promise<void> | undefined;
+  const runOnboarding = (): Promise<void> => {
+    if (onboardingRun) return onboardingRun;
+    onboardingRun = runOnboardingJourney({
+      store,
+      appUrl: PUBLIC_DASHBOARD_URL,
+      send: (user, event) =>
+        onboardingNotifications.notifyUserEvent(store, user.id, event),
+      logger: { warn: (message) => console.warn(message) },
+    })
+      .then((result) => {
+        if (result.sent.length || result.failed.length) {
+          console.log(
+            `Onboarding journey: ${result.sent.length} sent, ${result.failed.length} failed`,
+          );
+        }
+      })
+      .catch((error: unknown) => {
+        console.warn(
+          "Onboarding journey failed",
+          error instanceof Error ? error.message : String(error),
+        );
+      })
+      .finally(() => {
+        onboardingRun = undefined;
+      });
+    return onboardingRun;
+  };
+  const onboardingBootTimer = setTimeout(() => {
+    void runOnboarding();
+  }, 60_000);
+  onboardingBootTimer.unref();
+  const onboardingTimer = setInterval(() => {
+    void runOnboarding();
+  }, 60 * 60 * 1_000);
+  onboardingTimer.unref();
+}
+
+function unsubscribeHeaders(res: express.Response): void {
+  res.setHeader("cache-control", "no-store");
+  res.setHeader("referrer-policy", "no-referrer");
+  res.setHeader(
+    "content-security-policy",
+    "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'",
+  );
+}
+
+/** GET only renders the confirmation; link prefetchers must not opt anyone out. */
+app.get(
+  "/unsubscribe/onboarding",
+  async (req, res) => {
+    const token = typeof req.query.token === "string" ? req.query.token : "";
+    const user = findUserByOnboardingToken(await store.listUsers(), token);
+    const status = !user
+      ? "invalid"
+      : user.onboardingEmails?.optedOutAt
+        ? "done"
+        : "confirm";
+    unsubscribeHeaders(res);
+    res
+      .status(user ? 200 : 404)
+      .type("html")
+      .send(renderOnboardingUnsubscribePage({ status, token }));
+  },
+);
+
+app.post(
+  "/unsubscribe/onboarding",
+  express.urlencoded({ extended: false, limit: "4kb" }),
+  async (req, res) => {
+    const token = typeof req.body?.token === "string" ? req.body.token : "";
+    const user = await optOutOfOnboarding(store, token);
+    unsubscribeHeaders(res);
+    res
+      .status(user ? 200 : 404)
+      .type("html")
+      .send(
+        renderOnboardingUnsubscribePage({
+          status: user ? "done" : "invalid",
+          token,
+        }),
+      );
+  },
+);
 app.use(
   "/admin/notifications",
   (req, res, next) =>

@@ -410,6 +410,12 @@ export const NOTIFICATION_DELIVERY_LOG_PATH =
   process.env.NOTIFICATION_DELIVERY_LOG_PATH ??
   path.resolve(path.dirname(STORE_PATH), "notification-deliveries.jsonl");
 /**
+ * Onboarding product-tip emails. They are on by default once account email is
+ * configured; set this to `false` to keep the journey off on this instance.
+ */
+export const MULTIVIBE_ONBOARDING_EMAILS =
+  (process.env.MULTIVIBE_ONBOARDING_EMAILS ?? "").trim().toLowerCase() !== "false";
+/**
  * Exact public dashboard URL used to build the Google OAuth redirect URI. Must
  * match what is registered in Google Cloud, which rejects loopback unless the
  * client is a Desktop type; set it when the dashboard is proxied.

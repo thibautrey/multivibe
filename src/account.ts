@@ -14,6 +14,8 @@ export type AccountUpdateInput = {
   email?: unknown;
   name?: unknown;
   currentPassword?: unknown;
+  /** Opt in or out of onboarding product tips. */
+  productTips?: unknown;
 };
 
 const MAX_NAME_LENGTH = 80;
@@ -62,6 +64,23 @@ export async function updateOwnAccount(
   if (input.name !== undefined) {
     const name = cleanName(input.name);
     if (name !== user.name) patch.name = name;
+  }
+
+  if (input.productTips !== undefined) {
+    if (typeof input.productTips !== "boolean") {
+      return { ok: false, status: 400, error: "invalid_product_tips" };
+    }
+    const wantsTips = input.productTips;
+    const optedOut = Boolean(user.onboardingEmails?.optedOutAt);
+    // Keep the delivery history and the unsubscribe token; only the preference
+    // itself changes, and re-enabling it must resume the journey where it was.
+    if (wantsTips === optedOut) {
+      const current = user.onboardingEmails ?? { sent: {} };
+      const next = { ...current };
+      if (wantsTips) delete next.optedOutAt;
+      else next.optedOutAt = Date.now();
+      patch.onboardingEmails = next;
+    }
   }
 
   if (Object.keys(patch).length === 0) return { ok: true, user };

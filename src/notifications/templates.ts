@@ -63,6 +63,41 @@ function billingUrl(context: TemplateContext, override: unknown): string {
   return safeHttpUrl(override) ?? `${appBaseUrl(context.appUrl)}/billing`;
 }
 
+type OnboardingCopy = {
+  subject: string;
+  preheader: string;
+  heading: string;
+  /** Completes "Hi <name>,"; keep it a full sentence. */
+  intro: string;
+  ctaLabel: string;
+  /** Dashboard path used when the event carries no absolute link. */
+  fallbackPath: string;
+};
+
+/**
+ * Product-tip emails share one shell: no amounts or account data, a dashboard
+ * CTA and, when the journey provides it, a one-click unsubscribe link.
+ */
+function onboardingTemplate(
+  data: { ctaUrl?: string; unsubscribeUrl?: string },
+  context: TemplateContext,
+  copy: OnboardingCopy,
+): TemplateOutput {
+  const unsubscribeUrl = safeHttpUrl(data.unsubscribeUrl);
+  return {
+    subject: copy.subject,
+    preheader: copy.preheader,
+    heading: copy.heading,
+    intro: `${greeting(context.recipientName)} ${copy.intro}`,
+    details: [],
+    ctaLabel: copy.ctaLabel,
+    ctaUrl: safeHttpUrl(data.ctaUrl) ?? `${appBaseUrl(context.appUrl)}${copy.fallbackPath}`,
+    ...(unsubscribeUrl
+      ? { footerLink: { label: "Unsubscribe from product tips", url: unsubscribeUrl } }
+      : {}),
+  };
+}
+
 type TemplateContext = {
   recipientName?: string;
   appUrl: string;
@@ -79,6 +114,8 @@ type TemplateOutput = {
   ctaLabel: string;
   ctaUrl: string;
   footerNote?: string;
+  /** Optional footer link, for example a one-click unsubscribe. */
+  footerLink?: { label: string; url: string };
 };
 
 const TEMPLATES: {
@@ -176,6 +213,46 @@ const TEMPLATES: {
       ctaUrl: billingUrl(context, data.ctaUrl),
     };
   },
+  onboarding_connect_provider: (data, context) =>
+    onboardingTemplate(data, context, {
+      subject: "Connect your own AI provider accounts",
+      preheader: "MultiVibe can use the AI accounts you already pay for.",
+      heading: "Use the providers you already pay for",
+      intro:
+        "MultiVibe can route requests through the provider accounts you already have: OpenAI (a ChatGPT subscription or an API key), GitHub Copilot, Grok Build, Mistral, Z.AI, and any OpenAI-compatible endpoint. Add one from the Providers page, and keep the credentials on your own instance.",
+      ctaLabel: "Add a provider",
+      fallbackPath: "/?tab=accounts&setup=provider",
+    }),
+  onboarding_create_api_key: (data, context) =>
+    onboardingTemplate(data, context, {
+      subject: "Create your first MultiVibe API key",
+      preheader: "One key connects every OpenAI-compatible client.",
+      heading: "One key, every client",
+      intro:
+        "Create an API key for each app you connect. A key is shown once, works with any OpenAI-compatible client, and can be revoked at any time from the API keys page.",
+      ctaLabel: "Create an API key",
+      fallbackPath: "/?tab=api-keys",
+    }),
+  onboarding_first_request: (data, context) =>
+    onboardingTemplate(data, context, {
+      subject: "Make your first request through MultiVibe",
+      preheader: "Point your client at MultiVibe and send a first request.",
+      heading: "Your first request is one line away",
+      intro:
+        "Point your client at this instance's API endpoint and use the key you created. The documentation has ready-to-copy examples for the Responses and Chat Completions APIs, so the first request only takes a minute.",
+      ctaLabel: "Open the quickstart",
+      fallbackPath: "/?tab=docs",
+    }),
+  onboarding_explore_features: (data, context) =>
+    onboardingTemplate(data, context, {
+      subject: "Get more out of MultiVibe",
+      preheader: "Activity, model aliases and separate keys for every app.",
+      heading: "What else MultiVibe can do",
+      intro:
+        "Now that requests are flowing, the Activity view shows latency, tokens and cost per request. Model aliases route a task to the right model, and separate API keys keep each application's usage distinct.",
+      ctaLabel: "Open Activity",
+      fallbackPath: "/?tab=tracing",
+    }),
 };
 
 function buildTemplate(
@@ -193,6 +270,14 @@ function buildTemplate(
       return TEMPLATES.spend_limit_reached(event.data, context);
     case "test_email":
       return TEMPLATES.test_email(event.data, context);
+    case "onboarding_connect_provider":
+      return TEMPLATES.onboarding_connect_provider(event.data, context);
+    case "onboarding_create_api_key":
+      return TEMPLATES.onboarding_create_api_key(event.data, context);
+    case "onboarding_first_request":
+      return TEMPLATES.onboarding_first_request(event.data, context);
+    case "onboarding_explore_features":
+      return TEMPLATES.onboarding_explore_features(event.data, context);
     default: {
       // Compile-time exhaustiveness gate for newly added event types.
       const exhaustive: never = event;
@@ -219,6 +304,9 @@ function renderHtml(output: TemplateOutput): string {
     : "";
   const footerNote = output.footerNote
     ? `<p style="margin:0 0 8px;">${escapeHtml(output.footerNote)}</p>`
+    : "";
+  const footerLink = output.footerLink
+    ? `<p style="margin:0 0 8px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;font-size:12px;line-height:18px;"><a href="${escapeHtml(output.footerLink.url)}" style="color:#91a59f;text-decoration:underline;">${escapeHtml(output.footerLink.label)}</a></p>`
     : "";
 
   return `<!doctype html>
@@ -256,6 +344,7 @@ ${detailsBlock}
 <tr>
 <td style="padding:24px 32px 28px;border-top:1px solid #2c3930;">
 ${footerNote}
+${footerLink}
 <p style="margin:0 0 8px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;font-size:12px;line-height:18px;color:#91a59f;">You are receiving this email because you have a MultiVibe account.</p>
 <p style="margin:0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;font-size:12px;line-height:18px;color:#91a59f;">MultiVibe</p>
 </td>
@@ -278,6 +367,12 @@ function renderText(output: TemplateOutput): string {
   }
   lines.push("", `${plainText(output.ctaLabel)}: ${output.ctaUrl}`);
   if (output.footerNote) lines.push("", plainText(output.footerNote));
+  if (output.footerLink) {
+    lines.push(
+      "",
+      `${plainText(output.footerLink.label)}: ${output.footerLink.url}`,
+    );
+  }
   lines.push(
     "",
     "You are receiving this email because you have a MultiVibe account.",
