@@ -827,7 +827,14 @@ export class AccountStore {
    */
   recordUserUsage(
     userId: string,
-    delta: { requests?: number; tokens?: number; costUsd?: number },
+    delta: {
+      requests?: number;
+      tokens?: number;
+      tokensInput?: number;
+      tokensInputCached?: number;
+      tokensOutput?: number;
+      costUsd?: number;
+    },
     traceId?: string,
   ): boolean {
     const user = this.inMemoryUsers.find((candidate) => candidate.id === userId);
@@ -868,6 +875,18 @@ export class AccountStore {
     }
     user.usage.requests += Math.max(0, delta.requests ?? 0);
     user.usage.tokens += Math.max(0, delta.tokens ?? 0);
+    // The breakdown is only meaningful once a trace reported it; older
+    // callers pass no fields and must not materialize zeros.
+    if (delta.tokensInput !== undefined) {
+      user.usage.tokensInput = (user.usage.tokensInput ?? 0) + Math.max(0, delta.tokensInput);
+    }
+    if (delta.tokensInputCached !== undefined) {
+      user.usage.tokensInputCached =
+        (user.usage.tokensInputCached ?? 0) + Math.max(0, delta.tokensInputCached);
+    }
+    if (delta.tokensOutput !== undefined) {
+      user.usage.tokensOutput = (user.usage.tokensOutput ?? 0) + Math.max(0, delta.tokensOutput);
+    }
     user.usage.costUsd = roundUsd(user.usage.costUsd + cost);
     user.usage.updatedAt = Date.now();
     if (user.plan?.mode === "subscription") {
@@ -1067,6 +1086,9 @@ export class AccountStore {
         requests: 0,
         tokens: 0,
         costUsd: 0,
+        tokensInput: 0,
+        tokensInputCached: 0,
+        tokensOutput: 0,
         grantedCostUsd: 0,
         updatedAt: Date.now(),
       },

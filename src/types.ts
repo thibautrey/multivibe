@@ -508,6 +508,16 @@ export type UserUsage = {
   tokens: number;
   costUsd: number;
   /**
+   * Provider input tokens, cached part included. Optional because records
+   * written before the breakdown existed only carry `tokens`; a one-time
+   * reconciliation fills them from the analytics index on upgrade.
+   */
+  tokensInput?: number;
+  /** Part of `tokensInput` the provider served from its prompt cache. */
+  tokensInputCached?: number;
+  /** Provider output tokens. */
+  tokensOutput?: number;
+  /**
    * Part of `costUsd` covered by the period allowance. Undefined on records
    * written before prepaid credit existed; it is then derived from `costUsd`.
    */

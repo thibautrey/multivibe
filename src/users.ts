@@ -112,6 +112,9 @@ export function rollUsagePeriod(user: User, now = new Date()): boolean {
     requests: 0,
     tokens: 0,
     costUsd: 0,
+    tokensInput: 0,
+    tokensInputCached: 0,
+    tokensOutput: 0,
     grantedCostUsd: 0,
     updatedAt: Date.now(),
   };
@@ -384,7 +387,15 @@ function activeUsage(user: User, now: Date): UserUsage {
   const start = periodStartFor(user.quota.period, now);
   const stored = user.usage;
   if (stored.periodStart && stored.periodStart < start) {
-    return { periodStart: start, requests: 0, tokens: 0, costUsd: 0 };
+    return {
+      periodStart: start,
+      requests: 0,
+      tokens: 0,
+      costUsd: 0,
+      tokensInput: 0,
+      tokensInputCached: 0,
+      tokensOutput: 0,
+    };
   }
   return stored;
 }

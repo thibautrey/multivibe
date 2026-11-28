@@ -382,6 +382,10 @@ const catalog: Record<string, string> = {
   "An administrator account already exists.": "Un compte administrateur existe déjà.",
   "This session is already linked to a user account.":
     "Cette session est déjà liée à un compte utilisateur.",
+  "Input {value}": "Entrée {value}",
+  "Cached {value}": "Cache {value}",
+  "Output {value}": "Sortie {value}",
+  "View analytics for {email}": "Voir l’analyse de {email}",
 };
 
 export default catalog;

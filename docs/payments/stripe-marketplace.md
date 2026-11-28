@@ -371,6 +371,11 @@ Current state:
   the analytics index every ten seconds instead: the indexed revision is the
   cursor, the cursor only advances after the affected usage is flushed, and
   `User.accountedTraceIds` keeps a replayed batch idempotent.
+- `User.usage.tokensInput`, `tokensInputCached` and `tokensOutput` split the
+  token total for the dashboard. `tokensInput` includes the cached part. When
+  an instance first upgrades with this breakdown, the boot-time
+  `backfillUserTokenBreakdown` sums the current period from the analytics index
+  so existing members show a split without their enforced totals changing.
 
 Additions:
 

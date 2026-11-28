@@ -3,6 +3,7 @@ import ModalPortal from "../ModalPortal";
 import { ApiError } from "../../lib/api";
 import { copyTextToClipboard } from "../../lib/clipboard";
 import { activeLocale, t, useT } from "../../i18n";
+import { formatTokenCount } from "../../lib/ui";
 import type {
   DashboardCreditEntry,
   DashboardCreditEntryKind,
@@ -23,6 +24,8 @@ type Props = {
   readOnly?: boolean;
   /** Reload the dashboard identity after the token session becomes a user. */
   onSession?: () => void | Promise<void>;
+  /** Open the analytics view already filtered to this account. */
+  onViewAnalytics?: (userId: string) => void;
 };
 
 type QuotaDraft = {
@@ -323,7 +326,7 @@ function ModelAccessPicker({
   );
 }
 
-export function UsersTab({ api, readOnly = false, onSession }: Props) {
+export function UsersTab({ api, readOnly = false, onSession, onViewAnalytics }: Props) {
   const tr = useT();
   const [users, setUsers] = useState<DashboardUser[]>([]);
   const [tokenLogin, setTokenLogin] = useState<{
@@ -759,7 +762,31 @@ export function UsersTab({ api, readOnly = false, onSession }: Props) {
                     <td>{tr(user.status === "active" ? "Active" : "Suspended")}</td>
                     <td>
                       <div>{count(user.usage.requests)} {tr("req")}</div>
-                      <div className="muted">{count(user.usage.tokens)} {tr("tokens")} · {money(user.usage.costUsd)}</div>
+                      <div className="muted" title={count(user.usage.tokens)}>
+                        {formatTokenCount(user.usage.tokens)} {tr("tokens")} · {money(user.usage.costUsd)}
+                        {onViewAnalytics && (
+                          <>
+                            {" · "}
+                            <button
+                              className="btn text"
+                              type="button"
+                              aria-label={tr("View analytics for {email}", { email: user.email })}
+                              onClick={() => onViewAnalytics(user.id)}
+                            >
+                              {tr("Details")}
+                            </button>
+                          </>
+                        )}
+                      </div>
+                      {(user.usage.tokensInput !== undefined ||
+                        user.usage.tokensInputCached !== undefined ||
+                        user.usage.tokensOutput !== undefined) && (
+                        <div className="muted usage-token-breakdown">
+                          {tr("Input {value}", { value: formatTokenCount(user.usage.tokensInput ?? 0) })} ·{" "}
+                          {tr("Cached {value}", { value: formatTokenCount(user.usage.tokensInputCached ?? 0) })} ·{" "}
+                          {tr("Output {value}", { value: formatTokenCount(user.usage.tokensOutput ?? 0) })}
+                        </div>
+                      )}
                     </td>
                     <td>
                       {user.plan?.mode === "subscription" ? (
@@ -790,7 +817,7 @@ export function UsersTab({ api, readOnly = false, onSession }: Props) {
                       )}
                     </td>
                     <td>
-                      <div className="inline" style={{ gap: 6, flexWrap: "wrap", justifyContent: "flex-end" }}>
+                      <div className="inline" style={{ gap: 6, flexWrap: "nowrap", justifyContent: "flex-end", whiteSpace: "nowrap" }}>
                         <button
                           className="btn ghost"
                           type="button"
@@ -1256,7 +1283,10 @@ export function UsersTab({ api, readOnly = false, onSession }: Props) {
                                   <td className="muted">
                                     {live ? (
                                       <>
-                                        {count(live.usage.requests)} {tr("req")} · {count(live.usage.tokens)}{" "}
+                                        {count(live.usage.requests)} {tr("req")} ·{" "}
+                                        <span title={count(live.usage.tokens)}>
+                                          {formatTokenCount(live.usage.tokens)}
+                                        </span>{" "}
                                         {tr("tokens")} · {money(live.usage.costUsd)}
                                         {live.blocked && <div><span className="badge">{tr("Limit reached")}</span></div>}
                                       </>
