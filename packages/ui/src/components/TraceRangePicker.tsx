@@ -13,7 +13,7 @@ export function TraceRangePicker({ range, onChange }: { range: TraceRange; onCha
 
   return <>
     <label className="trace-range-field">
-      <span className="sr-only">{t("Time range")}</span>
+      <span>{t("Time range")}</span>
       <select aria-label={t("Trace time range")} value={custom ? "custom" : typeof range === "string" ? range : "custom"}
         onChange={(event) => {
           const value = event.target.value;
