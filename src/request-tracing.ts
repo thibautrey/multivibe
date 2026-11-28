@@ -26,18 +26,15 @@ const activeRequestTraceContexts = new Map<string, RequestTraceContext>();
 
 export function createRequestTracingMiddleware(options: {
   traceManager: Pick<TraceManager, "recordTrace">;
-  includeBody: boolean;
   includeHeaders: boolean;
 }): express.RequestHandler {
-  const { traceManager, includeBody, includeHeaders } = options;
+  const { traceManager, includeHeaders } = options;
 
   return (req, res, next) => {
     const startedAt = Date.now();
     const route = req.originalUrl || req.url;
     const traceRoute = `${req.method} ${route}`;
     const inferenceRequest = isInferenceTraceRoute(traceRoute);
-    const confidentialRequest =
-      req.header("x-multivibe-privacy") === "confidential_verified";
     const requestedParentId = req.header(REQUEST_TRACE_PARENT_HEADER);
     const parentContext = requestedParentId
       ? activeRequestTraceContexts.get(requestedParentId)
@@ -120,7 +117,7 @@ export function createRequestTracingMiddleware(options: {
         status: clientOutcomeStatus,
         stream: inferenceRequest && Boolean(req.body?.stream),
         latencyMs: Date.now() - startedAt,
-        requestBody: includeBody && !confidentialRequest ? req.body : undefined,
+        // Conversation bodies are never recorded, whatever the request headers say.
       });
     };
 

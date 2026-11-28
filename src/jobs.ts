@@ -70,14 +70,23 @@ function jsonParse<T>(value: string | null | undefined, fallback: T): T {
   }
 }
 
-function rowToJob(row: any, includeContent = true): DeferredJob {
+type JobPayload = { requestBody?: unknown; result?: unknown };
+
+function rowToJob(
+  row: any,
+  includeContent = true,
+  payload?: JobPayload,
+): DeferredJob {
   return {
     id: row.id,
     application: row.application,
     route: row.route,
     method: row.method,
     requestHeaders: includeContent ? jsonParse(row.request_headers_json, {}) : {},
-    requestBody: includeContent ? jsonParse(row.request_json, null) : undefined,
+    // Request and response bodies live in process memory only. They are never
+    // written to SQLite, so an offline copy of the database cannot reveal a
+    // conversation. A restart therefore expires jobs that still need a body.
+    requestBody: includeContent ? payload?.requestBody : undefined,
     status: row.status,
     priority: row.priority,
     model: row.model ?? undefined,
@@ -91,7 +100,7 @@ function rowToJob(row: any, includeContent = true): DeferredJob {
     leaseExpiresAt: row.lease_expires_at ?? undefined,
     responseStatus: row.response_status ?? undefined,
     responseHeaders: includeContent ? jsonParse(row.response_headers_json, undefined) : undefined,
-    result: includeContent ? jsonParse(row.result_json, undefined) : undefined,
+    result: includeContent ? payload?.result : undefined,
     error: row.error ?? undefined,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -113,6 +122,8 @@ export function nextBatchWindowAt(now = Date.now()): number {
 export class JobStore extends EventEmitter {
   readonly db: Database.Database;
   private scheduler = new WeightedFairScheduler();
+  /** Bodies never touch disk; see `rowToJob`. */
+  private readonly payloads = new Map<string, JobPayload>();
 
   constructor(
     databasePath: string,
@@ -134,6 +145,26 @@ export class JobStore extends EventEmitter {
     }
     this.db.pragma("foreign_keys = ON");
     this.migrate();
+    this.expireJobsWithoutPayload();
+  }
+
+  private jobFromRow(row: any, includeContent = true): DeferredJob {
+    return rowToJob(row, includeContent, this.payloads.get(row.id));
+  }
+
+  /**
+   * A job's request body is only in memory. After a restart no queued, retried
+   * or leased job can be executed truthfully, so expire it instead of sending
+   * an empty body upstream or silently retaining content on disk.
+   */
+  private expireJobsWithoutPayload() {
+    const now = Date.now();
+    this.db
+      .prepare(`UPDATE jobs SET status = 'expired',
+        error = 'request content is held in memory only and does not survive a restart',
+        completed_at = ?, updated_at = ?, lease_owner = NULL, lease_expires_at = NULL
+        WHERE status IN ('queued', 'retry', 'running')`)
+      .run(now, now);
   }
 
   private migrate() {
@@ -203,6 +234,14 @@ export class JobStore extends EventEmitter {
           PRAGMA user_version = 1;
         `);
       }
+      if (version < 2) {
+        // Older builds wrote request and response bodies to SQLite. Remove any
+        // plaintext left on disk; the columns stay for schema compatibility.
+        this.db.exec(`
+          UPDATE jobs SET request_json = NULL, result_json = NULL;
+          PRAGMA user_version = 2;
+        `);
+      }
     });
     migrate();
   }
@@ -229,24 +268,23 @@ export class JobStore extends EventEmitter {
           .prepare("SELECT * FROM jobs WHERE application = ? AND idempotency_key = ?")
           .get(input.application, input.idempotencyKey)
       : undefined;
-    if (existing) return { job: rowToJob(existing), created: false };
+    if (existing) return { job: this.jobFromRow(existing), created: false };
     const now = Date.now();
     const id = randomUUID();
     const notBefore = input.notBefore ?? (input.priority === "batch" ? nextBatchWindowAt(now) : now);
     const insert = this.db.transaction(() => {
       this.db
         .prepare(`INSERT INTO jobs(
-          id, application, route, method, request_headers_json, request_json,
+          id, application, route, method, request_headers_json,
           status, priority, model, idempotency_key, webhook_id, deadline_at,
           not_before, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?)`) 
+        ) VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?)`) 
         .run(
           id,
           input.application,
           input.route,
           input.method ?? "POST",
           JSON.stringify(input.requestHeaders),
-          JSON.stringify(input.requestBody) ?? "null",
           input.priority,
           input.model ?? null,
           input.idempotencyKey ?? null,
@@ -256,6 +294,7 @@ export class JobStore extends EventEmitter {
           now,
           now,
         );
+      this.payloads.set(id, { requestBody: input.requestBody });
       this.addEvent(id, input.application, "job.queued", { notBefore });
     });
     try {
@@ -265,7 +304,7 @@ export class JobStore extends EventEmitter {
         const row = this.db
           .prepare("SELECT * FROM jobs WHERE application = ? AND idempotency_key = ?")
           .get(input.application, input.idempotencyKey);
-        if (row) return { job: rowToJob(row), created: false };
+        if (row) return { job: this.jobFromRow(row), created: false };
       }
       throw error;
     }
@@ -276,7 +315,7 @@ export class JobStore extends EventEmitter {
     return (this.db
       .prepare("SELECT * FROM jobs WHERE application = ? ORDER BY created_at DESC LIMIT ?")
       .all(application, Math.max(1, Math.min(500, limit))) as any[]).map((row) =>
-      rowToJob(row, false),
+      this.jobFromRow(row, false),
     );
   }
 
@@ -284,12 +323,12 @@ export class JobStore extends EventEmitter {
     const row = this.db
       .prepare("SELECT * FROM jobs WHERE application = ? AND id = ?")
       .get(application, id);
-    return row ? rowToJob(row) : undefined;
+    return row ? this.jobFromRow(row) : undefined;
   }
 
   getAny(id: string): DeferredJob | undefined {
     const row = this.db.prepare("SELECT * FROM jobs WHERE id = ?").get(id);
-    return row ? rowToJob(row) : undefined;
+    return row ? this.jobFromRow(row) : undefined;
   }
 
   queueDepth(application?: string, model?: string): number {
@@ -376,6 +415,18 @@ export class JobStore extends EventEmitter {
       .all(now, now, now) as SchedulingCandidate[];
     const selectedId = this.scheduler.choose(rows, this.applicationWeight);
     if (!selectedId) return undefined;
+    if (!this.payloads.has(selectedId)) {
+      // Content from another process or an older build cannot be executed.
+      this.db
+        .prepare(`UPDATE jobs SET status = 'expired',
+          error = 'request content is unavailable; job payloads are never stored on disk',
+          completed_at = ?, updated_at = ? WHERE id = ?`)
+        .run(now, now, selectedId);
+      this.addEvent(selectedId, rows.find((row) => row.id === selectedId)?.application ?? "", "job.expired", {
+        error: "request content is unavailable",
+      });
+      return undefined;
+    }
     const expires = now + leaseMs;
     const claim = this.db.transaction(() => {
       const info = this.db
@@ -417,17 +468,19 @@ export class JobStore extends EventEmitter {
     }
     this.db
       .prepare(`UPDATE jobs SET status = 'succeeded', response_status = ?, response_headers_json = ?,
-        result_json = ?, completed_at = ?, updated_at = ?, lease_owner = NULL, lease_expires_at = NULL
+        completed_at = ?, updated_at = ?, lease_owner = NULL, lease_expires_at = NULL
         WHERE id = ? AND lease_owner = ?`)
       .run(
         response.status,
         JSON.stringify(response.headers ?? {}),
-        JSON.stringify(response.body) ?? "null",
         now,
         now,
         id,
         owner,
       );
+    const payload = this.payloads.get(id) ?? {};
+    payload.result = response.body;
+    this.payloads.set(id, payload);
     this.addEvent(id, job.application, "job.succeeded", { status: response.status });
     if (job.webhookId) this.scheduleWebhook(job);
     return true;
@@ -508,15 +561,15 @@ export class JobStore extends EventEmitter {
   }
 
   purge(now = Date.now()) {
-    this.db
-      .prepare(`UPDATE jobs SET request_json = NULL, request_headers_json = '{}', result_json = NULL,
-        response_headers_json = NULL, status = 'expired', updated_at = ? WHERE
-        (request_json IS NOT NULL OR result_json IS NOT NULL) AND (
-          (purge_after IS NOT NULL AND purge_after <= ?)
-          OR created_at <= ?
-        )`)
-      .run(now, now, now - 30 * 24 * 60 * 60_000);
-    this.db.prepare("DELETE FROM job_events WHERE created_at <= ?").run(now - 30 * 24 * 60 * 60_000);
+    // Bodies are memory-only, so retention releases memory instead of erasing
+    // rows: drop payloads whose job has been consumed or has aged out.
+    const cutoff = now - 30 * 24 * 60 * 60_000;
+    const rows = this.db
+      .prepare(`SELECT id FROM jobs WHERE
+        (purge_after IS NOT NULL AND purge_after <= ?) OR created_at <= ?`)
+      .all(now, cutoff) as Array<{ id: string }>;
+    for (const row of rows) this.payloads.delete(row.id);
+    this.db.prepare("DELETE FROM job_events WHERE created_at <= ?").run(cutoff);
   }
 
   private scheduleWebhook(job: DeferredJob) {

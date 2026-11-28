@@ -130,9 +130,7 @@ export type Trace = {
   costStatus?: "estimated" | "unpriced" | "unknown";
   usage?: any;
   error?: string;
-  requestBody?: any;
   requestHeaders?: Record<string, string>;
-  hasRequestBody?: boolean;
   hasRequestHeaders?: boolean;
 };
 

@@ -2,6 +2,9 @@
 
 The HTTP control plane delegates analytics to one worker thread and a SQLite WAL database. Set `TRACE_ANALYTICS_DB_PATH` to place this index on local SSD storage; by default it is next to the historical statistics JSONL file. Avoid network filesystems for SQLite WAL. The database contains private usage metadata and uses mode 0600.
 
+Request and response bodies are never part of a trace; see
+[Conversation content privacy](conversation-privacy.md).
+
 ## Import and recovery
 
 The existing statistics JSONL is imported once and retained. To roll back to a legacy reader after new events have been indexed, stop the writers, run `node scripts/export-trace-analytics.mjs <index.sqlite> <new-history.jsonl>`, retain a backup of the original JSONL and atomically replace it with that export. Disable journal rotation for the legacy deployment. The frozen original JSONL alone does not include new events. New statistics go to SQLite, without extending that legacy history. The Rust trace journal is consumed incrementally in the background. Entry IDs provide persistent deduplication. Entries, hourly aggregates and each source inode's byte offset commit in a single transaction, so restart and replay do not double count. Invalid complete lines are counted; incomplete UTF-8/JSON lines remain behind the durable cursor until completed. I/O failures are reported instead of being interpreted as an empty history.

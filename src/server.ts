@@ -100,7 +100,6 @@ import {
   ANONYMOUS_USAGE_STATE_PATH,
   ANONYMOUS_USAGE_API_BASE_URL,
   TRACE_RETENTION_MAX,
-  TRACE_INCLUDE_BODY,
   TRACE_INCLUDE_HEADERS,
   UPSTREAM_PATH,
   OAUTH_STATE_PATH,
@@ -596,7 +595,6 @@ const usageRefreshMonitor = startUsageRefreshMonitor({
 app.use(
   createRequestTracingMiddleware({
     traceManager,
-    includeBody: TRACE_INCLUDE_BODY,
     includeHeaders: TRACE_INCLUDE_HEADERS,
   }),
 );

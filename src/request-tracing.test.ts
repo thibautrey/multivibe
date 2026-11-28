@@ -48,7 +48,6 @@ test("request tracing drops control traffic before mounted routers rewrite paths
   app.use(
     createRequestTracingMiddleware({
       traceManager: { recordTrace: (entry: any) => traces.push(entry) } as any,
-      includeBody: false,
       includeHeaders: false,
     }),
   );
@@ -80,7 +79,6 @@ test("request tracing records one final client outcome beside provider attempts"
   app.use(
     createRequestTracingMiddleware({
       traceManager: { recordTrace: (entry: any) => traces.push(entry) } as any,
-      includeBody: false,
       includeHeaders: false,
     }),
   );
@@ -121,13 +119,12 @@ test("request tracing records one final client outcome beside provider attempts"
   assert.equal(traces[0].status, 200);
 });
 
-test("request tracing never records a confidential request body", async (t) => {
+test("request tracing never records conversation content, with or without a privacy header", async (t) => {
   const traces: any[] = [];
   const app = express();
   app.use(express.json());
   app.use(createRequestTracingMiddleware({
     traceManager: { recordTrace: (entry: any) => traces.push(entry) } as any,
-    includeBody: true,
     includeHeaders: false,
   }));
   app.post("/v1/responses", (_req, res) => res.json({ ok: true }));
@@ -142,11 +139,17 @@ test("request tracing never records a confidential request body", async (t) => {
     "/v1/responses",
     "POST",
     { model: "test", input: "trace canary" },
+  ), 200);
+  assert.equal(await request(
+    address.port,
+    "/v1/responses",
+    "POST",
+    { model: "test", input: "confidential canary" },
     { "x-multivibe-privacy": "confidential_verified" },
   ), 200);
-  assert.equal(traces.length, 1);
-  assert.equal(traces[0].requestBody, undefined);
-  assert.doesNotMatch(JSON.stringify(traces), /trace canary/u);
+  assert.equal(traces.length, 2);
+  for (const trace of traces) assert.equal(trace.requestBody, undefined);
+  assert.doesNotMatch(JSON.stringify(traces), /canary/u);
 });
 test("request tracing collapses a nested inference request into its parent outcome", async (t) => {
   const traces: any[] = [];
@@ -156,7 +159,6 @@ test("request tracing collapses a nested inference request into its parent outco
   app.use(
     createRequestTracingMiddleware({
       traceManager: { recordTrace: (entry: any) => traces.push(entry) } as any,
-      includeBody: false,
       includeHeaders: false,
     }),
   );
@@ -208,7 +210,6 @@ test("request tracing records a logical stream failure after HTTP 200 is committ
   app.use(
     createRequestTracingMiddleware({
       traceManager: { recordTrace: (entry: any) => traces.push(entry) } as any,
-      includeBody: false,
       includeHeaders: false,
     }),
   );

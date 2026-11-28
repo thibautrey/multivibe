@@ -4402,6 +4402,11 @@ body:has(> .modal-backdrop) {
   text-align: center;
 }
 
+.trace-privacy-note {
+  margin: 8px 0 4px;
+  font-size: 12px;
+}
+
 .workspace-docs > .cards2:first-child {
   grid-template-columns: minmax(280px, 0.8fr) minmax(0, 1.2fr);
 }
