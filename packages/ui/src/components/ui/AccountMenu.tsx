@@ -82,8 +82,12 @@ export function AccountMenu({
   }, []);
 
   const open = () => {
-    const rect = triggerRef.current?.getBoundingClientRect();
-    if (!rect) return;
+    const trigger = triggerRef.current;
+    if (!trigger) return;
+    // The mobile footer lives at the end of a scrollable dialog: bring the
+    // trigger into view before measuring, so the menu is placed on screen.
+    trigger.scrollIntoView({ block: "nearest", inline: "nearest" });
+    const rect = trigger.getBoundingClientRect();
     const next = { top: rect.top, bottom: rect.bottom, right: rect.right };
     setAnchor(next);
     setPlacement(
