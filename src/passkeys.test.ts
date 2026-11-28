@@ -60,8 +60,25 @@ test("the relying party follows forwarded headers and explicit overrides", () =>
       rpID: "app.example.com",
       origin: "https://app.example.com",
     });
+    // The page's own origin wins over a pinned public origin, so an instance
+    // reachable on a second HTTPS name can still register a passkey.
+    assert.deepEqual(
+      relyingParty(
+        request({ host: "ignored", origin: "https://vibe.example.com" }),
+      ),
+      { rpID: "vibe.example.com", origin: "https://vibe.example.com" },
+    );
+    assert.deepEqual(
+      relyingParty(request({ host: "ignored", origin: "null" })),
+      { rpID: "app.example.com", origin: "https://app.example.com" },
+    );
     process.env.MULTIVIBE_WEBAUTHN_RP_ID = "example.com";
-    assert.equal(relyingParty(request({ host: "ignored" })).rpID, "example.com");
+    assert.deepEqual(
+      relyingParty(
+        request({ host: "ignored", origin: "https://vibe.example.com" }),
+      ),
+      { rpID: "example.com", origin: "https://vibe.example.com" },
+    );
   } finally {
     if (previousOrigin === undefined) delete process.env.MULTIVIBE_PUBLIC_ORIGIN;
     else process.env.MULTIVIBE_PUBLIC_ORIGIN = previousOrigin;
