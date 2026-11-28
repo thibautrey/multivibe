@@ -2720,6 +2720,17 @@ details summary {
  * checklist instead of a red error: a restricted account before KYC is the
  * normal path, not a failure.
  */
+.payments-panel .overview-metrics {
+  gap: 18px;
+  margin-bottom: 18px;
+}
+
+.payments-panel .stripe-requirements,
+.payments-panel .notice,
+.payments-panel .error {
+  margin-bottom: 18px;
+}
+
 .stripe-requirements {
   display: grid;
   gap: 10px;
@@ -2747,7 +2758,7 @@ details summary {
 
 .stripe-requirements-list {
   display: grid;
-  gap: 6px;
+  gap: 8px;
   margin: 0;
   padding: 0;
   list-style: none;
@@ -2756,7 +2767,7 @@ details summary {
 .stripe-requirements-groups {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
-  gap: 14px 22px;
+  gap: 18px 24px;
 }
 
 .stripe-requirements-group {
