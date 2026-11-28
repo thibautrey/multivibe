@@ -36,6 +36,10 @@ services:
       - SMTP_REPLY_TO=${SMTP_REPLY_TO:-}
       # Dashboard-managed provider (Google Workspace) and its OAuth redirect URI.
       - MULTIVIBE_PUBLIC_URL=${MULTIVIBE_PUBLIC_URL:-}
+      # Passkeys bind to the origin the browser sees. Behind a proxy set the
+      # public origin; the RP ID only when it differs from that origin's host.
+      - MULTIVIBE_PUBLIC_ORIGIN=${MULTIVIBE_PUBLIC_ORIGIN:-}
+      - MULTIVIBE_WEBAUTHN_RP_ID=${MULTIVIBE_WEBAUTHN_RP_ID:-}
       - NOTIFICATION_CREDENTIALS_PATH=${NOTIFICATION_CREDENTIALS_PATH:-/data/notification-credentials.json}
       - STORE_PATH=/data/accounts.json
       - MODULES_PATH=/data/modules
