@@ -6,6 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import express from "express";
 import { createAdminNotificationsRouter } from "./notifications.js";
+import { NotificationDeliveryLog } from "../../notifications/deliveries.js";
 import type { EmailMessage, EmailTransport } from "../../notifications/types.js";
 import {
   readNotificationCredentials,
@@ -71,11 +72,15 @@ async function withServer(
     credentialsPath: string;
     sent: EmailMessage[];
     calls: { url: string; init?: RequestInit }[];
+    deliveryLog: NotificationDeliveryLog;
   }) => Promise<void>,
   env?: SmtpConfig,
 ): Promise<void> {
   const dir = await tempDir();
   const credentialsPath = path.join(dir, "notification-credentials.json");
+  const deliveryLog = new NotificationDeliveryLog(
+    path.join(dir, "notification-deliveries.jsonl"),
+  );
   const sent: EmailMessage[] = [];
   const calls: { url: string; init?: RequestInit }[] = [];
   const transport: EmailTransport = {
@@ -99,6 +104,7 @@ async function withServer(
       now: () => NOW,
       fetchImpl: googleFetch(calls),
       transport,
+      deliveryLog,
       ...(env ? { env } : {}),
     }),
   );
@@ -114,6 +120,7 @@ async function withServer(
       credentialsPath,
       sent,
       calls,
+      deliveryLog,
     });
   } finally {
     await new Promise<void>((resolve, reject) =>
@@ -313,6 +320,21 @@ test("the test email goes through the configured provider and reports skips", as
     assert.equal(sent.length, 1);
     assert.equal(sent[0].to, "admin@example.test");
     assert.match(sent[0].subject, /working/);
+
+    // Both attempts appear in the history the dashboard lists, newest first.
+    const history = await fetch(`${baseUrl}/admin/notifications/deliveries?limit=10`);
+    assert.equal(history.status, 200);
+    const entries = ((await history.json()) as any).deliveries as any[];
+    assert.deepEqual(
+      entries.map((entry) => [entry.type, entry.status]),
+      [
+        ["test_email", "sent"],
+        ["test_email", "skipped"],
+      ],
+    );
+    assert.equal(entries[0].to, "admin@example.test");
+    assert.equal(entries[0].provider, "gmail");
+    assert.equal(entries[1].reason, "disabled");
   });
 });
 

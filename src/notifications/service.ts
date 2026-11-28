@@ -1,7 +1,9 @@
 import { NOTIFICATION_CREDENTIALS_PATH } from "../config.js";
 import { normalizeEmail, isValidEmail } from "../users.js";
+import { NotificationDeliveryLog } from "./deliveries.js";
 import {
   hasCompleteMailConfig,
+  mailConfigKind,
   redactMailSecrets,
   resolveMailConfig,
   type MailConfig,
@@ -37,6 +39,8 @@ export type NotificationServiceOptions = {
   credentialsPath?: string;
   /** Override the resolver entirely (tests, advanced embeddings). */
   loadConfig?: () => Promise<MailConfig>;
+  /** Routing history for the dashboard; `null` disables recording. */
+  deliveryLog?: NotificationDeliveryLog | null;
 };
 
 const CONSOLE_LOGGER: NotificationLogger = {
@@ -65,6 +69,7 @@ export class NotificationService {
   private readonly injectedTransport?: EmailTransport;
   private readonly logger: NotificationLogger | null;
   private readonly loadConfig: () => Promise<MailConfig>;
+  private deliveryLog?: NotificationDeliveryLog | null;
   private transport?: EmailTransport;
   private transportKey?: string;
 
@@ -72,12 +77,33 @@ export class NotificationService {
     this.fixedConfig = options.config;
     this.injectedTransport = options.transport;
     this.logger = options.logger === undefined ? CONSOLE_LOGGER : options.logger;
+    this.deliveryLog = options.deliveryLog;
     this.loadConfig =
       options.loadConfig ??
       (() =>
         resolveMailConfig({
           credentialsPath: options.credentialsPath ?? NOTIFICATION_CREDENTIALS_PATH,
         }));
+  }
+
+  /** Share one history instance, for example once the server knows its path. */
+  setDeliveryLog(log: NotificationDeliveryLog | null): void {
+    this.deliveryLog = log;
+  }
+
+  /**
+   * Record one attempt without ever failing the caller. The dashboard history
+   * is useful, but a read-only or full data directory must not block email.
+   */
+  private recordDelivery(
+    entry: Parameters<NotificationDeliveryLog["record"]>[0],
+  ): Promise<void> {
+    const log = this.deliveryLog;
+    if (!log) return Promise.resolve();
+    return log.record(entry).then(
+      () => undefined,
+      () => undefined,
+    );
   }
 
   private async config(): Promise<MailConfig> {
@@ -97,14 +123,26 @@ export class NotificationService {
     const config = await this.config();
     const unavailable = unavailableReason(config);
     if (unavailable) {
+      await this.recordDelivery({
+        type: event.type,
+        status: "skipped",
+        reason: unavailable,
+        userId,
+      });
       return { status: "skipped", type: event.type, reason: unavailable };
     }
 
     const user = await store.findUser(userId);
     if (!user) {
+      await this.recordDelivery({
+        type: event.type,
+        status: "skipped",
+        reason: "user_not_found",
+        userId,
+      });
       return { status: "skipped", type: event.type, reason: "user_not_found" };
     }
-    return this.deliver(config, user.email, event, user.name);
+    return this.deliver(config, user.email, event, user.name, user.id);
   }
 
   /**
@@ -122,6 +160,11 @@ export class NotificationService {
     const config = await this.config();
     const unavailable = unavailableReason(config);
     if (unavailable) {
+      await this.recordDelivery({
+        type: event.type,
+        status: "skipped",
+        reason: unavailable,
+      });
       return { status: "skipped", type: event.type, reason: unavailable };
     }
     return this.deliver(config, input.to, event, recipientName);
@@ -148,9 +191,17 @@ export class NotificationService {
     recipient: string,
     event: NotificationEvent,
     recipientName?: string,
+    userId?: string,
   ): Promise<NotificationResult> {
     const to = normalizeEmail(recipient);
     if (!to || !isValidEmail(to)) {
+      await this.recordDelivery({
+        type: event.type,
+        status: "skipped",
+        reason: "missing_email",
+        ...(to ? { to } : {}),
+        ...(userId ? { userId } : {}),
+      });
       return { status: "skipped", type: event.type, reason: "missing_email" };
     }
 
@@ -166,6 +217,14 @@ export class NotificationService {
         ...rendered,
       };
       const info = await this.transportFor(config).send(message);
+      await this.recordDelivery({
+        type: event.type,
+        status: "sent",
+        to,
+        provider: mailConfigKind(config),
+        ...(userId ? { userId } : {}),
+        ...(info?.messageId ? { messageId: info.messageId } : {}),
+      });
       return {
         status: "sent",
         type: event.type,
@@ -175,6 +234,14 @@ export class NotificationService {
     } catch (error) {
       const message = redactMailSecrets(errorText(error), config);
       this.logger?.warn(`notifications: ${event.type} email failed: ${message}`);
+      await this.recordDelivery({
+        type: event.type,
+        status: "failed",
+        to,
+        provider: mailConfigKind(config),
+        error: message,
+        ...(userId ? { userId } : {}),
+      });
       return { status: "failed", type: event.type, error: message };
     }
   }
@@ -208,10 +275,22 @@ export function createNotificationService(
 }
 
 let defaultService: NotificationService | undefined;
+let defaultDeliveryLog: NotificationDeliveryLog | null | undefined;
+
+/**
+ * Attach the dashboard history to the shared service. Called once at boot with
+ * the data-directory path; tests leave it unset so no file is ever touched.
+ */
+export function setDefaultNotificationDeliveryLog(
+  log: NotificationDeliveryLog | null,
+): void {
+  defaultDeliveryLog = log;
+  defaultService?.setDeliveryLog(log);
+}
 
 function serviceFor(options?: NotificationServiceOptions): NotificationService {
   if (options) return new NotificationService(options);
-  defaultService ??= new NotificationService();
+  defaultService ??= new NotificationService({ deliveryLog: defaultDeliveryLog ?? null });
   return defaultService;
 }
 

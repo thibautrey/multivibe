@@ -129,9 +129,12 @@ import {
   MARKETPLACE_SECRET_PATH,
   MARKETPLACE_POLL_INTERVAL_MS,
   NOTIFICATION_CREDENTIALS_PATH,
+  NOTIFICATION_DELIVERY_LOG_PATH,
   PUBLIC_DASHBOARD_URL,
 } from "./config.js";
 import { createCloudflareAccessProvisioner } from "./cloudflare-access.js";
+import { NotificationDeliveryLog } from "./notifications/deliveries.js";
+import { setDefaultNotificationDeliveryLog } from "./notifications/service.js";
 import { ModuleManager } from "./module-manager.js";
 import { createBodyParserMiddleware } from "./middleware/decompression.js";
 import http from "node:http";
@@ -1172,6 +1175,8 @@ app.use(
 );
 // Google's OAuth redirect cannot carry the Strict dashboard cookie, so the
 // callback alone is unauthenticated and relies on its stored single-use state.
+const notificationDeliveryLog = new NotificationDeliveryLog(NOTIFICATION_DELIVERY_LOG_PATH);
+setDefaultNotificationDeliveryLog(notificationDeliveryLog);
 app.use(
   "/admin/notifications",
   (req, res, next) =>
@@ -1179,6 +1184,7 @@ app.use(
   createAdminNotificationsRouter({
     store,
     credentialsPath: NOTIFICATION_CREDENTIALS_PATH,
+    deliveryLog: notificationDeliveryLog,
     ...(PUBLIC_DASHBOARD_URL ? { publicBaseUrl: PUBLIC_DASHBOARD_URL } : {}),
   }),
 );

@@ -873,6 +873,23 @@ export type DashboardPaymentsOverview = {
 };
 
 /**
+ * One attempt in the delivery history. Routing metadata only: the dashboard
+ * never receives the rendered subject or body.
+ */
+export type DashboardNotificationDelivery = {
+  id: string;
+  at: number;
+  type: string;
+  status: "sent" | "failed" | "skipped";
+  to?: string;
+  userId?: string;
+  provider?: "gmail" | "smtp";
+  reason?: string;
+  error?: string;
+  messageId?: string;
+};
+
+/**
  * Admin email delivery settings. The Google client secret and the refresh
  * token are write-only: the API only reports whether they exist.
  */

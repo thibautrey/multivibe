@@ -402,6 +402,13 @@ export const NOTIFICATION_CREDENTIALS_PATH =
   process.env.NOTIFICATION_CREDENTIALS_PATH ??
   path.resolve(path.dirname(STORE_PATH), "notification-credentials.json");
 /**
+ * Append-only history of account emails this instance attempted to send. It
+ * holds routing metadata only (recipient, type, outcome), never message bodies.
+ */
+export const NOTIFICATION_DELIVERY_LOG_PATH =
+  process.env.NOTIFICATION_DELIVERY_LOG_PATH ??
+  path.resolve(path.dirname(STORE_PATH), "notification-deliveries.jsonl");
+/**
  * Exact public dashboard URL used to build the Google OAuth redirect URI. Must
  * match what is registered in Google Cloud, which rejects loopback unless the
  * client is a Desktop type; set it when the dashboard is proxied.

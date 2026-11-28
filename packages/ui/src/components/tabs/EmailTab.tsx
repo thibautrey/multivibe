@@ -1,14 +1,33 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { ApiError } from "../../lib/api";
 import { useT } from "../../i18n";
-import type { DashboardEmailNotifications } from "../../types";
+import type { DashboardEmailNotifications, DashboardNotificationDelivery } from "../../types";
 
 type Api = (path: string, init?: RequestInit) => Promise<any>;
 
 type Props = { api: Api };
 
 /** Settings cards are split into one section per delivery concern. */
-type EmailSection = "delivery" | "google" | "smtp";
+type EmailSection = "delivery" | "google" | "smtp" | "sent";
+
+/**
+ * Human labels for the delivery history. Unknown event types fall back to the
+ * raw type, so a new email template still appears without a UI change.
+ */
+const EMAIL_TYPE_LABELS: Record<string, string> = {
+  balance_low: "Balance low",
+  topup_succeeded: "Top-up credited",
+  credit_added: "Credit added",
+  test_email: "Test email",
+  spend_limit_reached: "Spend limit reached",
+};
+
+const SKIP_REASON_LABELS: Record<string, string> = {
+  disabled: "Notifications are disabled.",
+  incomplete_config: "Configuration is incomplete.",
+  missing_email: "No valid address.",
+  user_not_found: "Account not found.",
+};
 
 type Draft = {
   provider: "smtp" | "gmail";
@@ -95,11 +114,25 @@ export function EmailTab({ api }: Props) {
   const [copied, setCopied] = useState(false);
   const [testTo, setTestTo] = useState("");
   const [section, setSection] = useState<EmailSection>("delivery");
+  const [deliveries, setDeliveries] = useState<DashboardNotificationDelivery[]>([]);
+  const [loadingHistory, setLoadingHistory] = useState(false);
+
+  const loadHistory = async () => {
+    setLoadingHistory(true);
+    try {
+      const response = await api("notifications/deliveries?limit=50");
+      setDeliveries((response?.deliveries ?? []) as DashboardNotificationDelivery[]);
+    } catch {
+      // The history is a convenience: never block the settings on it.
+    } finally {
+      setLoadingHistory(false);
+    }
+  };
 
   const load = async () => {
     setLoading(true);
     try {
-      const response = await api("notifications");
+      const [response] = await Promise.all([api("notifications"), loadHistory()]);
       const next = (response?.notifications ?? null) as DashboardEmailNotifications | null;
       setData(next);
       setDraft(draftFrom(next));
@@ -293,6 +326,15 @@ export function EmailTab({ api }: Props) {
       id: "smtp",
       label: tr("SMTP relay"),
       description: data?.smtp.configured ? tr("Configured") : tr("Not configured"),
+    },
+    {
+      id: "sent",
+      label: tr("Sent emails"),
+      description: deliveries.length
+        ? deliveries.length === 1
+          ? tr("1 attempt")
+          : tr("{count} attempts", { count: deliveries.length })
+        : tr("None"),
     },
   ];
 
@@ -574,6 +616,89 @@ export function EmailTab({ api }: Props) {
           <p className="field-help">
             {tr("Set MULTIVIBE_SMTP_ENABLED, SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD and SMTP_FROM in the container environment, then restart it.")}
           </p>
+        </section>
+      )}
+
+      {section === "sent" && (
+        <section
+          className="panel"
+          role="tabpanel"
+          id="email-settings-panel-sent"
+          aria-labelledby="email-settings-tab-sent"
+        >
+          <div className="section-split-header">
+            <div>
+              <h2>{tr("Sent emails")}</h2>
+              <p className="muted">
+                {tr("Every attempt this instance made, newest first. Message bodies are never stored here.")}
+              </p>
+            </div>
+            <button
+              className="btn secondary"
+              type="button"
+              disabled={loadingHistory}
+              onClick={() => void loadHistory()}
+            >
+              {loadingHistory ? tr("Refreshing…") : tr("Refresh")}
+            </button>
+          </div>
+          {deliveries.length === 0 ? (
+            <div className="compact-empty-state">
+              <strong>{tr("No email sent yet.")}</strong>
+              <span>{tr("Send a test email to confirm delivery, or wait for the first account notification.")}</span>
+            </div>
+          ) : (
+            <div className="table-wrap">
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th>{tr("Sent at")}</th>
+                    <th>{tr("Type")}</th>
+                    <th>{tr("Recipient")}</th>
+                    <th>{tr("Status")}</th>
+                    <th>{tr("Detail")}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {deliveries.map((entry) => (
+                    <tr key={entry.id}>
+                      <td className="mono">{formatDate(entry.at, locale)}</td>
+                      <td>{tr(EMAIL_TYPE_LABELS[entry.type] ?? entry.type)}</td>
+                      <td className="mono">{entry.to ?? "—"}</td>
+                      <td>
+                        <span
+                          className={`badge ${
+                            entry.status === "sent"
+                              ? "badge-live"
+                              : entry.status === "failed"
+                                ? "badge-warn"
+                                : ""
+                          }`}
+                        >
+                          {entry.status === "sent"
+                            ? tr("Sent")
+                            : entry.status === "failed"
+                              ? tr("Failed")
+                              : tr("Skipped")}
+                        </span>
+                      </td>
+                      <td className="email-delivery-detail">
+                        {entry.status === "sent"
+                          ? entry.provider === "gmail"
+                            ? tr("Google Workspace")
+                            : tr("SMTP (environment)")
+                          : entry.status === "failed"
+                            ? <span title={entry.error}>{entry.error}</span>
+                            : entry.reason
+                              ? tr(SKIP_REASON_LABELS[entry.reason] ?? entry.reason)
+                              : "—"}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
         </section>
       )}
     </div>
