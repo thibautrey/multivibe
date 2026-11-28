@@ -441,6 +441,9 @@ else:
   **Users** tab (balance, form, last eight movements).
 - Member **Credit** tab: `GET /admin/me` is enough, it already exposes
   `walletUsd` and `usage.remainingCreditUsd`; no leak of other members.
+  The tab, `GET /admin/billing`, `POST /admin/billing/checkout` and the return
+  endpoint are member-only: an administrator session has no wallet and gets
+  `403`, so prepaid credit can never be mistaken for instance revenue.
 - Balance shown to the member:
   `max(0, creditUsd - grantedCostUsd) + max(0, walletUsd)`.
 

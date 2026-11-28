@@ -14,9 +14,10 @@ export function createBillingRouter({ store, payments }: Options) {
   const currentUser = async (req: express.Request) => {
     const auth = getAuth(req);
     if (!auth) return undefined;
-    if (!auth.userId) {
-      // The legacy admin token has no member wallet; the admin panel is the
-      // right place for that session.
+    if (auth.role === "admin" || !auth.userId) {
+      // Prepaid credit belongs to members. The operator has no wallet: they
+      // grant member credit from the Users panel and manage payouts from
+      // Payments, so the member billing API is not part of their surface.
       return undefined;
     }
     const user = await store.findUser(auth.userId);
