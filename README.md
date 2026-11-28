@@ -177,7 +177,9 @@ continues into the next day, so `22:00 → 06:00` declared on Friday also covers
 Saturday morning. Models with off-peak rates use them while the calendar is
 enabled and a range matches the request time; other models keep the standard
 rate. Prices are resolved when a trace is priced, so activities, dashboards and
-quota debits stay consistent.
+quota debits stay consistent. Clients that render billing also receive the
+computed `usage.cost` in USD on priced inference responses, including the final
+usage frame of a stream.
 
 Passkeys are optional. After signing in, **Add passkey** in the sidebar
 registers a credential for the current account; the login page can then sign
