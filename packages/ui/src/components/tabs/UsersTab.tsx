@@ -381,7 +381,12 @@ export function UsersTab({ api, readOnly = false, onSession, onViewAnalytics }: 
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [createOpen, setCreateOpen] = useState(false);
-  const [createdInvite, setCreatedInvite] = useState<{ email: string; url: string } | null>(null);
+  const [createdInvite, setCreatedInvite] = useState<{
+    email: string;
+    url: string;
+    delivered: boolean;
+    reason?: string;
+  } | null>(null);
   const [createDraft, setCreateDraft] = useState(EMPTY_DRAFT);
   const [creating, setCreating] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -538,9 +543,22 @@ export function UsersTab({ api, readOnly = false, onSession, onViewAnalytics }: 
       });
       setCreateDraft(EMPTY_DRAFT);
       setCreateOpen(false);
-      setNotice(tr("User created."));
+      const delivered = result?.inviteEmail?.status === "sent";
+      setNotice(
+        delivered
+          ? tr("User created and invitation email sent.")
+          : tr("User created."),
+      );
       if (result?.invitePath) {
-        setCreatedInvite({ email, url: inviteUrl(result.invitePath) });
+        setCreatedInvite({
+          email,
+          url: inviteUrl(result.invitePath),
+          delivered,
+          reason:
+            typeof result?.inviteEmail?.reason === "string"
+              ? result.inviteEmail.reason
+              : undefined,
+        });
       } else {
         window.requestAnimationFrame(() => addUserButtonRef.current?.focus());
       }
@@ -711,7 +729,14 @@ export function UsersTab({ api, readOnly = false, onSession, onViewAnalytics }: 
     void run(async () => {
       const result = await api(`users/${selected.id}/invite`, { method: "POST" });
       setInviteLink(inviteUrl(result?.invitePath));
-      setNotice(tr("Invite link generated. It expires in 7 days."));
+      const delivery = result?.inviteEmail?.status;
+      setNotice(
+        delivery === "sent"
+          ? tr("Invitation email sent. The link expires in 7 days.")
+          : delivery === "failed"
+            ? tr("The invitation email could not be sent. Copy the link below.")
+            : tr("Invite link generated. Email delivery is not configured, so copy the link below."),
+      );
       await refresh();
     });
   };
@@ -1618,7 +1643,7 @@ export function UsersTab({ api, readOnly = false, onSession, onViewAnalytics }: 
             <div>
               <h2 id="create-user-title">{tr("Create user")}</h2>
               <p className="muted">
-                {tr("Set a password to create the account immediately, or leave it blank to send an invite.")}
+                {tr("Set a password to create the account immediately, or leave it blank to email a single-use invitation.")}
               </p>
             </div>
             <button
@@ -1853,12 +1878,29 @@ export function UsersTab({ api, readOnly = false, onSession, onViewAnalytics }: 
       {createdInvite && (
         <Dialog labelledBy="created-invite-title" className="user-invite-modal" onClose={closeCreatedInvite}>
           <div>
-            <span className="badge badge-live">{tr("User created")}</span>
-            <h2 id="created-invite-title">{tr("Send the invitation link")}</h2>
+            <span className={`badge ${createdInvite.delivered ? "badge-live" : "badge-warn"}`}>
+              {createdInvite.delivered ? tr("Invitation sent") : tr("User created")}
+            </span>
+            <h2 id="created-invite-title">
+              {createdInvite.delivered
+                ? tr("Invitation email sent")
+                : tr("Send the invitation link")}
+            </h2>
             <p className="muted">
-              {tr("This link is single-use: it stops working once {email} sets a password.", {
-                email: createdInvite.email,
-              })}
+              {createdInvite.delivered
+                ? tr(
+                    "An invitation email was sent to {email}. You can also share this single-use link; it expires in 7 days.",
+                    { email: createdInvite.email },
+                  )
+                : createdInvite.reason === "failed"
+                  ? tr(
+                      "The invitation email could not be sent. Copy this single-use link and share it with {email}; it expires in 7 days.",
+                      { email: createdInvite.email },
+                    )
+                  : tr(
+                      "Email delivery is not configured. Copy this single-use link and share it with {email}; it expires in 7 days.",
+                      { email: createdInvite.email },
+                    )}
             </p>
           </div>
           <div className="user-invite-link">

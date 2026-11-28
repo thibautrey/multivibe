@@ -83,8 +83,10 @@ accepts a publicly known value. Set `ADMIN_TOKEN` in `.env` next to
 
 Dashboard accounts live in `accounts.json` and sign in with email + password.
 An admin creates users, sets quotas and plans, and can send a one-time invite
-link from the **Users** tab. Members only see their own providers, API keys,
-activity and quota.
+link from the **Users** tab. Creating a user without a password emails that
+single-use invitation automatically when account email is configured, and the
+resulting link is still shown so the admin can share it manually. Members only
+see their own providers, API keys, activity and quota.
 
 The legacy `ADMIN_TOKEN` browser form is a first-run fallback. Once an active
 admin account has a password or a passkey it is retired automatically, so the

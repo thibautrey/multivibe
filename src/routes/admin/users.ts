@@ -134,6 +134,31 @@ export function createAdminUsersRouter({
     void notifyUser(store, userId, event).catch(() => undefined);
   };
 
+  /**
+   * Automatic invitation email. The caller still receives the single-use link,
+   * so an unconfigured or failing mailbox never blocks account creation; the
+   * result is returned to the dashboard so it can say whether to share the link
+   * manually.
+   */
+  const sendInvite = async (
+    req: express.Request,
+    user: User,
+    invite: ReturnType<typeof newInvite>,
+  ): Promise<NotificationResult> => {
+    const event: NotificationEvent = {
+      type: "member_invite",
+      data: {
+        inviteUrl: `${dashboardOrigin(req, publicBaseUrl)}${invitePath(invite.token)}`,
+        expiresAt: invite.expiresAt,
+      },
+    };
+    try {
+      return await notifyUser(store, user.id, event);
+    } catch {
+      return { status: "failed", type: "member_invite", error: "notification_failed" };
+    }
+  };
+
   const activeAdmins = () =>
     store
       .getCachedUsers()
@@ -245,9 +270,11 @@ export function createAdminUsersRouter({
         : {}),
     };
     await store.addUser(user);
+    const inviteEmail = invite ? await sendInvite(req, user, invite) : undefined;
     res.status(201).json({
       user: publicUser(user),
       ...(invite ? { invitePath: invitePath(invite.token), inviteToken: invite.token } : {}),
+      ...(inviteEmail ? { inviteEmail } : {}),
     });
   });
 
@@ -364,10 +391,12 @@ export function createAdminUsersRouter({
         expiresAt: invite.expiresAt,
       },
     });
+    const inviteEmail = await sendInvite(req, updated ?? user, invite);
     res.json({
       user: updated ? publicUser(updated) : undefined,
       invitePath: invitePath(invite.token),
       inviteToken: invite.token,
+      inviteEmail,
     });
   });
 

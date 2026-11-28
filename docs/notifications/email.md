@@ -136,6 +136,7 @@ English subject, an HTML alternative and a plain-text alternative.
 | `onboarding_create_api_key` | `{ ctaUrl?, unsubscribeUrl? }` | `Create your first MultiVibe API key` |
 | `onboarding_first_request` | `{ ctaUrl?, unsubscribeUrl? }` | `Make your first request through MultiVibe` |
 | `onboarding_explore_features` | `{ ctaUrl?, unsubscribeUrl? }` | `Get more out of MultiVibe` |
+| `member_invite` | `{ inviteUrl, expiresAt?, instanceName? }` | `You're invited to MultiVibe` |
 
 Amounts are rendered in USD with `Intl.NumberFormat("en-US", { style:
 "currency", currency: "USD" })`. `ctaUrl` is optional; only absolute `http:` or
@@ -147,6 +148,11 @@ a member's prepaid balance from **Users → Credit**. The call is fire-and-forge
 and its CTA opens the member's dashboard credit tab, using `MULTIVIBE_PUBLIC_URL`
 when configured and the request origin otherwise. Debits and direct quota edits
 send no email.
+
+`member_invite` is sent when an administrator creates a user without a password
+or presses **Invite** for an existing member. The account is created either way,
+the response still carries the single-use link for manual sharing, and a failed
+or disabled mailbox never turns the admin action into an error.
 
 ### Onboarding journey
 

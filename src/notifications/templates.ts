@@ -10,6 +10,11 @@ const USD_FORMATTER = new Intl.NumberFormat("en-US", {
   currency: "USD",
 });
 
+const DATE_FORMATTER = new Intl.DateTimeFormat("en-US", {
+  dateStyle: "medium",
+  timeZone: "UTC",
+});
+
 const HTML_ESCAPES: Record<string, string> = {
   "&": "&amp;",
   "<": "&lt;",
@@ -253,6 +258,36 @@ const TEMPLATES: {
       ctaLabel: "Open Activity",
       fallbackPath: "/?tab=tracing",
     }),
+  member_invite: (data, context) => {
+    const inviteUrl =
+      safeHttpUrl(data.inviteUrl) ?? `${appBaseUrl(context.appUrl)}/`;
+    const details: DetailRow[] = [];
+    if (Number.isFinite(data.expiresAt)) {
+      details.push({
+        label: "Invitation expires",
+        value: DATE_FORMATTER.format(new Date(data.expiresAt ?? 0)),
+      });
+    }
+    const instance = plainText(data.instanceName);
+    if (!instance) {
+      try {
+        details.push({ label: "Instance", value: new URL(inviteUrl).host });
+      } catch {
+        // The invite URL was validated above; this only guards odd host forms.
+      }
+    } else {
+      details.push({ label: "Instance", value: instance });
+    }
+    return {
+      subject: "You're invited to MultiVibe",
+      preheader: "Set a password to activate your MultiVibe account.",
+      heading: "Your MultiVibe account is ready",
+      intro: `${greeting(context.recipientName)} an administrator invited you to this MultiVibe instance. Set a password to activate your account, then connect a provider or create an API key to get started.`,
+      details,
+      ctaLabel: "Accept invitation",
+      ctaUrl: inviteUrl,
+    };
+  },
 };
 
 function buildTemplate(
@@ -278,6 +313,8 @@ function buildTemplate(
       return TEMPLATES.onboarding_first_request(event.data, context);
     case "onboarding_explore_features":
       return TEMPLATES.onboarding_explore_features(event.data, context);
+    case "member_invite":
+      return TEMPLATES.member_invite(event.data, context);
     default: {
       // Compile-time exhaustiveness gate for newly added event types.
       const exhaustive: never = event;
