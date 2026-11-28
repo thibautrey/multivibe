@@ -314,7 +314,8 @@ test("signed sessions round-trip and reject tampering or expiry", () => {
     expiresAt,
   });
   assert.equal(verifySession(value, "other-secret"), null);
-  assert.equal(verifySession(value.replace(/.$/, "A"), secret), null);
+  const lastCharacter = value.endsWith("A") ? "B" : "A";
+  assert.equal(verifySession(`${value.slice(0, -1)}${lastCharacter}`, secret), null);
   const tampered = `${value.slice(0, 3)}${value[3] === "e" ? "f" : "e"}${value.slice(4)}`;
   assert.equal(verifySession(tampered, secret), null);
   assert.equal(verifySession(signSession({ role: "admin", expiresAt: NOW - 1 }, secret), secret), null);
