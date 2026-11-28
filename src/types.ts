@@ -318,6 +318,8 @@ export type StoreSettings = {
   adminTokenLogin?: AdminTokenLoginMode;
   /** Billed model rates override the upstream estimate for usage and dashboards. */
   modelBilling?: Record<string, ModelBillingRate>;
+  /** Administrator-defined subscription plans, offered as presets on members. */
+  subscriptionPlans?: SubscriptionPlan[];
   /** Optional weekly off-peak calendar, evaluated in its own timezone. */
   offPeak?: OffPeakSchedule;
   /** Self-hosted marketplace billing: Stripe Connect through the broker. */
@@ -572,6 +574,31 @@ export type PaymentPack = {
   creditUsd: number;
   bonusUsd?: number;
   enabled?: boolean;
+};
+
+/** Optional caps for one subscription window. A missing cap is unlimited. */
+export type SubscriptionPlanLimits = {
+  /** Spend cap for the window, in USD. */
+  creditUsd?: number;
+  maxTokens?: number;
+  maxRequests?: number;
+};
+
+/**
+ * Reusable subscription plan defined by the administrator.
+ *
+ * The plan only describes quota templates: assigning it to a member copies its
+ * windows into `UserPlan`, where the existing rolling reset and enforcement
+ * apply. `priceUsd` is a display label; recurring card billing is not implied.
+ */
+export type SubscriptionPlan = {
+  id: string;
+  name: string;
+  /** Display-only monthly price, in USD. */
+  priceUsd?: number;
+  enabled?: boolean;
+  fiveHour?: SubscriptionPlanLimits;
+  week?: SubscriptionPlanLimits;
 };
 
 export type PaymentsSettings = {

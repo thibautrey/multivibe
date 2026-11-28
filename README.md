@@ -105,6 +105,12 @@ weekly. Each window caps credit, tokens or requests, and the edge enforces
 every window alongside the usage quota. A user's counters roll over at the
 window boundary, anchored at first use.
 
+Reusable plan templates live in **Payments → Subscription plans**: an admin
+names a plan, can attach an optional monthly price for display, and sets
+optional 5-hour and/or weekly caps. Picking a saved plan in **Users** copies
+its windows onto the member, where the same reset and enforcement apply; custom
+windows remain available.
+
 A user can also hold a **prepaid balance** (`walletUsd`), credited by an admin
 from the **Users** tab or, later, by a Stripe top-up. It never resets with the
 quota period: a request spends the period allowance first, then the prepaid

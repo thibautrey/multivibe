@@ -57,6 +57,7 @@ import { MultivibeTeamSyncService } from "./team-sync.js";
 import { AccountStoreManagedEnrollmentInstaller, ManagedTeamEnrollmentService } from "./managed-team-enrollment.js";
 import { createAdminRouter } from "./routes/admin/index.js";
 import { createAdminUsersRouter } from "./routes/admin/users.js";
+import { createAdminSubscriptionPlansRouter } from "./routes/admin/subscription-plans.js";
 import { createAdminModelBillingRouter } from "./routes/admin/model-billing.js";
 import { createAdminPaymentsRouter } from "./routes/admin/payments.js";
 import { createAdminNotificationsRouter } from "./routes/admin/notifications.js";
@@ -1248,6 +1249,11 @@ app.use("/admin/users", adminGuard, createAdminUsersRouter({
     }),
 }));
 app.use("/admin/model-billing", adminGuard, createAdminModelBillingRouter({ store }));
+app.use(
+  "/admin/subscription-plans",
+  adminGuard,
+  createAdminSubscriptionPlansRouter({ store }),
+);
 app.use("/admin/billing", adminGuard, createBillingRouter({ store, payments: paymentsService }));
 app.use(
   "/admin/payments",
