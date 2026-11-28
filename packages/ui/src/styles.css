@@ -2931,6 +2931,151 @@ details summary {
   background: color-mix(in srgb, var(--warning) 70%, transparent);
 }
 
+/*
+ * Marketplace settings: one calm column of labelled sections instead of a
+ * seven-column table whose headers no longer line up with the inputs.
+ */
+.marketplace-settings {
+  display: grid;
+  gap: 20px;
+}
+
+.marketplace-settings > .section-split-header,
+.marketplace-section > .section-split-header {
+  margin-bottom: 0;
+}
+
+.marketplace-switch {
+  align-items: flex-start;
+  gap: 10px;
+  padding: 9px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+}
+
+.marketplace-switch input {
+  margin-top: 2px;
+}
+
+.marketplace-switch span {
+  display: grid;
+  gap: 2px;
+}
+
+.marketplace-switch strong {
+  font-size: 12px;
+}
+
+.marketplace-switch small {
+  max-width: 34ch;
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+.marketplace-section {
+  display: grid;
+  gap: 12px;
+  padding-top: 20px;
+  border-top: 1px solid var(--line);
+}
+
+.marketplace-section h3 {
+  margin: 0;
+  font-size: 14px;
+}
+
+.marketplace-currency {
+  max-width: 180px;
+}
+
+.marketplace-cards {
+  display: grid;
+  gap: 10px;
+}
+
+.marketplace-card {
+  display: grid;
+  gap: 12px;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+}
+
+.marketplace-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+}
+
+.marketplace-card-title {
+  display: grid;
+  gap: 1px;
+  min-width: 0;
+  margin-right: auto;
+}
+
+.marketplace-card-title strong {
+  overflow: hidden;
+  font-size: 13px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.marketplace-card-title small {
+  font-size: 11px;
+}
+
+.marketplace-card-fields {
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 10px;
+}
+
+.marketplace-card-fields .control-field {
+  gap: 5px;
+}
+
+.marketplace-windows {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 10px;
+}
+
+.marketplace-window {
+  display: grid;
+  gap: 10px;
+  margin: 0;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+
+.marketplace-window legend {
+  padding: 0 6px;
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.marketplace-window small {
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+@media (max-width: 760px) {
+  .marketplace-switch {
+    width: 100%;
+  }
+
+  .marketplace-card-title {
+    flex-basis: 100%;
+  }
+}
+
 .workspace-error {
   padding: 11px 13px;
   font-size: 13px;

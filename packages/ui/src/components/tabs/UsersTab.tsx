@@ -7,6 +7,7 @@ import { formatTokenCount } from "../../lib/ui";
 import type {
   DashboardCreditEntry,
   DashboardCreditEntryKind,
+  DashboardSubscriptionPlan,
   DashboardUser,
   DashboardUserPlan,
   DashboardUserQuota,
@@ -128,6 +129,41 @@ function planDraft(plan: DashboardUserPlan | undefined): PlanDraft {
     name: plan.name ?? "",
     priceUsd: plan.priceUsd === undefined ? "" : String(plan.priceUsd),
     windows: (plan.windows ?? []).map(windowDraft),
+  };
+}
+
+/** Turn a saved plan template into the same draft the manual editor uses. */
+function planDraftFromSavedPlan(plan: DashboardSubscriptionPlan): PlanDraft {
+  const windows: WindowDraft[] = [];
+  if (plan.fiveHour) {
+    windows.push({
+      id: "5h",
+      label: "5 hours",
+      period: "5h",
+      creditUsd:
+        plan.fiveHour.creditUsd === undefined ? "" : String(plan.fiveHour.creditUsd),
+      maxTokens:
+        plan.fiveHour.maxTokens === undefined ? "" : String(plan.fiveHour.maxTokens),
+      maxRequests:
+        plan.fiveHour.maxRequests === undefined ? "" : String(plan.fiveHour.maxRequests),
+    });
+  }
+  if (plan.week) {
+    windows.push({
+      id: "week",
+      label: "Weekly",
+      period: "week",
+      creditUsd: plan.week.creditUsd === undefined ? "" : String(plan.week.creditUsd),
+      maxTokens: plan.week.maxTokens === undefined ? "" : String(plan.week.maxTokens),
+      maxRequests:
+        plan.week.maxRequests === undefined ? "" : String(plan.week.maxRequests),
+    });
+  }
+  return {
+    mode: "subscription",
+    name: plan.name,
+    priceUsd: plan.priceUsd === undefined ? "" : String(plan.priceUsd),
+    windows,
   };
 }
 
@@ -337,6 +373,7 @@ export function UsersTab({ api, readOnly = false, onSession, onViewAnalytics }: 
   const [tokenMode, setTokenMode] = useState<"auto" | "enabled" | "disabled">("auto");
   const [claimDraft, setClaimDraft] = useState({ email: "", name: "", password: "", confirm: "" });
   const [catalog, setCatalog] = useState<ExposedModel[]>([]);
+  const [savedPlans, setSavedPlans] = useState<DashboardSubscriptionPlan[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -394,6 +431,14 @@ export function UsersTab({ api, readOnly = false, onSession, onViewAnalytics }: 
     void api("/v1/models")
       .then((result) => setCatalog(Array.isArray(result?.data) ? result.data : []))
       .catch(() => setCatalog([]));
+  }, []);
+
+  useEffect(() => {
+    void api("subscription-plans")
+      .then((result) =>
+        setSavedPlans(Array.isArray(result?.plans) ? result.plans : []),
+      )
+      .catch(() => setSavedPlans([]));
   }, []);
 
   useEffect(() => {
@@ -1173,6 +1218,28 @@ export function UsersTab({ api, readOnly = false, onSession, onViewAnalytics }: 
                   {editPlan.mode === "subscription" && (
                     <>
                       <label className="control-field">
+                        <span className="control-label">{tr("Saved plan")}</span>
+                        <select
+                          value={savedPlans.find((plan) => plan.name === editPlan.name)?.id ?? ""}
+                          disabled={readOnly || busy}
+                          onChange={(event) => {
+                            const plan = savedPlans.find(
+                              (candidate) => candidate.id === event.target.value,
+                            );
+                            if (plan) setEditPlan(planDraftFromSavedPlan(plan));
+                          }}
+                        >
+                          <option value="">{tr("Custom")}</option>
+                          {savedPlans
+                            .filter((plan) => plan.enabled !== false)
+                            .map((plan) => (
+                              <option key={plan.id} value={plan.id}>
+                                {plan.name}
+                              </option>
+                            ))}
+                        </select>
+                      </label>
+                      <label className="control-field">
                         <span className="control-label">{tr("Plan name")}</span>
                         <input
                           value={editPlan.name}
@@ -1693,6 +1760,35 @@ export function UsersTab({ api, readOnly = false, onSession, onViewAnalytics }: 
                   <option value="subscription">{tr("Subscription")}</option>
                 </select>
               </label>
+              {createDraft.plan.mode === "subscription" && (
+                <label className="control-field">
+                  <span className="control-label">{tr("Saved plan")}</span>
+                  <select
+                    value={savedPlans.find((plan) => plan.name === createDraft.plan.name)?.id ?? ""}
+                    disabled={readOnly || creating}
+                    onChange={(event) => {
+                      const plan = savedPlans.find(
+                        (candidate) => candidate.id === event.target.value,
+                      );
+                      if (plan) {
+                        setCreateDraft((current) => ({
+                          ...current,
+                          plan: planDraftFromSavedPlan(plan),
+                        }));
+                      }
+                    }}
+                  >
+                    <option value="">{tr("Custom")}</option>
+                    {savedPlans
+                      .filter((plan) => plan.enabled !== false)
+                      .map((plan) => (
+                        <option key={plan.id} value={plan.id}>
+                          {plan.name}
+                        </option>
+                      ))}
+                  </select>
+                </label>
+              )}
               {createDraft.plan.mode === "subscription" && (
                 <label className="control-field">
                   <span className="control-label">{tr("Plan name")}</span>

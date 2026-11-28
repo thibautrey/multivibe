@@ -7,6 +7,7 @@ import type {
   DashboardPayment,
   DashboardPaymentPack,
   DashboardPaymentsOverview,
+  DashboardSubscriptionPlan,
 } from "../../types";
 
 type Api = (path: string, init?: RequestInit) => Promise<any>;
@@ -20,6 +21,19 @@ type PackDraft = {
   bonus: string;
   enabled: boolean;
 };
+
+type WindowCapsDraft = { credit: string; tokens: string; requests: string };
+
+type SubscriptionPlanDraft = {
+  id: string;
+  name: string;
+  price: string;
+  enabled: boolean;
+  fiveHour: WindowCapsDraft;
+  week: WindowCapsDraft;
+};
+
+const EMPTY_WINDOW_CAPS: WindowCapsDraft = { credit: "", tokens: "", requests: "" };
 
 /** Timestamp of the last automatic onboarding retry, to stop redirect loops. */
 const STRIPE_REFRESH_GUARD = "multivibe.connect.refresh-at";
@@ -257,6 +271,59 @@ const STATUS_LABEL: Record<string, string> = {
   disputed: "Disputed",
 };
 
+function windowCapsDraft(limits: DashboardSubscriptionPlan["fiveHour"]): WindowCapsDraft {
+  if (!limits) return { ...EMPTY_WINDOW_CAPS };
+  return {
+    credit: limits.creditUsd === undefined ? "" : String(limits.creditUsd),
+    tokens: limits.maxTokens === undefined ? "" : String(limits.maxTokens),
+    requests: limits.maxRequests === undefined ? "" : String(limits.maxRequests),
+  };
+}
+
+function subscriptionPlanDraft(plan: DashboardSubscriptionPlan): SubscriptionPlanDraft {
+  return {
+    id: plan.id,
+    name: plan.name,
+    price: plan.priceUsd === undefined ? "" : String(plan.priceUsd),
+    enabled: plan.enabled !== false,
+    fiveHour: windowCapsDraft(plan.fiveHour),
+    week: windowCapsDraft(plan.week),
+  };
+}
+
+/** Blank caps are omitted so the server drops that window entirely. */
+function planPayload(draft: SubscriptionPlanDraft): Record<string, unknown> {
+  return {
+    id: draft.id.trim(),
+    name: draft.name.trim(),
+    enabled: draft.enabled,
+    ...(draft.price.trim() ? { priceUsd: Number(draft.price.replace(",", ".")) } : {}),
+    fiveHour: {
+      creditUsd: draft.fiveHour.credit,
+      maxTokens: draft.fiveHour.tokens,
+      maxRequests: draft.fiveHour.requests,
+    },
+    week: {
+      creditUsd: draft.week.credit,
+      maxTokens: draft.week.tokens,
+      maxRequests: draft.week.requests,
+    },
+  };
+}
+
+function validWindowCaps(caps: WindowCapsDraft): boolean {
+  const valid = (value: string, allowZero: boolean) => {
+    if (!value.trim()) return true;
+    const number = Number(value.replace(",", "."));
+    return Number.isFinite(number) && (allowZero ? number >= 0 : number > 0);
+  };
+  return (
+    valid(caps.credit, true) &&
+    valid(caps.tokens, false) &&
+    valid(caps.requests, false)
+  );
+}
+
 /** Public docs: where the broker operator token lives (fragment is stable). */
 const OPERATOR_TOKEN_DOC_URL =
   "https://github.com/thibautrey/multivibe/blob/main/docs/payments/stripe-marketplace.md#operator-token";
@@ -275,6 +342,7 @@ export function PaymentsPanel({ api }: Props) {
   const [enabled, setEnabled] = useState(false);
   const [currency, setCurrency] = useState("EUR");
   const [packs, setPacks] = useState<PackDraft[]>([]);
+  const [plans, setPlans] = useState<SubscriptionPlanDraft[]>([]);
   const [enrollment, setEnrollment] = useState<{
     code: string;
     verificationUrl: string;
@@ -284,7 +352,17 @@ export function PaymentsPanel({ api }: Props) {
   const load = async () => {
     setLoading(true);
     try {
-      const data = (await api("payments")) as DashboardPaymentsOverview;
+      const [paymentResult, planResult] = await Promise.allSettled([
+        api("payments") as Promise<DashboardPaymentsOverview>,
+        api("subscription-plans") as Promise<{ plans?: DashboardSubscriptionPlan[] }>,
+      ]);
+      if (planResult.status === "fulfilled") {
+        setPlans((planResult.value.plans ?? []).map(subscriptionPlanDraft));
+      } else {
+        setPlans([]);
+      }
+      if (paymentResult.status === "rejected") throw paymentResult.reason;
+      const data = paymentResult.value;
       setOverview(data);
       setEnabled(data.settings.enabled === true);
       setCurrency(data.settings.currency || "EUR");
@@ -570,6 +648,73 @@ export function PaymentsPanel({ api }: Props) {
     );
   };
 
+  const savePlans = () =>
+    run("plans", async () => {
+      const invalid = plans.some((draft) => {
+        const price = draft.price.trim()
+          ? Number(draft.price.replace(",", "."))
+          : 0;
+        return (
+          !draft.id.trim() ||
+          !draft.name.trim() ||
+          !Number.isFinite(price) ||
+          price < 0 ||
+          !validWindowCaps(draft.fiveHour) ||
+          !validWindowCaps(draft.week)
+        );
+      });
+      if (invalid) {
+        setError(
+          tr("Every plan needs an id and a name; caps must be positive numbers."),
+        );
+        return;
+      }
+      const result = (await api("subscription-plans", {
+        method: "PUT",
+        body: JSON.stringify({ plans: plans.map(planPayload) }),
+      })) as { plans?: DashboardSubscriptionPlan[] };
+      setPlans((result.plans ?? []).map(subscriptionPlanDraft));
+      setNotice(tr("Subscription plans saved."));
+    });
+
+  const addPlan = () => {
+    setPlans((current) => [
+      ...current,
+      {
+        id: `plan_${current.length + 1}`,
+        name: "",
+        price: "",
+        enabled: true,
+        fiveHour: { ...EMPTY_WINDOW_CAPS },
+        week: { ...EMPTY_WINDOW_CAPS },
+      },
+    ]);
+  };
+
+  const removePlan = (index: number) => {
+    setPlans((current) => current.filter((_, position) => position !== index));
+  };
+
+  const updatePlan = (index: number, patch: Partial<SubscriptionPlanDraft>) => {
+    setPlans((current) =>
+      current.map((draft, position) => (position === index ? { ...draft, ...patch } : draft)),
+    );
+  };
+
+  const updatePlanCaps = (
+    index: number,
+    window: "fiveHour" | "week",
+    patch: Partial<WindowCapsDraft>,
+  ) => {
+    setPlans((current) =>
+      current.map((draft, position) =>
+        position === index
+          ? { ...draft, [window]: { ...draft[window], ...patch } }
+          : draft,
+      ),
+    );
+  };
+
   const connectionTone = connected
     ? "success"
     : connect?.status === "restricted"
@@ -715,7 +860,7 @@ export function PaymentsPanel({ api }: Props) {
       </section>
 
       {enrolled ? (
-        <section className="panel">
+        <section className="panel marketplace-settings">
           <div className="section-split-header">
             <div>
               <h2>{tr("Marketplace settings")}</h2>
@@ -723,117 +868,279 @@ export function PaymentsPanel({ api }: Props) {
                 {tr("Members see these packs on their Credit page once Stripe accepts charges.")}
               </p>
             </div>
-            <label className="control-field">
-              <span className="control-label">{tr("Billing enabled")}</span>
+            <label className="inline marketplace-switch">
               <input
                 type="checkbox"
                 checked={enabled}
                 disabled={Boolean(busy)}
                 onChange={(event) => toggleEnabled(event.target.checked)}
               />
+              <span>
+                <strong>{tr("Billing enabled")}</strong>
+                <small className="muted">
+                  {tr("Turn new checkouts on or off without deleting the packs.")}
+                </small>
+              </span>
             </label>
           </div>
 
-          <div className="form-grid">
-            <label className="control-field">
-              <span className="control-label">{tr("Currency")}</span>
-              <input
-                value={currency}
-                maxLength={3}
-                disabled={Boolean(busy)}
-                onChange={(event) => setCurrency(event.target.value.toUpperCase())}
-                onBlur={() => {
-                  const next = currency.trim().toUpperCase();
-                  if (/^[A-Z]{3}$/.test(next)) setCurrency(next);
-                }}
-              />
-              <span className="field-help">{tr("Prices are charged in this currency by your Stripe account.")}</span>
-            </label>
+          <div className="marketplace-section">
+            <h3>{tr("Currency")}</h3>
+            <div className="form-grid">
+              <label className="control-field marketplace-currency">
+                <input
+                  value={currency}
+                  maxLength={3}
+                  aria-label={tr("Currency")}
+                  disabled={Boolean(busy)}
+                  onChange={(event) => setCurrency(event.target.value.toUpperCase())}
+                  onBlur={() => {
+                    const next = currency.trim().toUpperCase();
+                    if (/^[A-Z]{3}$/.test(next)) setCurrency(next);
+                  }}
+                />
+                <span className="field-help">
+                  {tr("Prices are charged in this currency by your Stripe account.")}
+                </span>
+              </label>
+            </div>
           </div>
 
-          <div className="table-wrap">
-            <table className="data-table">
-              <thead>
-                <tr>
-                  <th>{tr("Pack id")}</th>
-                  <th>{tr("Label")}</th>
-                  <th>{tr("Price")}</th>
-                  <th>{tr("Credit (USD)")}</th>
-                  <th>{tr("Bonus (USD)")}</th>
-                  <th>{tr("Enabled")}</th>
-                  <th aria-label={tr("Actions")} />
-                </tr>
-              </thead>
-              <tbody>
+          <div className="marketplace-section">
+            <div className="section-split-header">
+              <div>
+                <h3>{tr("Credit packs")}</h3>
+                <p className="muted">
+                  {tr("One-time top-ups members can buy for their prepaid balance.")}
+                </p>
+              </div>
+            </div>
+            {packs.length === 0 ? (
+              <div className="compact-empty-state">
+                <strong>{tr("No packs yet")}</strong>
+                <span>{tr("Add a pack so members have something to buy.")}</span>
+              </div>
+            ) : (
+              <div className="marketplace-cards">
                 {packs.map((draft, index) => (
-                  <tr key={index}>
-                    <td>
-                      <input
-                        value={draft.id}
-                        disabled={Boolean(busy)}
-                        onChange={(event) => updatePack(index, { id: event.target.value })}
-                      />
-                    </td>
-                    <td>
-                      <input
-                        value={draft.label}
-                        placeholder={tr("Optional")}
-                        disabled={Boolean(busy)}
-                        onChange={(event) => updatePack(index, { label: event.target.value })}
-                      />
-                    </td>
-                    <td>
-                      <input
-                        inputMode="decimal"
-                        value={draft.price}
-                        disabled={Boolean(busy)}
-                        onChange={(event) => updatePack(index, { price: event.target.value })}
-                      />
-                    </td>
-                    <td>
-                      <input
-                        inputMode="decimal"
-                        value={draft.credit}
-                        disabled={Boolean(busy)}
-                        onChange={(event) => updatePack(index, { credit: event.target.value })}
-                      />
-                    </td>
-                    <td>
-                      <input
-                        inputMode="decimal"
-                        value={draft.bonus}
-                        disabled={Boolean(busy)}
-                        onChange={(event) => updatePack(index, { bonus: event.target.value })}
-                      />
-                    </td>
-                    <td>
-                      <input
-                        type="checkbox"
-                        checked={draft.enabled}
-                        disabled={Boolean(busy)}
-                        onChange={(event) => updatePack(index, { enabled: event.target.checked })}
-                      />
-                    </td>
-                    <td>
+                  <article className="marketplace-card" key={index}>
+                    <div className="marketplace-card-head">
+                      <div className="marketplace-card-title">
+                        <strong>{draft.label || draft.id || tr("New pack")}</strong>
+                        <small className="muted">
+                          {currency} · {draft.credit ? `${draft.credit} USD` : tr("No credit yet")}
+                        </small>
+                      </div>
+                      <label className="inline">
+                        <input
+                          type="checkbox"
+                          checked={draft.enabled}
+                          disabled={Boolean(busy)}
+                          onChange={(event) => updatePack(index, { enabled: event.target.checked })}
+                        />
+                        <span>{tr("Enabled")}</span>
+                      </label>
                       <button className="btn ghost" type="button" disabled={Boolean(busy)} onClick={() => removePack(index)}>
                         {tr("Remove")}
                       </button>
-                    </td>
-                  </tr>
+                    </div>
+                    <div className="form-grid marketplace-card-fields">
+                      <label className="control-field">
+                        <span className="control-label">{tr("Pack id")}</span>
+                        <input
+                          value={draft.id}
+                          disabled={Boolean(busy)}
+                          onChange={(event) => updatePack(index, { id: event.target.value })}
+                        />
+                      </label>
+                      <label className="control-field">
+                        <span className="control-label">{tr("Label")}</span>
+                        <input
+                          value={draft.label}
+                          placeholder={tr("Optional")}
+                          disabled={Boolean(busy)}
+                          onChange={(event) => updatePack(index, { label: event.target.value })}
+                        />
+                      </label>
+                      <label className="control-field">
+                        <span className="control-label">{tr("Price ({currency})", { currency })}</span>
+                        <input
+                          inputMode="decimal"
+                          value={draft.price}
+                          disabled={Boolean(busy)}
+                          onChange={(event) => updatePack(index, { price: event.target.value })}
+                        />
+                      </label>
+                      <label className="control-field">
+                        <span className="control-label">{tr("Credit (USD)")}</span>
+                        <input
+                          inputMode="decimal"
+                          value={draft.credit}
+                          disabled={Boolean(busy)}
+                          onChange={(event) => updatePack(index, { credit: event.target.value })}
+                        />
+                      </label>
+                      <label className="control-field">
+                        <span className="control-label">{tr("Bonus (USD)")}</span>
+                        <input
+                          inputMode="decimal"
+                          value={draft.bonus}
+                          placeholder="0"
+                          disabled={Boolean(busy)}
+                          onChange={(event) => updatePack(index, { bonus: event.target.value })}
+                        />
+                      </label>
+                    </div>
+                  </article>
                 ))}
-              </tbody>
-            </table>
-          </div>
-          <div className="inline wrap">
-            <button className="btn secondary" type="button" disabled={Boolean(busy)} onClick={addPack}>
-              {tr("Add pack")}
-            </button>
-            <button className="btn" type="button" disabled={Boolean(busy)} onClick={() => void savePacks()}>
-              {busy === "packs" ? tr("Saving…") : tr("Save packs")}
-            </button>
+              </div>
+            )}
+            <div className="inline wrap marketplace-actions">
+              <button className="btn secondary" type="button" disabled={Boolean(busy)} onClick={addPack}>
+                {tr("Add pack")}
+              </button>
+              <button className="btn" type="button" disabled={Boolean(busy)} onClick={() => void savePacks()}>
+                {busy === "packs" ? tr("Saving…") : tr("Save packs")}
+              </button>
+            </div>
           </div>
         </section>
       ) : null}
+
+      <section className="panel marketplace-settings">
+        <div className="section-split-header">
+          <div>
+            <h2>{tr("Subscription plans")}</h2>
+            <p className="muted">
+              {tr("Reusable quota presets. Assign one to a member in Users; the 5-hour and weekly windows reset automatically.")}
+            </p>
+          </div>
+        </div>
+        {plans.length === 0 ? (
+          <div className="compact-empty-state">
+            <strong>{tr("No plans yet")}</strong>
+            <span>{tr("Add a plan to reuse the same quotas across members.")}</span>
+          </div>
+        ) : (
+          <div className="marketplace-cards">
+            {plans.map((draft, index) => (
+              <article className="marketplace-card" key={index}>
+                <div className="marketplace-card-head">
+                  <div className="marketplace-card-title">
+                    <strong>{draft.name || tr("New plan")}</strong>
+                    <small className="muted">
+                      {draft.price
+                        ? tr("{price} USD / month", { price: draft.price })
+                        : tr("No monthly price")}
+                    </small>
+                  </div>
+                  <label className="inline">
+                    <input
+                      type="checkbox"
+                      checked={draft.enabled}
+                      disabled={Boolean(busy)}
+                      onChange={(event) => updatePlan(index, { enabled: event.target.checked })}
+                    />
+                    <span>{tr("Enabled")}</span>
+                  </label>
+                  <button className="btn ghost" type="button" disabled={Boolean(busy)} onClick={() => removePlan(index)}>
+                    {tr("Remove")}
+                  </button>
+                </div>
+                <div className="form-grid marketplace-card-fields">
+                  <label className="control-field">
+                    <span className="control-label">{tr("Plan id")}</span>
+                    <input
+                      value={draft.id}
+                      disabled={Boolean(busy)}
+                      onChange={(event) => updatePlan(index, { id: event.target.value })}
+                    />
+                  </label>
+                  <label className="control-field">
+                    <span className="control-label">{tr("Name")}</span>
+                    <input
+                      value={draft.name}
+                      placeholder={tr("Pro")}
+                      disabled={Boolean(busy)}
+                      onChange={(event) => updatePlan(index, { name: event.target.value })}
+                    />
+                  </label>
+                  <label className="control-field">
+                    <span className="control-label">{tr("Monthly price (USD)")}</span>
+                    <input
+                      type="number"
+                      min="0"
+                      step="0.01"
+                      value={draft.price}
+                      placeholder={tr("Optional")}
+                      disabled={Boolean(busy)}
+                      onChange={(event) => updatePlan(index, { price: event.target.value })}
+                    />
+                  </label>
+                </div>
+                <div className="marketplace-windows">
+                  {(["fiveHour", "week"] as const).map((window) => (
+                    <fieldset className="marketplace-window" key={window}>
+                      <legend>
+                        {window === "fiveHour" ? tr("5-hour window") : tr("Weekly window")}
+                      </legend>
+                      <div className="form-grid marketplace-card-fields">
+                        <label className="control-field">
+                          <span className="control-label">{tr("Credit cap (USD)")}</span>
+                          <input
+                            inputMode="decimal"
+                            value={draft[window].credit}
+                            placeholder={tr("Unlimited")}
+                            disabled={Boolean(busy)}
+                            onChange={(event) =>
+                              updatePlanCaps(index, window, { credit: event.target.value })
+                            }
+                          />
+                        </label>
+                        <label className="control-field">
+                          <span className="control-label">{tr("Token cap")}</span>
+                          <input
+                            inputMode="numeric"
+                            value={draft[window].tokens}
+                            placeholder={tr("Unlimited")}
+                            disabled={Boolean(busy)}
+                            onChange={(event) =>
+                              updatePlanCaps(index, window, { tokens: event.target.value })
+                            }
+                          />
+                        </label>
+                        <label className="control-field">
+                          <span className="control-label">{tr("Request cap")}</span>
+                          <input
+                            inputMode="numeric"
+                            value={draft[window].requests}
+                            placeholder={tr("Unlimited")}
+                            disabled={Boolean(busy)}
+                            onChange={(event) =>
+                              updatePlanCaps(index, window, { requests: event.target.value })
+                            }
+                          />
+                        </label>
+                      </div>
+                      <small className="muted">
+                        {tr("Leave every cap blank to skip this window.")}
+                      </small>
+                    </fieldset>
+                  ))}
+                </div>
+              </article>
+            ))}
+          </div>
+        )}
+        <div className="inline wrap marketplace-actions">
+          <button className="btn secondary" type="button" disabled={Boolean(busy)} onClick={addPlan}>
+            {tr("Add plan")}
+          </button>
+          <button className="btn" type="button" disabled={Boolean(busy)} onClick={() => void savePlans()}>
+            {busy === "plans" ? tr("Saving…") : tr("Save plans")}
+          </button>
+        </div>
+      </section>
 
       {enrolled && connected ? (
         <section className="panel">

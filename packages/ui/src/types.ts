@@ -671,6 +671,21 @@ export type DashboardUserPlan = {
   windows?: DashboardUserQuotaWindow[];
 };
 
+export type DashboardSubscriptionPlanLimits = {
+  creditUsd?: number;
+  maxTokens?: number;
+  maxRequests?: number;
+};
+
+export type DashboardSubscriptionPlan = {
+  id: string;
+  name: string;
+  priceUsd?: number;
+  enabled?: boolean;
+  fiveHour?: DashboardSubscriptionPlanLimits;
+  week?: DashboardSubscriptionPlanLimits;
+};
+
 export type DashboardModelBillingRate = {
   inputPer1M: number;
   outputPer1M: number;
