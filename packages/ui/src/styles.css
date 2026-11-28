@@ -3052,6 +3052,10 @@ details summary {
   border-radius: 10px;
 }
 
+.payment-settings-window .payment-settings-card-fields {
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+}
+
 .payment-settings-window legend {
   padding: 0 6px;
   color: var(--muted);
