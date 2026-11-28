@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { aggregateModels, memberCatalog, mergeCloudModelPage, modelLogo, modelsExposedByAccount } from '../../packages/ui/src/lib/modelCatalog.js';
+import { aggregateModels, filterCatalog, memberCatalog, mergeCloudModelPage, modelLogo, modelsExposedByAccount } from '../../packages/ui/src/lib/modelCatalog.js';
 import type { Account } from '../../packages/ui/src/types.js';
 
 const accounts: Account[] = [{ id: 'disabled', provider: 'mistral', enabled: false }, { id: 'working', provider: 'mistral', enabled: true }];
@@ -211,4 +211,22 @@ test('member catalog enforces the allow-list by model id suffix', () => {
   );
   assert.deepEqual(memberCatalog(catalog, [], ['OPENAI/GPT-5.4']).map((model) => model.id), ['gpt-5.4']);
   assert.deepEqual(memberCatalog(catalog, [], []).map((model) => model.id).sort(), ['gpt-5.4', 'gpt-5.4-mini']);
+});
+
+test('member catalog marks edge-listed shared aliases ready without account records', () => {
+  // Members never load provider accounts, so the readiness the admin view
+  // derives from account health is unavailable. The edge already lists only
+  // the models a member may route, aliases included.
+  const catalog = aggregateModels(
+    [
+      { id: 'bigmama', metadata: { provider: 'openai-compatible', provider_candidates: ['openai-compatible'], account_ids: [], is_alias: true, alias_targets: ['deepseek-v4.1-flash'] } },
+      { id: 'bigmama-cyber', metadata: { provider: 'ai-sdk', provider_candidates: ['ai-sdk'], account_ids: [], is_alias: true, alias_targets: ['deepseek-v4.1-flash'] } },
+    ],
+    [], [], [],
+  );
+  const visible = memberCatalog(catalog, [], ['bigmama', 'bigmama-cyber']);
+  assert.deepEqual(visible.map((model) => model.id).sort(), ['bigmama', 'bigmama-cyber']);
+  assert.equal(visible.every((model) => model.routes.every((route) => route.ready)), true);
+  const readyOnly = filterCatalog(visible, { query: '', source: 'all', provider: 'all', readyOnly: true, sort: 'ready' });
+  assert.deepEqual(readyOnly.map((model) => model.id).sort(), ['bigmama', 'bigmama-cyber']);
 });
