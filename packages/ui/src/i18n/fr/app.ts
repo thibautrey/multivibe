@@ -132,6 +132,11 @@ const catalog: Record<string, string> = {
   "View my team": "Voir mon équipe",
   "Team billing": "Facturation de l’équipe",
   "Retry connection": "Réessayer la connexion",
+  "A passkey already exists for this account on this device. Remove it in your password manager, then try again.": "Une clé d’accès existe déjà pour ce compte sur cet appareil. Supprimez-la dans votre gestionnaire de mots de passe, puis réessayez.",
+  "This address cannot create a passkey. Open the dashboard on its public HTTPS address.": "Cette adresse ne permet pas de créer une clé d’accès. Ouvrez le tableau de bord sur son adresse HTTPS publique.",
+  "This device or browser does not support passkeys.": "Cet appareil ou ce navigateur ne prend pas en charge les clés d’accès.",
+  "The passkey request expired. Try again.": "La demande de clé d’accès a expiré. Réessayez.",
+  "This account already has the maximum number of passkeys.": "Ce compte possède déjà le nombre maximal de clés d’accès.",
 };
 
 export default catalog;

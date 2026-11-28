@@ -19,7 +19,7 @@ import type { User, UserPasskey } from "./types.js";
  * base64url public key plus the signature counter.
  */
 
-const CHALLENGE_TTL_MS = 5 * 60 * 1000;
+const CHALLENGE_TTL_MS = 10 * 60 * 1000;
 const MAX_PENDING_CHALLENGES = 500;
 
 type ChallengeKind = "registration" | "authentication";
@@ -76,15 +76,20 @@ function firstHeader(value: string | string[] | undefined): string | undefined {
 }
 
 /**
- * WebAuthn binds a credential to one RP ID and origin. Behind a proxy the
- * forwarded headers are the public identity; an operator can pin both with
- * `MULTIVIBE_WEBAUTHN_RP_ID` and `MULTIVIBE_PUBLIC_ORIGIN`.
+ * WebAuthn binds a credential to one RP ID and origin. The browser's `Origin`
+ * header is the page actually asking for the ceremony, so it wins over a pinned
+ * origin: an instance reachable on more than one HTTPS name must use the name
+ * in the address bar, otherwise the browser rejects the options with
+ * `SecurityError`. A pinned RP ID still overrides the hostname, and without a
+ * browser origin the configured public origin (or forwarded headers) is used.
  */
 export function relyingParty(req: Request): { rpID: string; origin: string } {
   const pinnedOrigin = process.env.MULTIVIBE_PUBLIC_ORIGIN?.trim();
   const pinnedRpID = process.env.MULTIVIBE_WEBAUTHN_RP_ID?.trim();
-  if (pinnedOrigin) {
-    const url = new URL(pinnedOrigin);
+  const requestOrigin = browserOrigin(req);
+  const origin = requestOrigin ?? pinnedOrigin;
+  if (origin) {
+    const url = new URL(origin);
     return { rpID: pinnedRpID || url.hostname, origin: url.origin };
   }
   const proto =
@@ -93,8 +98,21 @@ export function relyingParty(req: Request): { rpID: string; origin: string } {
     firstHeader(req.headers["x-forwarded-host"]) ??
     firstHeader(req.headers.host) ??
     "localhost";
-  const origin = `${proto}://${host}`;
-  return { rpID: pinnedRpID || new URL(origin).hostname, origin };
+  const derived = `${proto}://${host}`;
+  return { rpID: pinnedRpID || new URL(derived).hostname, origin: derived };
+}
+
+function browserOrigin(req: Request): string | undefined {
+  const raw = firstHeader(req.headers.origin);
+  if (!raw || raw === "null") return undefined;
+  try {
+    const url = new URL(raw);
+    if (url.protocol !== "https:" && url.protocol !== "http:") return undefined;
+    if (url.username || url.password) return undefined;
+    return url.origin;
+  } catch {
+    return undefined;
+  }
 }
 
 function transports(passkey: UserPasskey): string[] | undefined {
@@ -146,7 +164,23 @@ export async function finishRegistration(
       expectedRPID: rpID,
       requireUserVerification: false,
     });
-  } catch {
+  } catch (error) {
+    // The browser only sees a generic failure; this line is the only place
+    // that knows whether the origin, RP ID or challenge is the mismatch.
+    let clientOrigin: string | undefined;
+    try {
+      const clientData = Buffer.from(
+        response?.response?.clientDataJSON ?? "",
+        "base64url",
+      ).toString("utf8");
+      const parsed = JSON.parse(clientData) as { origin?: unknown };
+      if (typeof parsed.origin === "string") clientOrigin = parsed.origin;
+    } catch {
+      // A malformed clientDataJSON is itself the failure.
+    }
+    console.warn(
+      `passkey registration verification failed: rpID=${rpID} origin=${origin} clientOrigin=${clientOrigin ?? "unreadable"} reason=${error instanceof Error ? error.message : String(error)}`,
+    );
     throw new PasskeyError(400, "registration_failed");
   }
   if (!verified.verified || !verified.registrationInfo) {

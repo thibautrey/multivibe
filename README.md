@@ -193,9 +193,11 @@ Passkeys are optional. After signing in, open the account menu at the bottom of
 the sidebar and choose **Account settings**; **Add passkey** there registers a
 credential for the current account, and the login page can then sign in without
 a password. The same page changes the display name, the email address used to
-sign in, and the password. WebAuthn binds a credential to the dashboard
-hostname, so behind a proxy set `MULTIVIBE_PUBLIC_ORIGIN` (and, when the RP ID
-differs from that hostname, `MULTIVIBE_WEBAUTHN_RP_ID`) to the public origin.
+sign in, and the password. WebAuthn binds a credential to the page's origin.
+The server follows the browser origin automatically, so an alternate HTTPS name
+works; behind a proxy set `MULTIVIBE_PUBLIC_ORIGIN` as the fallback, and
+`MULTIVIBE_WEBAUTHN_RP_ID` only when the RP ID must differ from that hostname
+(for example to share a passkey across subdomains).
 
 Transactional account emails (low balance, successful top-up and spend limit)
 are opt-in over SMTP. Set `MULTIVIBE_SMTP_ENABLED=true` plus `SMTP_HOST`, and

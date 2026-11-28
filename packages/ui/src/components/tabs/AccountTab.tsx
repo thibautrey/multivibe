@@ -230,10 +230,26 @@ export function AccountTab({
       if (result?.user) onUser(result.user as DashboardUser);
       setPasskeyStatus(t("Passkey added."));
     } catch (error: any) {
+      const code = errorCode(error);
+      console.warn("passkey registration failed", {
+        name: error?.name,
+        message: error?.message,
+        code,
+      });
       setPasskeyStatus(
-        error?.name === "NotAllowedError"
+        error?.name === "NotAllowedError" || error?.name === "AbortError"
           ? t("Passkey registration was cancelled.")
-          : t("Passkey registration failed."),
+          : error?.name === "InvalidStateError"
+            ? t("A passkey already exists for this account on this device. Remove it in your password manager, then try again.")
+            : error?.name === "SecurityError"
+              ? t("This address cannot create a passkey. Open the dashboard on its public HTTPS address.")
+              : error?.name === "NotSupportedError"
+                ? t("This device or browser does not support passkeys.")
+                : code === "challenge_expired"
+                  ? t("The passkey request expired. Try again.")
+                  : code === "too_many_passkeys"
+                    ? t("This account already has the maximum number of passkeys.")
+                    : t("Passkey registration failed."),
       );
     } finally {
       setPasskeyBusy(false);
