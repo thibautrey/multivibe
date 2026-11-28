@@ -44,6 +44,12 @@ export type BrokerOptions = {
   livemode: boolean;
   encryptionKey?: string;
   commissionBps?: number;
+  /**
+   * Self-serve enrollment: claim the ticket as soon as it is created so the
+   * instance can finish in a single click. The operator token still guards
+   * every other operator route.
+   */
+  autoApproveEnrollment?: boolean;
   now?: () => number;
 };
 
@@ -52,6 +58,16 @@ export type EnrollmentTicket = {
   deviceCode: string;
   verificationUrl: string;
   expiresAt: number;
+  /** True when the broker already claimed the ticket on creation. */
+  autoApproved?: boolean;
+};
+
+/** Optional instance profile supplied with a self-serve enrollment. */
+export type EnrollmentProfile = {
+  name?: string;
+  email?: string;
+  country?: string;
+  currency?: string;
 };
 
 export type ConnectStatus = {
@@ -140,6 +156,7 @@ export class MarketplaceBroker {
   private readonly livemode: boolean;
   private readonly encryptionKey?: string;
   private readonly defaultCommissionBps: number;
+  private readonly autoApproveEnrollment: boolean;
   private readonly now: () => number;
 
   constructor(options: BrokerOptions) {
@@ -149,12 +166,13 @@ export class MarketplaceBroker {
     this.livemode = options.livemode;
     this.encryptionKey = options.encryptionKey;
     this.defaultCommissionBps = options.commissionBps ?? DEFAULT_COMMISSION_BPS;
+    this.autoApproveEnrollment = options.autoApproveEnrollment === true;
     this.now = options.now ?? Date.now;
   }
 
   // --- Enrollment ----------------------------------------------------------
 
-  async startEnrollment(): Promise<EnrollmentTicket> {
+  async startEnrollment(profile: EnrollmentProfile = {}): Promise<EnrollmentTicket> {
     const now = this.now();
     const code = enrollmentCode();
     const deviceCode = randomToken(32);
@@ -167,18 +185,26 @@ export class MarketplaceBroker {
       createdAt: now,
     };
     await this.store.createEnrollment(enrollment);
-    return {
+    const ticket: EnrollmentTicket = {
       code,
       deviceCode,
       verificationUrl: `${this.publicUrl}/enroll?code=${encodeURIComponent(code)}`,
       expiresAt: enrollment.expiresAt,
     };
+    if (this.autoApproveEnrollment) {
+      // The instance is the merchant of record and Stripe KYC gates payouts,
+      // so joining is self-serve. Operators that need a manual gate set
+      // MARKETPLACE_AUTO_APPROVE=false and keep the /enroll page.
+      await this.claimEnrollment(code, profile);
+      ticket.autoApproved = true;
+    }
+    return ticket;
   }
 
   /** Operator action from the browser page. */
   async claimEnrollment(
     code: string,
-    input: { name: string; email?: string; country?: string; currency?: string },
+    input: EnrollmentProfile,
   ): Promise<{ instanceId: string; name: string; status: string }> {
     const now = this.now();
     const enrollment = this.store.findEnrollmentByCode(code.trim().toUpperCase());

@@ -92,9 +92,13 @@ test("Stripe onboarding returns to the instance and stores the account", async (
     assert.equal((await harness.service.settings()).connect?.status ?? "not_connected", "not_connected");
     const onboarding = await harness.service.connectOnboarding({
       email: "admin@example.com",
-      origin: "http://instance.test",
+      origin: "https://instance.test",
     });
     assert.equal(onboarding.url, "https://connect.stripe.test/onboard");
+    assert.equal(
+      harness.broker.onboarding.at(-1)?.returnUrl,
+      "https://instance.test/?tab=payments&connect=return",
+    );
     const settings = await harness.service.settings();
     assert.equal(settings.connect?.status, "pending");
     assert.equal(settings.connect?.accountId, "acct_test");
@@ -104,6 +108,22 @@ test("Stripe onboarding returns to the instance and stores the account", async (
     assert.equal(live.status, "active");
     assert.equal(live.chargesEnabled, true);
     assert.equal((await harness.service.settings()).connect?.chargesEnabled, true);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("onboarding still runs when the visible origin is plain HTTP", async () => {
+  const harness = await setup();
+  try {
+    // Stripe rejects an http:// return URL in live mode. A proxy that hides the
+    // public scheme must not turn onboarding into a 502: drop the redirect.
+    const onboarding = await harness.service.connectOnboarding({
+      origin: "http://instance.test",
+    });
+    assert.equal(onboarding.url, "https://connect.stripe.test/onboard");
+    assert.equal(harness.broker.onboarding.at(-1)?.returnUrl, undefined);
+    assert.equal(harness.broker.onboarding.at(-1)?.refreshUrl, undefined);
   } finally {
     await harness.cleanup();
   }

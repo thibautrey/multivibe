@@ -322,6 +322,12 @@ function ModelAccessPicker({
 export function UsersTab({ api, readOnly = false }: Props) {
   const tr = useT();
   const [users, setUsers] = useState<DashboardUser[]>([]);
+  const [tokenLogin, setTokenLogin] = useState<{
+    enabled: boolean;
+    mode: "auto" | "enabled" | "disabled";
+    reason: "explicit_enabled" | "explicit_disabled" | "no_admin_account" | "admin_account";
+  } | null>(null);
+  const [tokenMode, setTokenMode] = useState<"auto" | "enabled" | "disabled">("auto");
   const [catalog, setCatalog] = useState<ExposedModel[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -360,6 +366,10 @@ export function UsersTab({ api, readOnly = false }: Props) {
     try {
       const result = await api("users");
       setUsers(Array.isArray(result?.users) ? result.users : []);
+      if (result?.adminTokenLogin) {
+        setTokenLogin(result.adminTokenLogin);
+        setTokenMode(result.adminTokenLogin.mode);
+      }
       setError("");
     } catch (err) {
       setError(errorMessage(err));
@@ -500,6 +510,18 @@ export function UsersTab({ api, readOnly = false }: Props) {
       });
       setEditPassword("");
       setNotice(tr("User updated."));
+      await refresh();
+    });
+  };
+
+  const saveTokenLogin = (mode: "auto" | "enabled" | "disabled") => {
+    setTokenMode(mode);
+    void run(async () => {
+      await api("settings", {
+        method: "PATCH",
+        body: JSON.stringify({ adminTokenLogin: mode }),
+      });
+      setNotice(tr("Admin token sign-in updated."));
       await refresh();
     });
   };
@@ -758,6 +780,50 @@ export function UsersTab({ api, readOnly = false }: Props) {
               </tbody>
             </table>
           </div>
+        )}
+      </section>
+
+      <section className="panel" aria-label={tr("Admin token sign-in")}>
+        <div className="section-split-header">
+          <div>
+            <h2>{tr("Admin token sign-in")}</h2>
+            <p className="muted">
+              {tr("The legacy ADMIN_TOKEN form is a fallback for the first setup. Automatic mode retires it as soon as an administrator account can sign in.")}
+            </p>
+          </div>
+          {tokenLogin && (
+            <span className={`badge ${tokenLogin.enabled ? "badge-live" : ""}`}>
+              {tokenLogin.enabled ? tr("Token sign-in active") : tr("Token sign-in retired")}
+            </span>
+          )}
+        </div>
+        <div className="form-grid">
+          <label className="control-field">
+            <span className="control-label">{tr("Policy")}</span>
+            <select
+              value={tokenMode}
+              disabled={readOnly || busy || !tokenLogin}
+              onChange={(event) =>
+                saveTokenLogin(event.target.value as "auto" | "enabled" | "disabled")
+              }
+            >
+              <option value="auto">{tr("Automatic")}</option>
+              <option value="enabled">{tr("Always enabled")}</option>
+              <option value="disabled">{tr("Disabled")}</option>
+            </select>
+          </label>
+        </div>
+        {tokenLogin && (
+          <p className="field-help">
+            {tokenLogin.reason === "admin_account"
+              ? tr("Retired: an active administrator can sign in with a password or passkey.")
+              : tokenLogin.reason === "no_admin_account"
+                ? tr("Active: no administrator account can sign in yet, so it stays available until one can.")
+                : tokenLogin.reason === "explicit_enabled"
+                  ? tr("Forced on. Choose Automatic to retire it once an admin account exists.")
+                  : tr("Disabled by policy. Server integrations that send the x-admin-token header are unaffected.")}{" "}
+            {tr("MULTIVIBE_ADMIN_TOKEN_LOGIN overrides this setting.")}
+          </p>
         )}
       </section>
 

@@ -45,6 +45,9 @@ const broker = new MarketplaceBroker({
   livemode: LIVEMODE,
   encryptionKey: ENCRYPTION_KEY,
   commissionBps: Number.isInteger(COMMISSION_BPS) ? COMMISSION_BPS : 500,
+  // Self-serve joining: one click from the instance admin. Set
+  // MARKETPLACE_AUTO_APPROVE=false to require the operator token on /enroll.
+  autoApproveEnrollment: (process.env.MARKETPLACE_AUTO_APPROVE ?? "true") !== "false",
 });
 
 const app = createMarketplaceApp({

@@ -87,6 +87,13 @@ test("demo member policies stay private while shared aliases remain models", () 
   assert.ok(!hostModels.includes("sam-fast"), "a member policy is not a host model");
 });
 
+test("demo member accounts stay owner-scoped so the overview is not the host pool", () => {
+  const member = createDemoApi(now, "member");
+  const memberAccounts = (member("GET", "/admin/accounts").body as any).accounts;
+  assert.equal(memberAccounts.length, 0, "the host provider pool stays hidden from members");
+  assert.ok((read("/admin/accounts").accounts as any[]).length > 0, "the host still sees its pool");
+});
+
 test("demo member purchase history exposes the Stripe-hosted invoice only to members", () => {
   const member = createDemoApi(now, "member");
   const history = member("GET", "/admin/billing/history");
@@ -97,6 +104,18 @@ test("demo member purchase history exposes the Stripe-hosted invoice only to mem
   assert.match(payments[0].invoicePdf, /\.pdf$/);
   assert.equal((member("GET", "/admin/billing").body as any).payments[0].invoiceUrl, payments[0].invoiceUrl);
   assert.equal(createDemoApi(now, "personal")("GET", "/admin/billing/history").status, 403);
+});
+
+test("demo email delivery is admin-only, masked and read-only", () => {
+  const notifications = read("/admin/notifications").notifications;
+  assert.equal(notifications.provider, "smtp");
+  assert.equal(notifications.gmail.hasClientSecret, true);
+  assert.equal(notifications.gmail.hasRefreshToken, false);
+  assert.equal("clientSecret" in notifications.gmail, false);
+  assert.match(notifications.redirectUri, /\/admin\/notifications\/google\/callback$/);
+  assert.equal(notifications.effective.ready, false);
+  assert.equal(createDemoApi(now, "member")("GET", "/admin/notifications").status, 403);
+  assert.equal(api("PUT", "/admin/notifications").status, 403);
 });
 
 test("demo users surface exposes roles and denies member administration", () => {

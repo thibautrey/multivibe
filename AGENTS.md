@@ -89,7 +89,7 @@ git grep -nE '/(Users|home)/[A-Za-z0-9._-]+|@gmail\.com|@proton\.me' \
   | grep -vE '/(Users/(provider|test|demo|example)|home/(provider|client|runner|example))'
 
 # Internal machine names.
-git grep -niE 'codex-unraid|\bTower\b' -- ':!DEPLOY.local.md'
+git grep -niE 'codex-unraid|\bTower\b' -- ':!DEPLOY.local.md' ':!AGENTS.md'
 
 # Maintainer-centric wording.
 git grep -niE '\bour (machines?|infrastructure|servers?|nas)\b|notre infra' \

@@ -5375,6 +5375,9 @@ body:has(> .modal-backdrop) {
   .overview-next-step {
     align-items: stretch;
     flex-direction: column;
+    /* A wrapping column turns the card into side-by-side columns and pushes
+       the action outside the panel; keep the stacked layout on one axis. */
+    flex-wrap: nowrap;
     gap: 20px;
     padding: 23px;
   }

@@ -307,7 +307,15 @@ export type ModelBillingRate = {
   };
 };
 
+/**
+ * Legacy admin-token browser sign-in. `auto` retires it as soon as an
+ * administrator account can sign in; the other values force it on or off.
+ */
+export type AdminTokenLoginMode = "auto" | "enabled" | "disabled";
+
 export type StoreSettings = {
+  /** Legacy admin-token sign-in policy; absent means `auto`. */
+  adminTokenLogin?: AdminTokenLoginMode;
   /** Billed model rates override the upstream estimate for usage and dashboards. */
   modelBilling?: Record<string, ModelBillingRate>;
   /** Optional weekly off-peak calendar, evaluated in its own timezone. */

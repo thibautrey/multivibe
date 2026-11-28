@@ -124,7 +124,12 @@ pub(super) fn path_requires_session(path: &str) -> bool {
     }
     !matches!(
         path,
-        "/admin/session" | "/admin/cloud/oauth/callback" | "/admin/codex-sessions"
+        "/admin/session"
+            | "/admin/cloud/oauth/callback"
+            // Google's redirect cannot carry the Strict dashboard cookie; the
+            // single-use `state` stored with the pending flow authenticates it.
+            | "/admin/notifications/google/callback"
+            | "/admin/codex-sessions"
     )
 }
 
@@ -185,11 +190,96 @@ pub(super) async fn health(State(state): State<EdgeState>) -> Response {
     )
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AdminTokenLoginMode {
+    Auto,
+    Enabled,
+    Disabled,
+}
+
+impl AdminTokenLoginMode {
+    fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "enabled" => Some(Self::Enabled),
+            "disabled" => Some(Self::Disabled),
+            _ => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Enabled => "enabled",
+            Self::Disabled => "disabled",
+        }
+    }
+}
+
+/// The environment wins over the store so an operator can always recover a
+/// locked-out instance without editing files.
+fn admin_token_login_mode(settings: Option<&crate::StoreSettings>) -> AdminTokenLoginMode {
+    let from_env = std::env::var("MULTIVIBE_ADMIN_TOKEN_LOGIN")
+        .ok()
+        .and_then(|value| AdminTokenLoginMode::parse(&value));
+    from_env
+        .or_else(|| {
+            settings
+                .and_then(|settings| settings.admin_token_login.as_deref())
+                .and_then(AdminTokenLoginMode::parse)
+        })
+        .unwrap_or(AdminTokenLoginMode::Auto)
+}
+
+/// The `users` array is opaque JSON owned by the control plane, so the edge
+/// only inspects the fields that prove an admin can sign in without the token.
+fn user_can_sign_in(user: &Value) -> bool {
+    user.get("role").and_then(Value::as_str) == Some("admin")
+        && user
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("active")
+            == "active"
+        && (user.get("password").is_some_and(|value| !value.is_null())
+            || user
+                .get("passkeys")
+                .and_then(Value::as_array)
+                .is_some_and(|passkeys| !passkeys.is_empty()))
+}
+
+fn has_usable_admin_account(store: &crate::StoreFile) -> bool {
+    store.users.iter().any(user_can_sign_in)
+}
+
+/// Resolve the legacy token policy. A store read failure keeps the token
+/// available: password sign-in needs the same store, so failing closed here
+/// would lock the operator out of a temporarily unreadable instance.
+async fn admin_token_login_state(state: &EdgeState) -> (bool, AdminTokenLoginMode, &'static str) {
+    let store = state.store.snapshot().await.ok();
+    let mode = admin_token_login_mode(store.as_ref().map(|store| &store.settings));
+    match mode {
+        AdminTokenLoginMode::Enabled => (true, mode, "explicit_enabled"),
+        AdminTokenLoginMode::Disabled => (false, mode, "explicit_disabled"),
+        AdminTokenLoginMode::Auto => match store {
+            Some(store) if has_usable_admin_account(&store) => (false, mode, "admin_account"),
+            _ => (true, mode, "no_admin_account"),
+        },
+    }
+}
+
 pub(super) async fn session_status(State(state): State<EdgeState>, headers: HeaderMap) -> Response {
     let authenticated = state.config.admin_token.is_empty() || has_session(&headers, &state.config);
+    let (token_login, mode, reason) = admin_token_login_state(&state).await;
     with_no_store(json_response(
         StatusCode::OK,
-        json!({"authenticated": authenticated}),
+        json!({
+            "authenticated": authenticated,
+            "tokenLogin": {
+                "enabled": token_login,
+                "mode": mode.as_str(),
+                "reason": reason,
+            },
+        }),
     ))
 }
 
@@ -246,6 +336,20 @@ pub(super) async fn session_create(State(state): State<EdgeState>, req: Request<
         return with_no_store(json_response(
             StatusCode::OK,
             json!({"authenticated": true}),
+        ));
+    }
+    // Retired once a dashboard admin can sign in on its own. The token still
+    // authenticates native tooling through `x-admin-token`; only the browser
+    // session minted here is refused.
+    let (token_login, mode, reason) = admin_token_login_state(&state).await;
+    if !token_login {
+        return with_no_store(json_response(
+            StatusCode::FORBIDDEN,
+            json!({
+                "error": "token_login_disabled",
+                "mode": mode.as_str(),
+                "reason": reason,
+            }),
         ));
     }
     let token = payload

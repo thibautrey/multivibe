@@ -148,13 +148,25 @@ export function PaymentsPanel({ api }: Props) {
       setNotice(
         returned === "refresh"
           ? tr("The Stripe onboarding link expired. Start a new one from Connect Stripe.")
-          : tr("Stripe onboarding finished. Refresh the status to see the new capabilities."),
+          : tr("Stripe onboarding finished. Payout capabilities are updating."),
       );
       const url = new URL(window.location.href);
       url.searchParams.delete("connect");
       window.history.replaceState({}, "", url.toString());
     }
     void load();
+    if (returned === "return") {
+      // Coming back from Stripe: pull the fresh capabilities so the admin does
+      // not have to press "refresh" right after finishing the hosted flow.
+      void (async () => {
+        try {
+          await api("payments/connect?refresh=1");
+        } catch {
+          // The manual refresh button stays available if Stripe is unreachable.
+        }
+        await load();
+      })();
+    }
     // `load` only depends on the stable api function.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -188,14 +200,46 @@ export function PaymentsPanel({ api }: Props) {
     );
   };
 
+  /**
+   * One click: once the broker accepted the instance, go straight to Stripe's
+   * hosted onboarding instead of asking for a second button press.
+   */
+  const finishEnrollment = async (message: string) => {
+    setEnrollment(null);
+    setNotice(message);
+    await load();
+    try {
+      const result = (await api("payments/connect/onboarding", { method: "POST" })) as {
+        url?: string;
+      };
+      if (result?.url) {
+        window.location.assign(result.url);
+        return;
+      }
+    } catch {
+      // Stripe may still be unconfigured on the broker: keep the instance
+      // connected and let the admin retry from the Connect button.
+    }
+    setNotice(tr("This instance is now connected. Connect Stripe to start charging members."));
+  };
+
   const startEnrollment = () =>
     run("enroll", async () => {
-      const ticket = (await api("payments/enrollment", { method: "POST" })) as {
-        code: string;
-        verificationUrl: string;
-        expiresAt: number;
-      };
-      setEnrollment(ticket);
+      const result = (await api("payments/enrollment", {
+        method: "POST",
+        body: JSON.stringify({ name: window.location.hostname, currency }),
+      })) as
+        | { status: "enrolled"; instanceId: string; name?: string }
+        | { status: "pending"; code: string; verificationUrl: string; expiresAt: number };
+      if (result.status === "enrolled") {
+        await finishEnrollment(tr("This instance is now connected to the marketplace."));
+        return;
+      }
+      setEnrollment({
+        code: result.code,
+        verificationUrl: result.verificationUrl,
+        expiresAt: result.expiresAt,
+      });
       setNotice(tr("Approve this instance in the marketplace, then check the enrollment."));
     });
 
@@ -203,12 +247,11 @@ export function PaymentsPanel({ api }: Props) {
     run("poll", async () => {
       const result = (await api("payments/enrollment")) as { status: string };
       if (result.status === "enrolled") {
-        setEnrollment(null);
-        setNotice(tr("This instance is now connected to the marketplace."));
+        await finishEnrollment(tr("This instance is now connected to the marketplace."));
       } else {
         setNotice(tr("The marketplace has not approved this instance yet."));
+        await load();
       }
-      await load();
     });
 
   const connectStripe = () =>
@@ -357,17 +400,14 @@ export function PaymentsPanel({ api }: Props) {
 
         {!enrolled ? (
           <div className="compact-empty-state">
-            <strong>{tr("This instance is not enrolled")}</strong>
+            <strong>{tr("Activate the marketplace")}</strong>
             <span>
-              {tr("Create a marketplace ticket, approve it on the marketplace site, then come back to finish the connection.")}
+              {tr("One click joins this instance to the MultiVibe marketplace. You then connect your own Stripe account to get paid.")}
             </span>
             <p className="field-help">
-              {tr("The enrollment link opens the marketplace's /enroll page, which asks for its operator token: the MARKETPLACE_OPERATOR_TOKEN value in services/marketplace/.env on the host that runs the marketplace. It is not an instance admin token.")}
-            </p>
-            <p className="field-help">
-              <a href={OPERATOR_TOKEN_DOC_URL} target="_blank" rel="noreferrer">
-                {tr("Where do I find it? ↗")}
-              </a>
+              {tr("Billing stays off until Stripe is connected. The marketplace keeps {rate} commission per payment.", {
+                rate: `${((settings?.commissionBps ?? 500) / 100).toFixed(2)}%`,
+              })}
             </p>
             {enrollment ? (
               <div className="tab-stack">
@@ -379,13 +419,21 @@ export function PaymentsPanel({ api }: Props) {
                     {tr("Open the marketplace to approve this instance")}
                   </a>
                 </p>
+                <p className="field-help">
+                  {tr("This marketplace requires operator approval. The page asks for its operator token: the MARKETPLACE_OPERATOR_TOKEN value in services/marketplace/.env on the host that runs the marketplace. It is not an instance admin token.")}
+                </p>
+                <p className="field-help">
+                  <a href={OPERATOR_TOKEN_DOC_URL} target="_blank" rel="noreferrer">
+                    {tr("Where do I find it? ↗")}
+                  </a>
+                </p>
                 <button className="btn" type="button" disabled={Boolean(busy)} onClick={() => void pollEnrollment()}>
                   {busy === "poll" ? tr("Checking…") : tr("Check enrollment")}
                 </button>
               </div>
             ) : (
               <button className="btn" type="button" disabled={Boolean(busy)} onClick={() => void startEnrollment()}>
-                {busy === "enroll" ? tr("Starting…") : tr("Enroll this instance")}
+                {busy === "enroll" ? tr("Connecting…") : tr("Activate the marketplace")}
               </button>
             )}
           </div>

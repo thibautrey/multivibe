@@ -1,0 +1,111 @@
+import {
+  hasCompleteSmtpConfig,
+  smtpConfigFromEnv,
+  type SmtpConfig,
+} from "./config.js";
+import {
+  readNotificationCredentials,
+  type NotificationCredentials,
+} from "./credentials.js";
+
+/**
+ * Effective mail configuration.
+ *
+ * SMTP comes from the environment; Google Workspace comes from the 0600
+ * credentials file written by the dashboard. The file wins when it names a
+ * provider, so an admin can switch delivery without restarting the container.
+ */
+export type SmtpMailConfig = SmtpConfig & { kind?: "smtp" };
+
+export type GmailMailConfig = {
+  kind: "gmail";
+  enabled: boolean;
+  from: string;
+  replyTo?: string;
+  appUrl: string;
+  clientId: string;
+  clientSecret: string;
+  refreshToken: string;
+  account?: string;
+};
+
+export type MailConfig = SmtpMailConfig | GmailMailConfig;
+
+export function mailConfigKind(config: MailConfig): "smtp" | "gmail" {
+  return config.kind === "gmail" ? "gmail" : "smtp";
+}
+
+export function hasCompleteMailConfig(config: MailConfig): boolean {
+  if (config.kind === "gmail") {
+    return Boolean(
+      config.clientId && config.clientSecret && config.refreshToken && config.from,
+    );
+  }
+  return hasCompleteSmtpConfig(config);
+}
+
+/**
+ * The dashboard decides the provider and the sender. Enablement stays in the
+ * file: turning notifications off must survive a restart, and it must be able
+ * to override an SMTP relay configured for another purpose.
+ */
+export function mailConfigFromCredentials(
+  credentials: NotificationCredentials,
+  env: SmtpConfig,
+  appUrl: string,
+): MailConfig {
+  if (!credentials.enabled) {
+    return { ...env, kind: "smtp", enabled: false, appUrl };
+  }
+  if (credentials.provider !== "gmail") {
+    // The file is the switch: an admin can turn SMTP delivery on or off from
+    // the dashboard without editing the container environment.
+    return { ...env, kind: "smtp", appUrl, enabled: credentials.enabled };
+  }
+  const gmail = credentials.gmail ?? {};
+  const account = gmail.account;
+  const from = credentials.from || (account ? `MultiVibe <${account}>` : "");
+  return {
+    kind: "gmail",
+    enabled: true,
+    from,
+    ...(credentials.replyTo ? { replyTo: credentials.replyTo } : {}),
+    appUrl,
+    clientId: gmail.clientId ?? "",
+    clientSecret: gmail.clientSecret ?? "",
+    refreshToken: gmail.refreshToken ?? "",
+    ...(account ? { account } : {}),
+  };
+}
+
+export async function resolveMailConfig(input: {
+  credentialsPath: string;
+  appUrl?: string;
+  /** Injectable for tests; production reads `process.env`. */
+  env?: SmtpConfig;
+}): Promise<MailConfig> {
+  const env = input.env ?? smtpConfigFromEnv();
+  const appUrl = input.appUrl ?? env.appUrl;
+  let credentials: NotificationCredentials | null = null;
+  try {
+    credentials = await readNotificationCredentials(input.credentialsPath);
+  } catch {
+    // A corrupt file must not break account emails: fall back to SMTP.
+    credentials = null;
+  }
+  if (!credentials) return { ...env, kind: "smtp", appUrl };
+  return mailConfigFromCredentials(credentials, env, appUrl);
+}
+
+/** Remove every identifier and secret the current provider knows about. */
+export function redactMailSecrets(text: string, config: MailConfig): string {
+  const secrets =
+    config.kind === "gmail"
+      ? [config.clientSecret, config.refreshToken, config.clientId]
+      : [config.password, config.user];
+  let redacted = text;
+  for (const secret of secrets) {
+    if (secret) redacted = redacted.split(secret).join("[redacted]");
+  }
+  return redacted;
+}

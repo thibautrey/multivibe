@@ -372,9 +372,10 @@ export const MARKETPLACE_REQUEST_TIMEOUT_MS = Math.max(
 
 // --- Transactional email (SMTP) --------------------------------------------
 /**
- * Account emails are opt-in and configured only through the environment.
- * Missing settings keep the notifier a silent no-op, so a billing hook can
- * call it without guarding every configuration combination.
+ * Account emails are opt-in. SMTP comes from the environment; a Google
+ * Workspace / Gmail mailbox can alternatively be connected from the dashboard,
+ * which stores its OAuth client and refresh token in a 0600 file outside
+ * `accounts.json`.
  */
 export const MULTIVIBE_SMTP_ENABLED =
   (process.env.MULTIVIBE_SMTP_ENABLED ?? "").trim().toLowerCase() === "true";
@@ -392,3 +393,17 @@ export const SMTP_PASSWORD = process.env.SMTP_PASSWORD || undefined;
 export const SMTP_FROM =
   process.env.SMTP_FROM?.trim() || "MultiVibe <no-reply@multivibe.cloud>";
 export const SMTP_REPLY_TO = process.env.SMTP_REPLY_TO?.trim() || undefined;
+/**
+ * Dashboard-chosen email settings (provider, sender, Google OAuth client and
+ * refresh token). Kept outside `accounts.json` in a 0600 file: the store is
+ * exported to admins, these values must never appear in a dump or a log.
+ */
+export const NOTIFICATION_CREDENTIALS_PATH =
+  process.env.NOTIFICATION_CREDENTIALS_PATH ??
+  path.resolve(path.dirname(STORE_PATH), "notification-credentials.json");
+/**
+ * Exact public dashboard URL used to build the Google OAuth redirect URI. Must
+ * match what is registered in Google Cloud, which rejects loopback unless the
+ * client is a Desktop type; set it when the dashboard is proxied.
+ */
+export const PUBLIC_DASHBOARD_URL = process.env.MULTIVIBE_PUBLIC_URL?.trim().replace(/\/+$/, "") || undefined;

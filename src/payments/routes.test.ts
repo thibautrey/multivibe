@@ -37,7 +37,7 @@ type Harness = {
   close: () => Promise<void>;
 };
 
-async function start(): Promise<Harness> {
+async function start(options: { publicBaseUrl?: string } = {}): Promise<Harness> {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "multivibe-payments-routes-"));
   const store = new AccountStore(path.join(dir, "accounts.json"));
   await store.init();
@@ -68,7 +68,11 @@ async function start(): Promise<Harness> {
   });
   app.use(
     "/admin/payments",
-    createAdminPaymentsRouter({ store, payments: service }),
+    createAdminPaymentsRouter({
+      store,
+      payments: service,
+      ...(options.publicBaseUrl ? { publicBaseUrl: options.publicBaseUrl } : {}),
+    }),
   );
   app.use("/admin/billing", createBillingRouter({ store, payments: service }));
   const server = http.createServer(app);
@@ -151,8 +155,8 @@ test("admin can start and poll an enrollment and read connect status", async () 
     });
     assert.equal(enrollment.status, 201);
     const ticket = (await enrollment.json()) as any;
+    assert.equal(ticket.status, "pending");
     assert.equal(ticket.code, "ABCD-EFGH");
-    assert.equal(ticket.deviceCode, "");
 
     const polled = await fetch(`${harness.baseUrl}/admin/payments/enrollment`, {
       headers: admin(),
@@ -273,6 +277,48 @@ test("admin refunds a payment and the member wallet follows", async () => {
     assert.equal(body.amountCents, 400);
     const user = await harness.store.findUser("usr_1");
     assert.equal(user?.walletUsd, 6);
+  } finally {
+    await harness.close();
+  }
+});
+
+test("onboarding derives an HTTPS return URL from the forwarded protocol", async () => {
+  const harness = await start();
+  try {
+    const response = await fetch(`${harness.baseUrl}/admin/payments/connect/onboarding`, {
+      method: "POST",
+      headers: {
+        ...admin(),
+        "content-type": "application/json",
+        "x-forwarded-proto": "https",
+        host: "instance.test",
+      },
+      body: "{}",
+    });
+    assert.equal(response.status, 200);
+    // The forwarded scheme wins over the loopback `http` Express reports.
+    assert.match(
+      harness.broker.onboarding.at(-1)?.returnUrl ?? "",
+      /^https:\/\/[^/]+\/\?tab=payments&connect=return$/,
+    );
+  } finally {
+    await harness.close();
+  }
+});
+
+test("onboarding prefers the configured public URL over the request host", async () => {
+  const harness = await start({ publicBaseUrl: "https://instance.test/" });
+  try {
+    const response = await fetch(`${harness.baseUrl}/admin/payments/connect/onboarding`, {
+      method: "POST",
+      headers: { ...admin(), "content-type": "application/json" },
+      body: "{}",
+    });
+    assert.equal(response.status, 200);
+    assert.equal(
+      harness.broker.onboarding.at(-1)?.refreshUrl,
+      "https://instance.test/?tab=payments&connect=refresh",
+    );
   } finally {
     await harness.close();
   }

@@ -187,8 +187,14 @@ export class StripeRestClient implements StripeGateway {
     if (options.idempotencyKey) headers["idempotency-key"] = options.idempotencyKey;
     let body: string | undefined;
     if (options.body) {
-      headers["content-type"] = "application/x-www-form-urlencoded";
-      body = formBody(options.body);
+      // Stripe v2 only accepts JSON; v1 keeps the classic form encoding.
+      if (path.startsWith("/v2/")) {
+        headers["content-type"] = "application/json";
+        body = JSON.stringify(options.body);
+      } else {
+        headers["content-type"] = "application/x-www-form-urlencoded";
+        body = formBody(options.body);
+      }
     }
     const response = await this.fetchImpl(`${this.baseUrl}${path}`, {
       method,
@@ -212,32 +218,38 @@ export class StripeRestClient implements StripeGateway {
     input: CreateAccountInput,
     idempotencyKey: string,
   ): Promise<StripeAccount> {
-    const payload = await this.request<Record<string, unknown>>("POST", "/v2/core/accounts", {
-      idempotencyKey,
-      body: {
-        display_name: input.displayName.slice(0, 120),
-        ...(input.email ? { contact_email: input.email } : {}),
-        dashboard: "express",
-        identity: { country: input.country },
-        configuration: {
-          merchant: { capabilities: { card_payments: { requested: true } } },
-        },
-        defaults: {
-          currency: input.currency.toLowerCase(),
-          responsibilities: {
-            fees_collector: "stripe",
-            losses_collector: "stripe",
+    // French platforms must send identity details, display_name and
+    // contact_email through an account token. The broker cannot mint one
+    // server-side in live mode, so it creates the account with the country only
+    // and lets Stripe's hosted onboarding collect the legal entity. The instance
+    // keeps the display name and email on its side.
+    const query = new URLSearchParams();
+    for (const include of ["configuration.merchant", "requirements"]) {
+      query.append("include[]", include);
+    }
+    const payload = await this.request<Record<string, unknown>>(
+      "POST",
+      `/v2/core/accounts?${query.toString()}`,
+      {
+        idempotencyKey,
+        body: {
+          dashboard: "express",
+          identity: { country: input.country },
+          configuration: {
+            merchant: { capabilities: { card_payments: { requested: true } } },
           },
-          locales: ["fr-FR", "en-US"],
+          defaults: {
+            currency: input.currency.toLowerCase(),
+            responsibilities: {
+              fees_collector: "stripe",
+              losses_collector: "stripe",
+            },
+            locales: ["fr-FR", "en-US"],
+          },
+          metadata: { instance_id: input.instanceId, platform: "multivibe" },
         },
-        metadata: { instance_id: input.instanceId, platform: "multivibe" },
-        include: [
-          "configuration.merchant",
-          "identity",
-          "requirements",
-        ],
       },
-    });
+    );
     return normalizeAccount(payload, input.livemode);
   }
 
@@ -254,7 +266,11 @@ export class StripeRestClient implements StripeGateway {
           use_case: {
             type: "account_onboarding",
             account_onboarding: {
-              configurations: ["merchant"],
+              // From API version 2026-09-30 the v2 account link infers the
+              // configurations from the account itself; sending `configurations`
+              // is now an error. Ask for everything eventually due so the admin
+              // does not come back twice.
+              collection_options: { fields: "eventually_due" },
               return_url: input.returnUrl,
               refresh_url: input.refreshUrl,
             },

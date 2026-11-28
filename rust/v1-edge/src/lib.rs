@@ -775,6 +775,11 @@ fn default_share_multiplier() -> f64 {
 #[serde(rename_all = "camelCase")]
 pub struct StoreSettings {
     pub image_request_model_override: Option<String>,
+    /// Legacy admin-token sign-in policy (`auto`/`enabled`/`disabled`). Owned
+    /// by the control plane; round-trip it so an edge rewrite never drops the
+    /// operator's choice.
+    #[serde(default)]
+    pub admin_token_login: Option<String>,
     /// Billed model rates are owned by the control plane; round-trip them so an
     /// edge rewrite never drops the operator's pricing.
     #[serde(default)]
@@ -27141,7 +27146,13 @@ data: {"object":"chat.completion.chunk","choices":[],"usage":{"prompt_tokens":12
             .json()
             .await
             .unwrap();
-        assert_eq!(session, json!({"authenticated": false}));
+        assert_eq!(
+            session,
+            json!({
+                "authenticated": false,
+                "tokenLogin": {"enabled": true, "mode": "auto", "reason": "no_admin_account"},
+            })
+        );
         assert_eq!(client.get(format!("{edge_url}/admin/dashboard/models"))
             .send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
 
@@ -27182,7 +27193,13 @@ data: {"object":"chat.completion.chunk","choices":[],"usage":{"prompt_tokens":12
             .json()
             .await
             .unwrap();
-        assert_eq!(session, json!({"authenticated": true}));
+        assert_eq!(
+            session,
+            json!({
+                "authenticated": true,
+                "tokenLogin": {"enabled": true, "mode": "auto", "reason": "no_admin_account"},
+            })
+        );
         let catalog = client.get(format!("{edge_url}/admin/dashboard/models"))
             .header(header::COOKIE, &cookie).send().await.unwrap();
         assert_eq!(catalog.status(), StatusCode::OK);
@@ -27256,7 +27273,11 @@ data: {"object":"chat.completion.chunk","choices":[],"usage":{"prompt_tokens":12
         assert_eq!(forwarded.status(), StatusCode::OK);
         assert_eq!(forwarded.text().await.unwrap(), "/admin/config");
 
-        for path in ["/admin/cloud/oauth/callback", "/admin/codex-sessions"] {
+        for path in [
+            "/admin/cloud/oauth/callback",
+            "/admin/notifications/google/callback",
+            "/admin/codex-sessions",
+        ] {
             let request = if path.ends_with("codex-sessions") {
                 client.post(format!("{edge_url}{path}"))
             } else {
@@ -27264,7 +27285,7 @@ data: {"object":"chat.completion.chunk","choices":[],"usage":{"prompt_tokens":12
             };
             assert_eq!(request.send().await.unwrap().status(), StatusCode::OK);
         }
-        assert_eq!(control_plane_requests.load(AtomicOrdering::Relaxed), 5);
+        assert_eq!(control_plane_requests.load(AtomicOrdering::Relaxed), 6);
 
         let desktop: Value = client
             .post(format!("{edge_url}/admin/desktop-session"))
@@ -27337,7 +27358,7 @@ data: {"object":"chat.completion.chunk","choices":[],"usage":{"prompt_tokens":12
         assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(limited.headers()[header::CACHE_CONTROL], "no-store");
         assert!(limited.headers().contains_key(header::RETRY_AFTER));
-        assert_eq!(control_plane_requests.load(AtomicOrdering::Relaxed), 5);
+        assert_eq!(control_plane_requests.load(AtomicOrdering::Relaxed), 6);
 
         control_plane_task.abort();
         let _ = control_plane_task.await;
@@ -27351,6 +27372,99 @@ data: {"object":"chat.completion.chunk","choices":[],"usage":{"prompt_tokens":12
             unavailable.json::<Value>().await.unwrap(),
             json!({"ok": false, "error": "control_plane_unavailable"})
         );
+
+        edge_task.abort();
+        let _ = fs::remove_file(store_path).await;
+        let _ = fs::remove_file(jobs_path).await;
+    }
+
+    #[tokio::test]
+    async fn admin_token_login_retires_once_an_admin_account_can_sign_in() {
+        let store_path = temporary_path("admin-token-policy-store");
+        let jobs_path = temporary_path("admin-token-policy-jobs");
+        let store = StoreFile {
+            users: vec![
+                json!({
+                    "id": "admin-account",
+                    "email": "admin@example.test",
+                    "role": "admin",
+                    "status": "active",
+                    "password": {"algo": "scrypt", "salt": "salt", "hash": "hash", "updatedAt": 1},
+                    "quota": {"period": "month"},
+                    "usage": {},
+                    "createdAt": 1,
+                    "updatedAt": 1
+                }),
+                // An invited admin cannot sign in yet and must not retire the
+                // token on its own.
+                json!({
+                    "id": "invited-admin",
+                    "email": "invited@example.test",
+                    "role": "admin",
+                    "status": "active",
+                    "invite": {"tokenHash": "hash", "createdAt": 1, "expiresAt": 9},
+                    "quota": {"period": "month"},
+                    "usage": {},
+                    "createdAt": 1,
+                    "updatedAt": 1
+                }),
+            ],
+            ..Default::default()
+        };
+        fs::write(&store_path, serde_json::to_vec(&store).unwrap())
+            .await
+            .unwrap();
+        let mut config = EdgeConfig::default();
+        config.store_path = store_path.clone();
+        config.jobs_path = jobs_path.clone();
+        config.admin_token = "dashboard-secret".to_owned();
+        let state = EdgeState::new(config).await.unwrap();
+        let (edge_url, edge_task) = start_server(build_router(state)).await;
+        let client = reqwest::Client::new();
+
+        let status: Value = client
+            .get(format!("{edge_url}/admin/session"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(status["authenticated"], json!(false));
+        assert_eq!(status["tokenLogin"]["enabled"], json!(false));
+        assert_eq!(status["tokenLogin"]["mode"], json!("auto"));
+        assert_eq!(status["tokenLogin"]["reason"], json!("admin_account"));
+
+        let denied = client
+            .post(format!("{edge_url}/admin/session"))
+            .json(&json!({"token": "dashboard-secret"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        assert!(denied.headers().get(header::SET_COOKIE).is_none());
+        assert_eq!(
+            denied.json::<Value>().await.unwrap(),
+            json!({
+                "error": "token_login_disabled",
+                "mode": "auto",
+                "reason": "admin_account",
+            })
+        );
+
+        // Native tooling still authenticates with the header; only the browser
+        // session is retired, so the menu bar and updater keep working.
+        let header_config = EdgeConfig {
+            admin_token: "dashboard-secret".to_owned(),
+            ..EdgeConfig::default()
+        };
+        assert!(dashboard::request_is_admin(
+            &HeaderMap::from_iter([(
+                header::HeaderName::from_static("x-admin-token"),
+                header::HeaderValue::from_static("dashboard-secret"),
+            )]),
+            &header_config,
+        ));
 
         edge_task.abort();
         let _ = fs::remove_file(store_path).await;

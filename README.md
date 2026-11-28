@@ -40,7 +40,7 @@
 
 ## ✨ At a glance
 
-| One endpoint | Resilient routing | Ya third-party service |
+| One endpoint | Resilient routing | Your infrastructure |
 | --- | --- | --- |
 | Connect OpenAI-compatible clients, Codex, and Anthropic Messages clients. | Discover models, balance quota headroom, and fail over between accounts. | Self-host the gateway or run the complete Host on supported hardware. |
 | Responses, Chat Completions, SSE, Realtime, and WebSocket support. | Add model aliases, local/cloud policies, budgets, and deferred jobs. | Manage API keys, inspect traces, and track tokens, costs, and latency. |
@@ -85,6 +85,12 @@ Dashboard accounts live in `accounts.json` and sign in with email + password.
 An admin creates users, sets quotas and plans, and can send a one-time invite
 link from the **Users** tab. Members only see their own providers, API keys,
 activity and quota.
+
+The legacy `ADMIN_TOKEN` browser form is a first-run fallback. Once an active
+admin account has a password or a passkey it is retired automatically, so the
+dashboard never keeps a shared secret usable as a login. `MULTIVIBE_ADMIN_TOKEN_LOGIN`
+(`auto`, `enabled`, `disabled`) overrides the policy, and the token header keeps
+authenticating API clients and native tooling.
 
 Billing is pay-as-you-go by default: a per-user USD credit cap plus optional
 token and request caps over a day, month or total period. The admin can also

@@ -16,6 +16,7 @@ import {
   type BrokerEvent,
   type BrokerPayment,
   type CheckoutRequest,
+  type EnrollmentProfile,
 } from "./broker-client.js";
 import {
   deleteCredentials,
@@ -81,6 +82,30 @@ const DEFAULT_PACKS: PaymentPack[] = [];
 function moneyNote(payment: { amountCents: number; currency: string }): string {
   const amount = (payment.amountCents / 100).toFixed(2);
   return `Stripe ${payment.currency} ${amount}`;
+}
+
+/**
+ * Stripe rejects a non-HTTPS return URL in live mode, which used to fail the
+ * whole onboarding when the dashboard sat behind a reverse proxy that hid the
+ * public scheme. Return the origin only when Stripe will accept it: HTTPS
+ * anywhere, plain HTTP for loopback (test mode). Otherwise onboarding still
+ * runs and Stripe shows its own completion page.
+ */
+function stripeRedirectOrigin(origin: string | undefined): string | undefined {
+  const base = origin?.replace(/\/+$/, "");
+  if (!base) return undefined;
+  try {
+    const url = new URL(base);
+    if (url.protocol === "https:") return base;
+    const loopback =
+      url.hostname === "localhost" ||
+      url.hostname === "127.0.0.1" ||
+      url.hostname === "::1" ||
+      url.hostname === "[::1]";
+    return url.protocol === "http:" && loopback ? base : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -191,12 +216,10 @@ export class PaymentsService {
 
   // --- Enrollment ----------------------------------------------------------
 
-  async startEnrollment(): Promise<{
-    code: string;
-    deviceCode: string;
-    verificationUrl: string;
-    expiresAt: number;
-  }> {
+  async startEnrollment(profile: EnrollmentProfile = {}): Promise<
+    | { status: "pending"; code: string; verificationUrl: string; expiresAt: number }
+    | { status: "enrolled"; instanceId: string; name?: string }
+  > {
     const brokerUrl = await this.brokerUrl();
     if (!brokerUrl) {
       throw new PaymentsError(
@@ -206,6 +229,7 @@ export class PaymentsService {
       );
     }
     const ticket = await startBrokerEnrollment(brokerUrl, {
+      profile,
       fetchImpl: this.fetchImpl,
       timeoutMs: this.timeoutMs,
     });
@@ -223,10 +247,27 @@ export class PaymentsService {
       pending,
     };
     await writeCredentials(this.credentialsPath, this.credentials);
+    // A self-serve broker approves on creation: finish immediately instead of
+    // asking the admin to open a second page and poll by hand.
+    if (ticket.autoApproved) {
+      const done = await this.pollEnrollment();
+      if (done.status !== "enrolled" || !done.instanceId) {
+        throw new PaymentsError(
+          409,
+          "enrollment_incomplete",
+          "The marketplace did not approve this instance. Try again.",
+        );
+      }
+      return {
+        status: "enrolled",
+        instanceId: done.instanceId,
+        ...(done.name ? { name: done.name } : {}),
+      };
+    }
     return {
+      status: "pending",
       code: ticket.code,
       // The device code stays server-side: the browser only needs the short code.
-      deviceCode: "",
       verificationUrl: ticket.verificationUrl,
       expiresAt: ticket.expiresAt,
     };
@@ -324,7 +365,7 @@ export class PaymentsService {
     options: { email?: string; origin?: string } = {},
   ): Promise<{ url: string }> {
     const client = await this.client();
-    const base = options.origin?.replace(/\/+$/, "");
+    const base = stripeRedirectOrigin(options.origin);
     const result = await client.connectOnboarding({
       ...(base
         ? {

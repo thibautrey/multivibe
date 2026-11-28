@@ -173,16 +173,20 @@ platform Connect account.
 A classic OAuth flow requires a public HTTPS `redirect_uri`. So we use a
 **device code**:
 
-1. Admin → Settings → Payments → "Connect Stripe".
-2. `POST {broker}/v1/enrollments` → `{ code, verificationUrl, expiresAt }`
-   (short code, 10 minutes, single use).
-3. The UI displays the code and the link. The admin opens it on their phone or
-   another browser, signs in to their marketplace account (email + magic link
-   or passkey, reusing the MultiVibe Cloud identity), enters the code and names
-   the instance.
-4. The instance polls `GET /v1/enrollments/{code}` (or receives an SSE push) and
+1. Admin → Settings → Payments → "Activate the marketplace".
+2. `POST {broker}/v1/enrollments` → `{ code, deviceCode, verificationUrl,
+   expiresAt, autoApproved }` (short code, 10 minutes, single use). The device
+   code stays on the instance; the browser only ever sees the short code.
+3. By default (`MARKETPLACE_AUTO_APPROVE=true`) the broker claims the ticket as
+   soon as it is created: the instance polls once, receives its secret and the
+   admin sees a single "connected" state. This is safe because the instance is
+   the merchant of record and Stripe KYC still gates charges and payouts.
+4. Operators that need a manual gate set `MARKETPLACE_AUTO_APPROVE=false`. The
+   UI then displays the code and link, and the operator opens `verificationUrl`
+   and approves the instance on `/enroll`.
+5. The instance polls `GET /v1/enrollments/{code}` with the device code and
    obtains `{ instanceId, instanceSecret }` exactly once.
-5. The secret is stored on the instance side in a `0600` file (or a dedicated
+6. The secret is stored on the instance side in a `0600` file (or a dedicated
    store field with restrictive permissions); the broker keeps only a hash.
 
 Accepted variant: if the instance already has a MultiVibe Cloud connection, the
@@ -194,12 +198,20 @@ broker can reuse that identity to pre-fill step 3.
   - creates the v2 account if missing, with the §4.1 configuration
     (`dashboard: "express"`, `fees_collector: "stripe"`,
     `losses_collector: "stripe"`, `requirements_collector: "stripe"`,
-    `card_payments` capability), the admin's country, email,
-    `metadata: { instance_id, platform: "multivibe" }`;
+    `card_payments` capability), the admin's country and
+    `metadata: { instance_id, platform: "multivibe" }`. Legal entity, email and
+    display name are left to Stripe's hosted flow: a French platform may only
+    send identity details through an account token, which the broker cannot
+    mint server-side in live mode;
   - creates an `accountLink` `account_onboarding`.
-- `return_url` and `refresh_url` point to pages **of the broker**
-  (`/connect/return?instance=...`), which show "Back to your server" with a deep
-  link. Stripe never sees a local HTTP URL.
+- `return_url` and `refresh_url` point back to the instance dashboard
+  (`/?tab=payments&connect=return` and `&connect=refresh`) whenever the
+  instance can advertise an HTTPS origin. It derives that origin from
+  `MULTIVIBE_PUBLIC_URL` when set, otherwise from the proxy's
+  `x-forwarded-proto` and the request host. When only a plain-HTTP public URL
+  is visible it omits both, because Stripe rejects a non-HTTPS redirect in live
+  mode and failing the whole onboarding would be worse than Stripe's own
+  completion page.
 - `GET /v1/instances/{id}/connect` returns
   `{ status: not_connected | pending | restricted | active, chargesEnabled,
   payoutsEnabled, requirementsDue, dashboardUrl? }`.
@@ -568,12 +580,12 @@ Delivered state:
   the instance, port `1460` on the LAN, state in `services/marketplace/data/`,
   secrets in `services/marketplace/.env` (0600). The instance reaches it
   through the Docker gateway (`http://<docker-gateway>:1460`).
-- Remaining for production: public HTTPS name (`marketplace.multivibe.cloud`)
-  in front of this port so Stripe can reach both webhooks, store backups, logs
-  without PII.
+- Production: a public HTTPS name in front of this port (for example
+  `marketplace.example.com`) so Stripe can reach both webhooks; store backups,
+  logs without PII.
 - Dev: Stripe test keys + `stripe listen --forward-to
   localhost:PORT/webhooks/stripe` and
-  `localhost:PORT/webhooks/stripe/connect`.
+  `localhost:PORT/webhooks/stripe-connect`.
 - Prod: two webhook endpoints (account + connected accounts), live keys,
   alerting on failed events.
 

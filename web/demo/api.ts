@@ -82,6 +82,7 @@ export function createDemoApi(now = Date.now(), workspace: "personal" | "owner" 
     }
     if (path === "/admin/invoices" && workspace === "member") return json({ error: "Billing access is unavailable for this workspace." }, 403);
     if (path === "/admin/users" && workspace === "member") return json({ error: "forbidden" }, 403);
+    if (path === "/admin/notifications" && workspace === "member") return json({ error: "forbidden" }, 403);
     const accountModels = path.match(/^\/admin\/accounts\/([^/]+)\/models$/);
     if (accountModels) {
       const account = fixtures.accounts.find((entry: { id?: string }) => entry.id === decodeURIComponent(accountModels[1]));
@@ -111,7 +112,13 @@ export function createDemoApi(now = Date.now(), workspace: "personal" | "owner" 
         : { role: "admin", via: "token", adminToken: true },
       "/admin/users": { users: fixtures.users },
       "/admin/provider-catalog": sdkProviderCatalog(),
-      "/admin/accounts": { accounts: fixtures.accounts },
+      "/admin/accounts": {
+        // The server scopes accounts to their owner, so a member never sees the
+        // host provider pool in the dashboard or the overview metrics.
+        accounts: workspace === "member"
+          ? fixtures.accounts.filter((account) => account.ownerId === fixtures.users[1]?.id)
+          : fixtures.accounts,
+      },
       "/admin/invoices": { providers: workspace === "member" ? [] : configuredInvoiceProviders(fixtures.accounts), cloudUnavailable: false },
       "/admin/cloud/models": { models: [{ id: "hf:demo/cloud-model", name: "Demo Cloud model", aliases: [], availability: "unknown", network: false }] },
       "/admin/cloud/accessible-models": { status: "available", modelIds: ["hf:demo/cloud-model"], checkedAt: new Date(now).toISOString() },
@@ -145,6 +152,29 @@ export function createDemoApi(now = Date.now(), workspace: "personal" | "owner" 
         },
       },
       "/admin/settings": { settings: { anonymousUsageSharingEnabled: false, defaultPassthroughAccountId: fixtures.accounts[0].id } },
+      // Email delivery is read-only in the demo: the read-only guard rejects the
+      // PUT and the Google consent flow before they reach a transport.
+      "/admin/notifications": {
+        notifications: {
+          version: 1,
+          provider: "smtp",
+          enabled: false,
+          from: "MultiVibe <no-reply@multivibe.cloud>",
+          gmail: { clientId: "demo.apps.googleusercontent.com", hasClientSecret: true, hasRefreshToken: false },
+          pendingGoogle: false,
+          redirectUri: "http://localhost:4173/admin/notifications/google/callback",
+          effective: { kind: "smtp", ready: false },
+          smtp: {
+            configured: false,
+            enabled: false,
+            port: 587,
+            secure: false,
+            from: "MultiVibe <no-reply@multivibe.cloud>",
+            hasUser: false,
+            hasPassword: false,
+          },
+        },
+      },
       "/admin/proxy-api-keys": { proxyApiKeys: fixtures.apiKeys },
       "/admin/application-policies": { applicationPolicies: fixtures.apiKeys.map((key) => ({ application: key.application, fairnessWeight: key.application === "Documentation bot" ? 1 : 3, webhooks: [] })) },
       "/admin/modules": { modules: fixtures.modules, marketplace: fixtures.modules.map((module) => ({ ...module, submittedAt: new Date(now).toISOString() })) },

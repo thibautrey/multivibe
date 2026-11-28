@@ -13,6 +13,7 @@ import { HeadroomProvisioner } from "./headroom-provisioner.js";
 import { codingEconomyManifest, createCodingEconomy } from "./coding-economy.js";
 import { syncVirtualModelAliases } from "./virtual-model-registry.js";
 import { createAuthRateLimiter } from "./auth-rate-limit.js";
+import { adminTokenLoginState } from "./admin-token-login.js";
 import { getAuth, requireAdmin, scopedUserId, type AuthIdentity } from "./auth-context.js";
 import {
   hashInviteToken,
@@ -52,6 +53,7 @@ import { createAdminRouter } from "./routes/admin/index.js";
 import { createAdminUsersRouter } from "./routes/admin/users.js";
 import { createAdminModelBillingRouter } from "./routes/admin/model-billing.js";
 import { createAdminPaymentsRouter } from "./routes/admin/payments.js";
+import { createAdminNotificationsRouter } from "./routes/admin/notifications.js";
 import { createBillingRouter } from "./routes/billing.js";
 import { PaymentsService, startPaymentsPoller } from "./payments/service.js";
 import { HostHarnessIntegrationManager } from "./host/harness-integrations.js";
@@ -125,6 +127,8 @@ import {
   MARKETPLACE_URL,
   MARKETPLACE_SECRET_PATH,
   MARKETPLACE_POLL_INTERVAL_MS,
+  NOTIFICATION_CREDENTIALS_PATH,
+  PUBLIC_DASHBOARD_URL,
 } from "./config.js";
 import { createCloudflareAccessProvisioner } from "./cloudflare-access.js";
 import { ModuleManager } from "./module-manager.js";
@@ -728,7 +732,14 @@ app.head("/api/hello", (_req, res) => res.sendStatus(200));
 
 if (!MULTIVIBE_CONTROL_PLANE) {
   app.get("/admin/session", (req, res) => {
-    res.json({ authenticated: Boolean(resolveAuth(req)) });
+    res.setHeader("cache-control", "no-store");
+    res.json({
+      authenticated: Boolean(resolveAuth(req)),
+      tokenLogin: adminTokenLoginState(
+        store.getCachedUsers(),
+        store.getCachedSettings(),
+      ),
+    });
   });
 }
 
@@ -844,6 +855,20 @@ app.post(
 if (!MULTIVIBE_CONTROL_PLANE) {
   app.post("/admin/session", createAuthRateLimiter({ limit: 20 }), (req, res) => {
     if (!ADMIN_TOKEN) return res.json({ authenticated: true });
+    // Retired as soon as an admin account can sign in. The token stays valid
+    // for native tooling that sends `x-admin-token`; only the browser session
+    // it used to mint is refused.
+    const policy = adminTokenLoginState(
+      store.getCachedUsers(),
+      store.getCachedSettings(),
+    );
+    if (!policy.enabled) {
+      return res.status(403).json({
+        error: "token_login_disabled",
+        mode: policy.mode,
+        reason: policy.reason,
+      });
+    }
     const token = String(req.body?.token ?? "");
     if (!safeEqual(token, ADMIN_TOKEN))
       return res.status(401).json({ error: "unauthorized" });
@@ -1099,7 +1124,27 @@ app.get("/admin/me", adminGuard, async (req, res) => {
 app.use("/admin/users", adminGuard, createAdminUsersRouter({ store }));
 app.use("/admin/model-billing", adminGuard, createAdminModelBillingRouter({ store }));
 app.use("/admin/billing", adminGuard, createBillingRouter({ store, payments: paymentsService }));
-app.use("/admin/payments", adminGuard, createAdminPaymentsRouter({ store, payments: paymentsService }));
+app.use(
+  "/admin/payments",
+  adminGuard,
+  createAdminPaymentsRouter({
+    store,
+    payments: paymentsService,
+    ...(PUBLIC_DASHBOARD_URL ? { publicBaseUrl: PUBLIC_DASHBOARD_URL } : {}),
+  }),
+);
+// Google's OAuth redirect cannot carry the Strict dashboard cookie, so the
+// callback alone is unauthenticated and relies on its stored single-use state.
+app.use(
+  "/admin/notifications",
+  (req, res, next) =>
+    req.path === "/google/callback" ? next() : adminGuard(req, res, next),
+  createAdminNotificationsRouter({
+    store,
+    credentialsPath: NOTIFICATION_CREDENTIALS_PATH,
+    ...(PUBLIC_DASHBOARD_URL ? { publicBaseUrl: PUBLIC_DASHBOARD_URL } : {}),
+  }),
+);
 
 app.use("/admin", adminGuard, adminRouter);
 

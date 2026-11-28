@@ -432,7 +432,8 @@ export type Tab =
   | "docs"
   | "billing"
   | "users"
-  | "payments";
+  | "payments"
+  | "notifications";
 
 export type HostUpdateStatus = {
   schema_version: "multivibe-host-updater-state-v1";
@@ -761,6 +762,19 @@ export type DashboardSession = {
   adminToken?: boolean;
   authDisabled?: boolean;
   user?: DashboardUser;
+  /**
+   * Legacy admin-token sign-in policy, reported by `GET /admin/session`.
+   * `enabled: false` means the browser token form is retired.
+   */
+  tokenLogin?: {
+    enabled: boolean;
+    mode: "auto" | "enabled" | "disabled";
+    reason:
+      | "explicit_enabled"
+      | "explicit_disabled"
+      | "no_admin_account"
+      | "admin_account";
+  };
 };
 
 /** Marketplace billing: Stripe Connect through the MultiVibe broker. */
@@ -856,4 +870,38 @@ export type DashboardPaymentsOverview = {
   settings: DashboardPaymentsSettings;
   earnings?: DashboardEarnings;
   payments: DashboardPayment[];
+};
+
+/**
+ * Admin email delivery settings. The Google client secret and the refresh
+ * token are write-only: the API only reports whether they exist.
+ */
+export type DashboardEmailNotifications = {
+  provider: "smtp" | "gmail";
+  enabled: boolean;
+  from?: string;
+  replyTo?: string;
+  gmail: {
+    clientId?: string;
+    hasClientSecret: boolean;
+    hasRefreshToken: boolean;
+    account?: string;
+    connectedAt?: number;
+    lastError?: string;
+  };
+  pendingGoogle: boolean;
+  updatedAt?: number;
+  /** Exact URI to register in Google Cloud for the OAuth client. */
+  redirectUri: string;
+  effective: { kind: "smtp" | "gmail"; ready: boolean };
+  smtp: {
+    configured: boolean;
+    enabled: boolean;
+    host?: string;
+    port?: number;
+    secure?: boolean;
+    from?: string;
+    hasUser?: boolean;
+    hasPassword?: boolean;
+  };
 };

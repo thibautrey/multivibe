@@ -17,6 +17,24 @@ export {
   smtpConfigFromEnv,
   type SmtpConfig,
 } from "./config.js";
+export {
+  hasCompleteMailConfig,
+  mailConfigKind,
+  resolveMailConfig,
+  type GmailMailConfig,
+  type MailConfig,
+  type SmtpMailConfig,
+} from "./settings.js";
+export {
+  notificationCredentialsView,
+  normalizeNotificationCredentials,
+  readNotificationCredentials,
+  writeNotificationCredentials,
+  GOOGLE_AUTH_PENDING_TTL_MS,
+  type NotificationCredentials,
+  type NotificationCredentialsView,
+  type NotificationProvider,
+} from "./credentials.js";
 export type {
   EmailMessage,
   EmailTransport,

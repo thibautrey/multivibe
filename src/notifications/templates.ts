@@ -125,6 +125,15 @@ const TEMPLATES: {
       ctaUrl: billingUrl(context, data.ctaUrl),
     };
   },
+  test_email: (data, context) => ({
+    subject: "Your MultiVibe email notifications are working",
+    preheader: "This is a delivery check from your MultiVibe dashboard.",
+    heading: "Email delivery works",
+    intro: `${greeting(context.recipientName)} this message was sent by your MultiVibe dashboard to confirm that account emails reach this inbox. No action is needed.`,
+    details: [],
+    ctaLabel: "Open MultiVibe",
+    ctaUrl: billingUrl(context, data.ctaUrl),
+  }),
   spend_limit_reached: (data, context) => {
     const limit = formatUsd(data.limitUsd);
     const period = plainText(data.periodLabel);
@@ -159,6 +168,8 @@ function buildTemplate(
       return TEMPLATES.topup_succeeded(event.data, context);
     case "spend_limit_reached":
       return TEMPLATES.spend_limit_reached(event.data, context);
+    case "test_email":
+      return TEMPLATES.test_email(event.data, context);
     default: {
       // Compile-time exhaustiveness gate for newly added event types.
       const exhaustive: never = event;
