@@ -2659,6 +2659,57 @@ details summary {
   align-items: end;
 }
 
+/*
+ * Email settings cards.
+ *
+ * Fields may or may not carry helper text, so the grid aligns to the top: a
+ * column without help keeps its label on the same line as its neighbours.
+ * Actions and notes that follow the grid get a clear gap instead of sitting
+ * flush against the last input.
+ */
+.email-settings .form-grid {
+  align-items: start;
+}
+
+.email-settings .form-grid + .inline,
+.email-settings .form-grid + .field-help,
+.email-settings .form-grid + .email-steps,
+.email-settings .email-steps + .inline {
+  margin-top: 16px;
+}
+
+.email-settings .field-span {
+  grid-column: 1 / -1;
+}
+
+.email-settings .email-steps {
+  display: grid;
+  gap: 7px;
+  margin-top: 16px;
+}
+
+.email-settings .email-steps .field-help {
+  margin: 0;
+}
+
+/* A lone checkbox in a card header reads as a setting, not as a stray box. */
+.switch-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  color: var(--muted-strong);
+  font-size: 12px;
+  font-weight: 700;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.section-split-header > .switch-field {
+  flex: 0 0 auto;
+  align-self: flex-start;
+  padding-top: 2px;
+}
+
 /* Model billing: the off-peak row reuses the pricing columns so every input
    sits directly under its standard-rate counterpart. */
 .pricing-grid {
