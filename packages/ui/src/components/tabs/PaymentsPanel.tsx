@@ -585,7 +585,7 @@ export function PaymentsPanel({ api }: Props) {
 
   return (
     <div className="tab-stack">
-      <section className="panel">
+      <section className="panel payments-panel">
         <div className="section-split-header">
           <div>
             <h2>{tr("Marketplace billing")}</h2>
