@@ -34,7 +34,7 @@ test("application scheduling honors fairness weights", () => {
   assert.deepEqual(counts, { heavy: 300, light: 100 });
 });
 
-test("SQLite jobs survive restart, recover leases and remain isolated", async (t) => {
+test("job payloads stay out of SQLite and pending jobs expire on restart", async (t) => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "multivibe-jobs-"));
   t.after(() => fs.rm(directory, { recursive: true, force: true }));
   const databasePath = path.join(directory, "jobs.sqlite");
@@ -43,7 +43,7 @@ test("SQLite jobs survive restart, recover leases and remain isolated", async (t
     application: "app-a",
     route: "/v1/responses",
     requestHeaders: {},
-    requestBody: { model: "test", input: "hello" },
+    requestBody: { model: "test", input: "conversation canary" },
     priority: "standard",
     model: "test",
     idempotencyKey: "same",
@@ -59,19 +59,55 @@ test("SQLite jobs survive restart, recover leases and remain isolated", async (t
   assert.equal(duplicate.created, false);
   assert.equal(duplicate.job.id, created.job.id);
   assert.equal(jobs.get("app-b", created.job.id), undefined);
+  assert.deepEqual(jobs.get("app-a", created.job.id)?.requestBody, {
+    model: "test",
+    input: "conversation canary",
+  });
   const leased = jobs.acquire("worker", 1)!;
   assert.equal(leased.id, created.job.id);
   jobs.close();
 
+  // The request content must not exist anywhere in the database or its WAL.
+  for (const file of [databasePath, `${databasePath}-wal`]) {
+    let raw = Buffer.alloc(0);
+    try {
+      raw = await fs.readFile(file);
+    } catch {
+      continue;
+    }
+    assert.doesNotMatch(raw.toString("latin1"), /conversation canary/u);
+  }
+
   await new Promise((resolve) => setTimeout(resolve, 5));
   jobs = new JobStore(databasePath);
-  const recovered = jobs.acquire("worker-2", 1_000)!;
-  assert.equal(recovered.id, created.job.id);
-  assert.equal(recovered.attempts, 2);
-  jobs.succeed(recovered.id, "worker-2", { status: 200, body: { ok: true } });
-  const result = jobs.consume("app-a", recovered.id)!;
-  assert.deepEqual(result.result, { ok: true });
-  assert.ok(jobs.events("app-a", recovered.id, 0)!.length >= 4);
+  const recovered = jobs.get("app-a", created.job.id)!;
+  assert.equal(recovered.status, "expired");
+  assert.match(recovered.error ?? "", /memory only/u);
+  assert.equal(jobs.acquire("worker-2", 1_000), undefined);
+  assert.ok(jobs.events("app-a", created.job.id, 0)!.length >= 2);
+  jobs.close();
+});
+
+test("job results stay in memory and are never written to the database", () => {
+  const jobs = new JobStore(":memory:");
+  const job = jobs.create({
+    application: "app",
+    route: "/v1/responses",
+    requestHeaders: {},
+    requestBody: { model: "test", input: "in-memory canary" },
+    priority: "standard",
+  }).job;
+  const lease = jobs.acquire("worker")!;
+  assert.deepEqual(lease.requestBody, { model: "test", input: "in-memory canary" });
+  assert.equal(jobs.succeed(lease.id, "worker", { status: 200, body: { text: "in-memory result" } }), true);
+  const consumed = jobs.consume("app", lease.id)!;
+  assert.deepEqual(consumed.result, { text: "in-memory result" });
+  const row = jobs.db
+    .prepare("SELECT request_json, result_json FROM jobs WHERE id = ?")
+    .get(lease.id) as { request_json: string | null; result_json: string | null };
+  assert.equal(row.request_json, null);
+  assert.equal(row.result_json, null);
+  assert.equal(jobs.get("other", lease.id), undefined);
   jobs.close();
 });
 

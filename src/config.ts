@@ -92,8 +92,9 @@ export const JOB_WORKER_CONCURRENCY = Math.max(
   1,
   Number(process.env.JOB_WORKER_CONCURRENCY ?? 16),
 );
-export const TRACE_INCLUDE_BODY =
-  (process.env.TRACE_INCLUDE_BODY ?? "false") === "true"; // disabling the body trace by default keeps disk writes smaller
+// Request and response bodies are intentionally never captured: the trace
+// journal must never contain conversation content. This is a product guarantee,
+// not an environment toggle, so the operator cannot turn it on for members.
 export const TRACE_INCLUDE_HEADERS =
   (process.env.TRACE_INCLUDE_HEADERS ?? "false") === "true"; // values are sanitized before persistence
 export const USAGE_STALE_WHILE_REVALIDATE =

@@ -122,7 +122,6 @@ export type TraceEntry = {
   usageStatus?: "measured" | "missing";
   costStatus?: "estimated" | "unpriced" | "unknown";
   usage?: any;
-  requestBody?: any;
   requestHeaders?: Record<string, string>;
   error?: string;
   upstreamError?: string;
@@ -241,8 +240,7 @@ export type CustomToolCallDiagnostic = {
   sawOutputItemDone: boolean;
 };
 
-export type TraceListEntry = Omit<TraceEntry, "requestBody" | "requestHeaders"> & {
-  hasRequestBody: boolean;
+export type TraceListEntry = Omit<TraceEntry, "requestHeaders"> & {
   hasRequestHeaders: boolean;
 };
 
@@ -852,7 +850,6 @@ export function normalizeTrace(raw: any): TraceEntry | null {
             ? "unpriced"
             : "unknown",
     usage: raw.usage,
-    requestBody: raw.requestBody,
     requestHeaders: normalizeTraceHeaders(raw.requestHeaders),
     error: typeof raw.error === "string" ? raw.error : undefined,
     upstreamError:
@@ -940,6 +937,17 @@ export function normalizeTrace(raw: any): TraceEntry | null {
         ? raw.clientDisconnected
         : undefined,
   };
+}
+
+/**
+ * Conversation content is never part of a trace. Journals written by an older
+ * build that captured request bodies are cleaned on read, and no caller can
+ * reintroduce the field into a read or exported trace.
+ */
+export function stripConversationBody<T>(trace: T): T {
+  if (!trace || typeof trace !== "object" || !("requestBody" in trace)) return trace;
+  const { requestBody: _requestBody, ...rest } = trace as Record<string, unknown>;
+  return rest as T;
 }
 
 function percentile(values: number[], p: number): number {
@@ -1753,7 +1761,6 @@ export function buildBucketTraceStats(buckets: Iterable<TraceBucketAggregate>, t
 
 export function toStatsHistoryEntry(entry: TraceEntry): TraceEntry {
     const {
-      requestBody: _requestBody,
       requestHeaders: _requestHeaders,
       codexSessionId: _codexSessionId,
       codexProjectRoot: _codexProjectRoot,
@@ -2110,26 +2117,30 @@ export function createTraceManager(config: TraceManagerConfig) {
   }
 
   async function readTraceWindow(): Promise<TraceEntry[]> {
-    if (analytics && config.externalWriter) return analytics.call("recent", {});
+    if (analytics && config.externalWriter) {
+      return (await analytics.call("recent", {})).map(stripConversationBody);
+    }
     await syncExternalTraces();
-    return traceCache.slice();
+    return traceCache.map(stripConversationBody);
   }
 
   async function readTraceById(id: string): Promise<TraceEntry | null> {
-    if (analytics && config.externalWriter) return analytics.call("trace", { id });
+    if (analytics && config.externalWriter) {
+      const trace = await analytics.call("trace", { id });
+      return trace ? stripConversationBody(trace) : null;
+    }
     await syncExternalTraces();
-    return traceCache.find((trace) => trace.id === id) ?? null;
+    const trace = traceCache.find((entry) => entry.id === id) ?? null;
+    return trace ? stripConversationBody(trace) : null;
   }
 
   function toTraceListEntry(entry: TraceEntry): TraceListEntry {
     const {
-      requestBody: _requestBody,
       requestHeaders: _requestHeaders,
       ...rest
     } = entry;
     return {
       ...rest,
-      hasRequestBody: typeof entry.requestBody !== "undefined",
       hasRequestHeaders: typeof entry.requestHeaders !== "undefined",
     };
   }
@@ -2356,8 +2367,9 @@ export function createTraceManager(config: TraceManagerConfig) {
     const {
       codexProjectRoot: _codexProjectRoot,
       codexProjectHost: _codexProjectHost,
+      requestBody: _requestBody,
       ...traceEntry
-    } = entry;
+    } = entry as TraceInput & { requestBody?: unknown };
     const normalizedTokens = normalizeTokenFields(entry.usage);
     const hasMeasuredTokens = [
       normalizedTokens.tokensInput,
@@ -2509,7 +2521,7 @@ export function createTraceManager(config: TraceManagerConfig) {
     const sliced = traceCache.slice(
       -Math.max(1, Math.min(limit, legacyLimitMax)),
     );
-    return sliced;
+    return sliced.map(stripConversationBody);
   }
 
   return {

@@ -824,7 +824,7 @@ function TracingTabContent(props: Props) {
                                 {expandedTraceLoading && <div className="muted trace-loading">{t("Loading trace details...")}</div>}
                                 {!expandedTraceLoading && expandedTrace && expandedTrace.id === trace.id && (
                                   <>
-                                    {expandedTrace.hasRequestBody && <details open><summary>{t("Request body")}</summary><pre className="mono pre">{JSON.stringify(expandedTrace.requestBody, null, 2)}</pre></details>}
+                                    <p className="muted trace-privacy-note">{t("Conversation content is never stored. Only routing, usage and timing metadata are recorded.")}</p>
                                     {expandedTrace.hasRequestHeaders && <details><summary>{t("Request headers (sanitized)")}</summary><pre className="mono pre">{JSON.stringify(expandedTrace.requestHeaders, null, 2)}</pre></details>}
                                     <details><summary>{t("Full trace object")}</summary><pre className="mono pre">{JSON.stringify(expandedTrace, null, 2)}</pre></details>
                                   </>

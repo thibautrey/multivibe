@@ -126,7 +126,8 @@ const catalog: Record<string, string> = {
   "Recorded requests": "Requêtes enregistrées",
   "Recovered retries": "Nouvelles tentatives réussies",
   "Request": "Requête",
-  "Request body": "Corps de la requête",
+  "Conversation content is never stored. Only routing, usage and timing metadata are recorded.":
+    "Le contenu des conversations n'est jamais enregistré. Seules les métadonnées de routage, d'usage et de latence sont conservées.",
   "Request failed": "Échec de la requête",
   "Request headers (sanitized)": "En-têtes de la requête (expurgés)",
   "Requests": "Requêtes",
