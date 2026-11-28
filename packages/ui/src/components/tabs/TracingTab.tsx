@@ -28,7 +28,7 @@ import { Metric } from "../Metric";
 import { TtftComparisonChart } from "../TtftComparisonChart";
 import { WidgetGrid } from "../WidgetGrid";
 import { TracingSessions } from "./TracingSessions";
-import type { ActivityView, Account, ProjectUsageStats, ProxyApiKey, SessionTurn, SessionsResponse, StoreSettings, Trace, TracePagination, TraceRange, TraceStats } from "../../types";
+import type { ActivityView, Account, DashboardUser, ProjectUsageStats, ProxyApiKey, SessionTurn, SessionsResponse, StoreSettings, Trace, TracePagination, TraceRange, TraceStats } from "../../types";
 
 type Props = {
   accounts: Account[];
@@ -48,6 +48,10 @@ type Props = {
   apiKeys: ProxyApiKey[];
   apiKeyFilter: string;
   setApiKeyFilter: (value: string) => void;
+  users: DashboardUser[];
+  userFilter: string;
+  setUserFilter: (value: string) => void;
+  showUserFilter: boolean;
   sessionStats: SessionsResponse;
   sessionStatsLoading: boolean;
   expandedSessionKey: string | null;
@@ -234,6 +238,10 @@ function TracingTabContent(props: Props) {
     apiKeys,
     apiKeyFilter,
     setApiKeyFilter,
+    users,
+    userFilter,
+    setUserFilter,
+    showUserFilter,
     sessionStats,
     sessionStatsLoading,
     expandedSessionKey,
@@ -348,6 +356,26 @@ function TracingTabContent(props: Props) {
         </nav>
         <div className="trace-workspace-controls">
           <div className="trace-range-controls">
+            {showUserFilter && (
+              <label className="inline trace-key-filter" htmlFor="trace-user-filter">
+                <span className="muted">{t("User")}</span>
+                <select
+                  id="trace-user-filter"
+                  value={userFilter}
+                  onChange={(event) => setUserFilter(event.target.value)}
+                >
+                  <option value="">{t("All users")}</option>
+                  {users.map((user) => (
+                    <option key={user.id} value={user.id}>
+                      {user.name ? `${user.name} · ${user.email}` : user.email}
+                    </option>
+                  ))}
+                  {userFilter && !users.some((user) => user.id === userFilter) && (
+                    <option value={userFilter}>{userFilter}</option>
+                  )}
+                </select>
+              </label>
+            )}
             <label className="inline trace-key-filter" htmlFor="trace-api-key-filter">
               <span className="muted">{t("API key")}</span>
               <select
