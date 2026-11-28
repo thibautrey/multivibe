@@ -92,6 +92,12 @@ dashboard never keeps a shared secret usable as a login. `MULTIVIBE_ADMIN_TOKEN_
 (`auto`, `enabled`, `disabled`) overrides the policy, and the token header keeps
 authenticating API clients and native tooling.
 
+While no administrator account can sign in yet, the **Users** tab offers to
+create one with your own email and password. The conversion only adds a user
+identity and credentials: accounts, keys, models, aliases, settings and trace
+history already on the instance are left untouched, and the operator is signed
+in with the new account immediately.
+
 Billing is pay-as-you-go by default: a per-user USD credit cap plus optional
 token and request caps over a day, month or total period. The admin can also
 enable a subscription plan per user with rolling windows such as 5 hours and

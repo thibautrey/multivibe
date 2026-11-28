@@ -1152,6 +1152,12 @@ app.get("/admin/me", adminGuard, async (req, res) => {
 app.use("/admin/users", adminGuard, createAdminUsersRouter({
   store,
   ...(PUBLIC_DASHBOARD_URL ? { publicBaseUrl: PUBLIC_DASHBOARD_URL } : {}),
+  startSession: (req, res, user) =>
+    setSessionCookie(req, res, {
+      userId: user.id,
+      role: user.role,
+      expiresAt: Date.now() + USER_SESSION_MAX_AGE_MS,
+    }),
 }));
 app.use("/admin/model-billing", adminGuard, createAdminModelBillingRouter({ store }));
 app.use("/admin/billing", adminGuard, createBillingRouter({ store, payments: paymentsService }));

@@ -369,6 +369,19 @@ const catalog: Record<string, string> = {
     "Désactivée par la politique. Les intégrations serveur qui envoient l’en-tête x-admin-token ne sont pas affectées.",
   "MULTIVIBE_ADMIN_TOKEN_LOGIN overrides this setting.":
     "MULTIVIBE_ADMIN_TOKEN_LOGIN est prioritaire sur ce réglage.",
+  "Use your own email and password": "Utilisez votre propre adresse e-mail et votre mot de passe",
+  "Create your administrator account to replace the ADMIN_TOKEN form. Every account, key, model, setting and trace on this instance stays in place. You will be signed in with this account, and the token remains available as a fallback.":
+    "Créez votre compte administrateur pour remplacer le formulaire ADMIN_TOKEN. Tous les comptes, clés, modèles, réglages et l’historique de cette instance restent en place. Vous serez connecté avec ce compte, et le jeton reste disponible en secours.",
+  "Confirm password": "Confirmer le mot de passe",
+  "Create my administrator account": "Créer mon compte administrateur",
+  "At least 8 characters. The token form is retired automatically once this account can sign in.":
+    "Au moins 8 caractères. Le formulaire par jeton se retire automatiquement dès que ce compte peut se connecter.",
+  "The passwords do not match.": "Les mots de passe ne correspondent pas.",
+  "Administrator account created. You are now signed in with your email.":
+    "Compte administrateur créé. Vous êtes maintenant connecté avec votre adresse e-mail.",
+  "An administrator account already exists.": "Un compte administrateur existe déjà.",
+  "This session is already linked to a user account.":
+    "Cette session est déjà liée à un compte utilisateur.",
 };
 
 export default catalog;

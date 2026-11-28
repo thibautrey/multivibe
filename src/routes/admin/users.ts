@@ -3,7 +3,7 @@ import crypto from "node:crypto";
 import type { AccountStore } from "../../store.js";
 import type { User, UserQuota } from "../../types.js";
 import { getAuth, requireAdmin } from "../../auth-context.js";
-import { adminTokenLoginState } from "../../admin-token-login.js";
+import { adminTokenLoginState, hasUsableAdminAccount } from "../../admin-token-login.js";
 import { notifyUserEvent } from "../../notifications/service.js";
 import type { NotificationEvent, NotificationResult } from "../../notifications/types.js";
 import {
@@ -28,6 +28,8 @@ type CreateUsersRouterOptions = {
   /** Public dashboard origin for email links; defaults to the request origin. */
   publicBaseUrl?: string;
   notifyUser?: AdminUserNotifier;
+  /** Issue the dashboard session for the administrator created by `/claim`. */
+  startSession?: (req: express.Request, res: express.Response, user: User) => void;
 };
 
 /**
@@ -107,6 +109,7 @@ export function createAdminUsersRouter({
   store,
   publicBaseUrl,
   notifyUser = notifyUserEvent,
+  startSession,
 }: CreateUsersRouterOptions) {
   const router = express.Router();
   router.use(requireAdmin);
@@ -142,6 +145,56 @@ export function createAdminUsersRouter({
       users: store.getCachedUsers().map(publicUser),
       // The dashboard shows the token-login state next to the account list so
       // an admin can see when the legacy credential has been retired.
+      adminTokenLogin: adminTokenLoginState(
+        store.getCachedUsers(),
+        store.getCachedSettings(),
+      ),
+    });
+  });
+
+  /**
+   * Turn the legacy token-only session into a real administrator account.
+   * Instance configuration and history live outside the user record, so the
+   * conversion only adds credentials and a user identity; no account, key,
+   * alias, setting or trace is rewritten.
+   */
+  router.post("/claim", async (req, res) => {
+    const auth = getAuth(req);
+    if (!auth) return res.status(401).json({ error: "unauthorized" });
+    if (auth.userId) return res.status(409).json({ error: "session_already_linked" });
+    if (hasUsableAdminAccount(store.getCachedUsers())) {
+      return res.status(409).json({ error: "admin_account_exists" });
+    }
+    const body = asRecord(req.body);
+    const email = normalizeEmail(body.email);
+    if (!isValidEmail(email)) return res.status(400).json({ error: "invalid_email" });
+    if (await store.findUserByEmail(email)) {
+      return res.status(409).json({ error: "email_in_use" });
+    }
+    const password = typeof body.password === "string" ? body.password : "";
+    if (!isValidPassword(password)) {
+      return res.status(400).json({ error: "weak_password" });
+    }
+    const now = Date.now();
+    const name = cleanName(body.name);
+    const user: User = {
+      id: crypto.randomUUID(),
+      email,
+      ...(name ? { name } : {}),
+      role: "admin",
+      status: "active",
+      password: await hashPassword(password),
+      quota: { period: "month" },
+      usage: { periodStart: undefined, requests: 0, tokens: 0, costUsd: 0, updatedAt: now },
+      createdAt: now,
+      updatedAt: now,
+      lastLoginAt: now,
+    };
+    await store.addUser(user);
+    startSession?.(req, res, user);
+    res.status(201).json({
+      user: publicUser(user),
+      // The new credential retires the token form under the automatic policy.
       adminTokenLogin: adminTokenLoginState(
         store.getCachedUsers(),
         store.getCachedSettings(),

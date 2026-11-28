@@ -2132,7 +2132,7 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
         )}
 
         {tab === "users" && canManage && (
-          <UsersTab api={api} />
+          <UsersTab api={api} onSession={refreshIdentity} />
         )}
         {tab === "payments" && canManage && <PaymentsPanel api={api} />}
         {tab === "notifications" && canManage && <EmailTab api={api} />}
