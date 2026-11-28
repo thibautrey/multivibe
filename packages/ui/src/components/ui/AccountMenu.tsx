@@ -1,10 +1,11 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useT } from "../../i18n";
 import {
   currentFloatingViewport,
   observeFloatingViewportChanges,
   placeFloatingMenu,
+  type FloatingMenuAnchor,
   type FloatingMenuPlacement,
 } from "../../lib/floatingMenu";
 import type { DashboardUser } from "../../types";
@@ -76,11 +77,13 @@ export function AccountMenu({
   const t = useT();
   const triggerRef = useRef<HTMLButtonElement>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
+  const [anchor, setAnchor] = useState<FloatingMenuAnchor | null>(null);
   const [placement, setPlacement] = useState<FloatingMenuPlacement | null>(null);
 
   const displayName = user?.name?.trim() || user?.email || t("Administrator");
   const subtitle = user?.name?.trim() ? user.email : role === "member" ? t("Member") : t("Administrator");
   const close = useCallback((restoreFocus = false) => {
+    setAnchor(null);
     setPlacement(null);
     if (restoreFocus) triggerRef.current?.focus();
   }, []);
@@ -88,14 +91,32 @@ export function AccountMenu({
   const open = () => {
     const rect = triggerRef.current?.getBoundingClientRect();
     if (!rect) return;
+    const next = { top: rect.top, bottom: rect.bottom, right: rect.right };
+    setAnchor(next);
     setPlacement(
-      placeFloatingMenu(
-        { top: rect.top, bottom: rect.bottom, right: rect.right },
-        { width: 268, height: 372 },
-        currentFloatingViewport(),
-      ),
+      placeFloatingMenu(next, { width: 268, height: 372 }, currentFloatingViewport()),
     );
   };
+
+  // The first placement uses an estimate; once mounted, the real height decides
+  // whether the popover opens above or below the trigger.
+  useLayoutEffect(() => {
+    const menu = popoverRef.current;
+    if (!anchor || !placement || !menu) return;
+    const next = placeFloatingMenu(
+      anchor,
+      { width: menu.offsetWidth, height: menu.scrollHeight },
+      currentFloatingViewport(),
+    );
+    if (
+      next.top !== placement.top ||
+      next.left !== placement.left ||
+      next.side !== placement.side ||
+      next.maxHeight !== placement.maxHeight
+    ) {
+      setPlacement(next);
+    }
+  }, [anchor, placement]);
 
   useEffect(() => {
     if (!placement) return;
@@ -108,7 +129,12 @@ export function AccountMenu({
       if (target.closest(".sidebar-account-popover") || target.closest(".sidebar-account-trigger")) return;
       close();
     };
-    const onViewportChange = () => close();
+    const onViewportChange = (event: Event) => {
+      // Scrolling inside the popover must not dismiss it.
+      const target = event.target;
+      if (target instanceof Element && target.closest(".sidebar-account-popover")) return;
+      close();
+    };
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") close(true);
     };
@@ -212,7 +238,9 @@ export function AccountMenu({
               </div>
             )}
           </div>,
-          document.body,
+          // A portaled popover would fall behind the mobile navigation, which is
+          // a modal dialog in the browser's top layer: keep the menu inside it.
+          triggerRef.current?.closest("dialog") ?? document.body,
         )}
     </div>
   );
