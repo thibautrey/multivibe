@@ -2,11 +2,21 @@ import React, { useState } from "react";
 import { ApiError } from "../../lib/api";
 import { accountInitials } from "../../lib/ui";
 import { activeLocale, useT } from "../../i18n";
-import type { DashboardUser } from "../../types";
+import type { DashboardUser, StoreSettings } from "../../types";
 
 type Api = (path: string, init?: RequestInit) => Promise<any>;
 
+export type AccountPage = "account" | "notifications" | "security" | "privacy";
+
+const PAGE_TITLES: Record<AccountPage, string> = {
+  account: "Account",
+  notifications: "Notifications",
+  security: "Security",
+  privacy: "Privacy",
+};
+
 type Props = {
+  page: AccountPage;
   api: Api;
   user: DashboardUser | null;
   role: "admin" | "member" | null;
@@ -18,6 +28,10 @@ type Props = {
   onOpenUsers: () => void;
   passkeysSupported: boolean;
   passkeyLocalhostUrl: string;
+  /** Workspace sharing preferences, read on the Privacy page. */
+  settings: StoreSettings;
+  /** Writes workspace settings; the server restricts this to administrators. */
+  patchSettings: (body: Partial<StoreSettings>) => Promise<void>;
 };
 
 function errorCode(error: unknown): string {
@@ -71,13 +85,27 @@ function MailIcon() {
   );
 }
 
+function ShareIcon() {
+  return (
+    <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+      <circle cx="6" cy="12" r="2.6" />
+      <circle cx="18" cy="6" r="2.6" />
+      <circle cx="18" cy="18" r="2.6" />
+      <path d="m8.4 10.8 7.2-3.6M8.4 13.2l7.2 3.6" />
+    </svg>
+  );
+}
+
 /**
- * The user's own surface: profile, email preferences, password and passkeys.
+ * The user's own surfaces, reached from the account menu: profile, email
+ * preferences, password and passkeys. They share one component so the account
+ * record, drafts and busy states survive a switch between the pages.
  * Credentials that belong to the instance (providers, keys, members) live
- * elsewhere; this page is limited to what the signed-in person may change about
- * themselves.
+ * elsewhere; these pages are limited to what the signed-in person may change
+ * about themselves.
  */
 export function AccountTab({
+  page,
   api,
   user,
   role,
@@ -87,6 +115,8 @@ export function AccountTab({
   onOpenUsers,
   passkeysSupported,
   passkeyLocalhostUrl,
+  settings,
+  patchSettings,
 }: Props) {
   const t = useT();
 
@@ -110,6 +140,10 @@ export function AccountTab({
   const [tipsBusy, setTipsBusy] = useState(false);
   const [tipsError, setTipsError] = useState("");
   const [tipsStatus, setTipsStatus] = useState("");
+
+  const [sharingBusy, setSharingBusy] = useState(false);
+  const [sharingError, setSharingError] = useState("");
+  const [sharingStatus, setSharingStatus] = useState("");
 
   // The page receives the session record; keep the draft in sync when the
   // server returns a normalized value (lowercased email, trimmed name) or when
@@ -158,7 +192,12 @@ export function AccountTab({
     }
   };
 
-  const saveProductTips = async (enabled: boolean) => {
+  const saveEmailPreference = async (
+    patch: { productTips?: boolean; weeklyRecap?: boolean },
+    on: string,
+    off: string,
+    enabled: boolean,
+  ) => {
     if (!user || readOnly) return;
     setTipsBusy(true);
     setTipsError("");
@@ -166,12 +205,10 @@ export function AccountTab({
     try {
       const result = (await api("auth/account", {
         method: "PATCH",
-        body: JSON.stringify({ productTips: enabled }),
+        body: JSON.stringify(patch),
       })) as { user: DashboardUser };
       if (result?.user) onUser(result.user);
-      setTipsStatus(
-        enabled ? t("Product tips are on.") : t("Product tips are off."),
-      );
+      setTipsStatus(enabled ? on : off);
     } catch {
       setTipsError(t("Your email preferences could not be saved."));
     } finally {
@@ -179,24 +216,53 @@ export function AccountTab({
     }
   };
 
-  const saveWeeklyRecap = async (enabled: boolean) => {
-    if (!user || readOnly) return;
-    setTipsBusy(true);
-    setTipsError("");
-    setTipsStatus("");
+  const saveProductTips = (enabled: boolean) =>
+    saveEmailPreference(
+      { productTips: enabled },
+      t("Product tips are on."),
+      t("Product tips are off."),
+      enabled,
+    );
+
+  const saveWeeklyRecap = (enabled: boolean) =>
+    saveEmailPreference(
+      { weeklyRecap: enabled },
+      t("Weekly recaps are on."),
+      t("Weekly recaps are off."),
+      enabled,
+    );
+
+  /**
+   * Anonymous sharing is a workspace-wide preference: only administrators can
+   * read or change it, and the Copy makes clear what leaves the machine.
+   */
+  const saveSharing = async (
+    preference: "usage" | "benchmarks",
+    enabled: boolean,
+  ) => {
+    setSharingBusy(true);
+    setSharingError("");
+    setSharingStatus("");
     try {
-      const result = (await api("auth/account", {
-        method: "PATCH",
-        body: JSON.stringify({ weeklyRecap: enabled }),
-      })) as { user: DashboardUser };
-      if (result?.user) onUser(result.user);
-      setTipsStatus(
-        enabled ? t("Weekly recaps are on.") : t("Weekly recaps are off."),
-      );
+      if (preference === "usage") {
+        await patchSettings({ anonymousUsageSharingEnabled: enabled });
+        setSharingStatus(
+          enabled
+            ? t("Anonymous model demand sharing is enabled for future usage.")
+            : t("Sharing stopped and unsent data was deleted."),
+        );
+      } else {
+        await patchSettings({ communityBenchmarksSharingEnabled: enabled });
+        setSharingStatus(
+          enabled
+            ? t("Community benchmarks sharing is enabled. The first report covers the next completed day.")
+            : t("Community benchmarks sharing stopped and unsent data was deleted."),
+        );
+      }
     } catch {
-      setTipsError(t("Your email preferences could not be saved."));
+      setSharingError(t("Sharing preferences could not be saved."));
     } finally {
-      setTipsBusy(false);
+      setSharingBusy(false);
     }
   };
 
@@ -301,7 +367,7 @@ export function AccountTab({
           {accountInitials(user?.name, user?.email)}
         </span>
         <div>
-          <span className="eyebrow">{t("Account")}</span>
+          <span className="eyebrow">{t(PAGE_TITLES[page])}</span>
           <h2>{displayName}</h2>
           <p className="muted">
             {user?.email && <span>{user.email} · </span>}
@@ -331,6 +397,7 @@ export function AccountTab({
 
       {!demo && !tokenSession && user && (
         <>
+          {page === "account" && (
           <section className="panel" aria-labelledby="account-profile-title">
             <div className="section-split-header">
               <div>
@@ -387,7 +454,9 @@ export function AccountTab({
               </div>
             </form>
           </section>
+          )}
 
+          {page === "notifications" && (
           <section className="panel" aria-labelledby="account-emails-title">
             <div className="section-split-header">
               <div>
@@ -424,7 +493,10 @@ export function AccountTab({
             {tipsError && <div className="error" role="alert">{tipsError}</div>}
             {tipsStatus && <div className="notice" role="status">{tipsStatus}</div>}
           </section>
+          )}
 
+          {page === "security" && (
+          <>
           <section className="panel" aria-labelledby="account-password-title">
             <div className="section-split-header">
               <div>
@@ -546,7 +618,63 @@ export function AccountTab({
             )}
             {passkeyStatus && <p className="muted" role="status">{passkeyStatus}</p>}
           </section>
+          </>
+          )}
         </>
+      )}
+
+      {page === "privacy" && role !== "member" && (
+        <section className="panel" aria-labelledby="account-privacy-title">
+          <div className="section-split-header">
+            <div>
+              <h2 id="account-privacy-title" className="account-section-title"><ShareIcon /> {t("Anonymous sharing")}</h2>
+              <p className="muted">
+                {t("What this workspace reports about model usage. Prompts and responses are never shared.")}
+              </p>
+            </div>
+          </div>
+          <div className="account-sharing">
+            <label className="inline" htmlFor="anonymous-usage-sharing-enabled">
+              <input
+                id="anonymous-usage-sharing-enabled"
+                type="checkbox"
+                checked={settings.anonymousUsageSharingEnabled !== false}
+                disabled={sharingBusy || readOnly}
+                aria-describedby="anonymous-usage-sharing-description"
+                onChange={(event) => void saveSharing("usage", event.target.checked)}
+              />
+              <span>{t("Share anonymous demand")}</span>
+            </label>
+            <p id="anonymous-usage-sharing-description" className="field-help">
+              {t("Anonymous daily totals. No prompts or responses. Turning off deletes unsent data.")}
+            </p>
+            <label className="inline" htmlFor="community-benchmarks-sharing-enabled">
+              <input
+                id="community-benchmarks-sharing-enabled"
+                type="checkbox"
+                checked={settings.communityBenchmarksSharingEnabled === true}
+                disabled={sharingBusy || readOnly}
+                aria-describedby="community-benchmarks-description"
+                onChange={(event) => void saveSharing("benchmarks", event.target.checked)}
+              />
+              <span>{t("Share community benchmarks")} <small className="muted">{t("(off by default)")}</small></span>
+            </label>
+            <p id="community-benchmarks-description" className="field-help">
+              {t("One daily aggregate per machine: models, requests, tokens, latency and hardware profile. Never prompts, responses, names or identifiers.")}
+            </p>
+            <details className="account-sharing-details">
+              <summary>{t("Privacy details")}</summary>
+              <p className="muted">
+                {t("MultiVibe shares only anonymous daily model usage totals—never your prompts, responses, or personal data.")}
+              </p>
+              <p className="muted">
+                {t("Off by default. When enabled, MultiVibe reports one daily aggregate for this machine: the model IDs you ran locally, request and token counts, latency and time-to-first-token distributions, the context sizes you used, plus already-measured synthetic runtime benchmark results. It never includes prompts, responses, project or account names, host names, serial numbers or an installation identifier. Your machine is reduced to a public hardware profile before anything is stored, and results are published only in aggregate.")}
+              </p>
+            </details>
+          </div>
+          {sharingError && <div className="error" role="alert">{sharingError}</div>}
+          {sharingStatus && <div className="notice" role="status">{sharingStatus}</div>}
+        </section>
       )}
     </>
   );

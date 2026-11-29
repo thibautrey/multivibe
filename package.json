@@ -46,6 +46,7 @@
     "@simplewebauthn/server": "^14.1.0",
     "better-sqlite3": "^13.0.3",
     "express": "^5.2.1",
+    "express-rate-limit": "^8.7.5",
     "nodemailer": "^10.6.1",
     "quickjs-emscripten": "0.32.0"
   },

@@ -10,15 +10,15 @@ import {
 } from "../../lib/floatingMenu";
 import type { DashboardUser } from "../../types";
 import { accountInitials } from "../../lib/ui";
-import { LanguageSwitcher } from "./LanguageSwitcher";
-import { ThemeSwitcher, type ThemeMode } from "./ThemeSwitcher";
 
 type Props = {
   user: DashboardUser | null;
   role: "admin" | "member" | null;
-  themeMode: ThemeMode;
-  onThemeChange: (mode: ThemeMode) => void;
   onOpenAccount: () => void;
+  onOpenNotifications: () => void;
+  onOpenSecurity: () => void;
+  /** Anonymous sharing is workspace-wide, so only administrators get the page. */
+  onOpenPrivacy?: () => void;
   /** Lock the dashboard. Omitted when the session has no local authentication. */
   onLock?: () => void;
   /** Show the repository link, when the host advertises the promotion. */
@@ -31,6 +31,34 @@ function PersonIcon() {
     <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
       <circle cx="12" cy="8.5" r="3.6" />
       <path d="M4.8 20c.6-3.7 3.3-5.6 7.2-5.6s6.6 1.9 7.2 5.6" />
+    </svg>
+  );
+}
+
+function MailIcon() {
+  return (
+    <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
+      <rect x="3" y="5" width="18" height="14" rx="2" />
+      <path d="m3.5 6.5 8.5 6 8.5-6" />
+    </svg>
+  );
+}
+
+function ShieldIcon() {
+  return (
+    <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M12 3 5 6v5c0 4.4 3 8.4 7 10 4-1.6 7-5.6 7-10V6z" />
+      <path d="m9 12 2 2 4-4" />
+    </svg>
+  );
+}
+
+function PrivacyIcon() {
+  return (
+    <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
+      <circle cx="12" cy="12" r="8.5" />
+      <path d="M3.5 12h17" />
+      <path d="M12 3.5c2.4 2.4 3.7 5.3 3.7 8.5s-1.3 6.1-3.7 8.5c-2.4-2.4-3.7-5.3-3.7-8.5S9.6 5.9 12 3.5Z" />
     </svg>
   );
 }
@@ -54,15 +82,17 @@ function GitHubIcon() {
 
 /**
  * The account control that closes the sidebar. One trigger replaces the stack of
- * theme, language, passkey, lock and repository buttons, and everything that
- * changes account state lives on the Account page instead.
+ * passkey, lock and repository buttons, and everything that changes account
+ * state lives on the Account page instead. Theme and language live in the
+ * sidebar footer, next to the system status.
  */
 export function AccountMenu({
   user,
   role,
-  themeMode,
-  onThemeChange,
   onOpenAccount,
+  onOpenNotifications,
+  onOpenSecurity,
+  onOpenPrivacy,
   onLock,
   showGitHub,
   githubUrl,
@@ -91,7 +121,7 @@ export function AccountMenu({
     const next = { top: rect.top, bottom: rect.bottom, right: rect.right };
     setAnchor(next);
     setPlacement(
-      placeFloatingMenu(next, { width: 268, height: 372 }, currentFloatingViewport()),
+      placeFloatingMenu(next, { width: 268, height: 412 }, currentFloatingViewport()),
     );
   };
 
@@ -239,25 +269,53 @@ export function AccountMenu({
               }}
             >
               <PersonIcon />
-              <span>{t("Account settings")}</span>
+              <span>{t("Account")}</span>
             </button>
 
-            <div className="sidebar-account-section">
-              <span className="sidebar-account-label">{t("Theme")}</span>
-              <ThemeSwitcher value={themeMode} onChange={onThemeChange} />
-            </div>
+            <button
+              type="button"
+              className="sidebar-account-item"
+              onClick={() => {
+                close();
+                onOpenNotifications();
+              }}
+            >
+              <MailIcon />
+              <span>{t("Notifications")}</span>
+            </button>
 
-            <div className="sidebar-account-section">
-              <span className="sidebar-account-label">{t("Language")}</span>
-              <LanguageSwitcher />
-            </div>
+            <button
+              type="button"
+              className="sidebar-account-item"
+              onClick={() => {
+                close();
+                onOpenSecurity();
+              }}
+            >
+              <ShieldIcon />
+              <span>{t("Security")}</span>
+            </button>
+
+            {onOpenPrivacy && (
+              <button
+                type="button"
+                className="sidebar-account-item"
+                onClick={() => {
+                  close();
+                  onOpenPrivacy();
+                }}
+              >
+                <PrivacyIcon />
+                <span>{t("Privacy")}</span>
+              </button>
+            )}
 
             {(onLock || (showGitHub && githubUrl)) && (
               <div className="sidebar-account-links">
                 {onLock && (
                   <button type="button" className="sidebar-account-item" onClick={() => { close(); onLock(); }}>
                     <LockIcon />
-                    <span>{t("Lock dashboard")}</span>
+                    <span>{t("Logout")}</span>
                   </button>
                 )}
                 {showGitHub && githubUrl && (

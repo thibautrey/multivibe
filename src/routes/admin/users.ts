@@ -1,5 +1,7 @@
 import express from "express";
 import crypto from "node:crypto";
+import { rateLimit } from "express-rate-limit";
+import { ADMIN_RATE_LIMIT_OPTIONS } from "../../http-rate-limit.js";
 import type { AccountStore } from "../../store.js";
 import type { User, UserQuota } from "../../types.js";
 import { getAuth, requireAdmin } from "../../auth-context.js";
@@ -112,6 +114,7 @@ export function createAdminUsersRouter({
   startSession,
 }: CreateUsersRouterOptions) {
   const router = express.Router();
+  router.use(rateLimit(ADMIN_RATE_LIMIT_OPTIONS));
   router.use(requireAdmin);
 
   /**

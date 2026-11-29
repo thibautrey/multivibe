@@ -10,7 +10,7 @@ Two delivery providers exist:
 
 - **SMTP**, configured only through environment variables (below).
 - **Google Workspace / Gmail**, connected from the dashboard with OAuth. The
-  admin supplies a Google OAuth client id and secret in **Notifications**, then
+  admin supplies a Google OAuth client id and secret in **Email delivery**, then
   approves the send-only scope for the mailbox. The refresh token is stored in
   a `0600` file outside `accounts.json`.
 
@@ -62,7 +62,7 @@ Configuration rules:
 
 ## Google Workspace / Gmail (dashboard)
 
-Open **Notifications** in the dashboard as an administrator (`?tab=notifications`).
+Open **Email delivery** in the dashboard as an administrator (`?tab=email`).
 The panel has three sections: delivery status, sender settings, and the Google
 mailbox connection.
 

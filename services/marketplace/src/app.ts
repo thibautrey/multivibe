@@ -1,6 +1,8 @@
 import crypto from "node:crypto";
 import express from "express";
+import { rateLimit } from "express-rate-limit";
 import type { Request, Response, NextFunction } from "express";
+import { MARKETPLACE_RATE_LIMIT_OPTIONS } from "./http-rate-limit.js";
 import { safeEqual, verifyRequestSignature, verifyStripeSignature } from "./crypto.js";
 import { MarketplaceBroker, BrokerError, instanceView } from "./service.js";
 import { StripeError } from "./stripe.js";
@@ -112,9 +114,15 @@ export function createMarketplaceApp(options: MarketplaceAppOptions): express.Ex
       }
     };
 
-  app.post("/webhooks/stripe", rawParser, handleWebhook("platform", webhookSecret));
+  app.post(
+    "/webhooks/stripe",
+    rateLimit(MARKETPLACE_RATE_LIMIT_OPTIONS),
+    rawParser,
+    handleWebhook("platform", webhookSecret),
+  );
   app.post(
     "/webhooks/stripe-connect",
+    rateLimit(MARKETPLACE_RATE_LIMIT_OPTIONS),
     rawParser,
     handleWebhook("connect", connectWebhookSecret),
   );
@@ -298,6 +306,7 @@ export function createMarketplaceApp(options: MarketplaceAppOptions): express.Ex
   };
 
   const instanceRouter = express.Router();
+  instanceRouter.use(rateLimit(MARKETPLACE_RATE_LIMIT_OPTIONS));
   instanceRouter.use(jsonParser, instanceGuard);
 
   instanceRouter.get("/instance", (req, res) => {

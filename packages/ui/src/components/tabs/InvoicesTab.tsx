@@ -27,7 +27,8 @@ export function InvoicesTab({ overview, loading, error, onRefresh, sanitized = f
 }) {
   const t = useT();
   return <section className="invoices-page" aria-labelledby="invoices-title" aria-busy={loading}>
-    <header className="invoices-heading"><div><h1 id="invoices-title">{t("Invoices")}</h1><p>{purchases ? t("Your purchases and their Stripe invoices") : t("Subscriptions and API purchases")}</p></div>
+    <header className="invoices-toolbar">
+      <h1 id="invoices-title" className="sr-only">{t("Invoices")}</h1>
       <button className="btn secondary" disabled={loading} onClick={onRefresh}>{loading ? t("Refreshing…") : t("Refresh")}</button>
     </header>
     {error && <p className="invoice-notice" role="alert">{error}</p>}

@@ -8,7 +8,7 @@ test("the Credit tab is a member surface only", () => {
 });
 
 test("every other dashboard tab keeps applying to both roles", () => {
-  for (const tab of ["overview", "models", "accounts", "invoices", "aliases", "tracing", "api-keys", "docs", "plugins", "updates", "users", "payments", "notifications", "account"]) {
+  for (const tab of ["overview", "models", "accounts", "invoices", "aliases", "tracing", "api-keys", "docs", "plugins", "updates", "users", "payments", "notifications", "security", "email", "account"]) {
     assert.equal(tabVisibleForRole(tab, true), true, tab);
     assert.equal(tabVisibleForRole(tab, false), true, tab);
   }

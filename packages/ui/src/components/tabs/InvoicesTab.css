@@ -1,8 +1,7 @@
-.invoices-page { max-width: 1050px; margin: 0 auto; display: grid; gap: 18px; }
-.invoices-heading,.invoice-provider-heading { display:flex; align-items:center; gap:14px; }
-.invoices-heading { justify-content:space-between; margin-bottom:4px; }
-.invoices-heading h1 { font-size:26px; letter-spacing:-.7px; margin:0 0 5px; }
-.invoices-heading p,.invoice-provider-title p,.invoice-instruction,.invoice-footer { color:var(--muted); font-size:13px; margin:0; line-height:1.5; }
+.invoices-page { max-width: 1050px; margin: 0; display: grid; gap: 20px; }
+.invoice-provider-heading { display:flex; align-items:center; gap:14px; }
+.invoices-toolbar { display:flex; justify-content:flex-end; margin-bottom:4px; }
+.invoice-provider-title p,.invoice-instruction,.invoice-footer { color:var(--muted); font-size:13px; margin:0; line-height:1.5; }
 .invoice-provider { border:1px solid var(--border); border-radius:16px; background:var(--panel); padding:20px; min-width:0; }
 .invoice-provider-title { flex:1; min-width:0; }
 .invoice-provider-title h2 { font-size:16px; margin:0 0 4px; }

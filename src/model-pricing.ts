@@ -231,13 +231,9 @@ const PREFIX_PRICING: Array<{ prefix: string; pricing: ModelPricing }> = [
   { prefix: "deepseek-reasoner", pricing: { inputPer1M: 0.14, outputPer1M: 0.28 } }
 ];
 
-export function getModelPricing(model?: string, at: number | Date = Date.now()): ModelPricing | undefined {
-  if (!model || typeof model !== "string") return undefined;
-  const trimmed = model.trim();
-  if (!trimmed) return undefined;
-  let m = trimmed;
-  const billed = billedEntryFor(m);
-  if (billed) return billed.offPeak && isOffPeakAt(at) ? billed.offPeak : billed.standard;
+/** Public catalog price, ignoring any operator-set billed rate. */
+function catalogModelPricing(model: string): ModelPricing | undefined {
+  let m = model;
   if (UNPRICED_MODELS.has(m) || (m.startsWith("openai/") && UNPRICED_MODELS.has(m.slice(7)))) return undefined;
   if (runtimePricing.has(m)) return runtimePricing.get(m);
   // Qualified IDs must never fall through to another provider's price.
@@ -252,6 +248,26 @@ export function getModelPricing(model?: string, at: number | Date = Date.now()):
     } else if (m.startsWith(entry.prefix)) return entry.pricing;
   }
   return undefined;
+}
+
+/**
+ * The upstream price the dashboard would estimate with, without reading the
+ * operator's billed overrides. Price suggestions use it so a saved rate never
+ * becomes its own suggestion.
+ */
+export function getCatalogModelPricing(model?: string): ModelPricing | undefined {
+  if (!model || typeof model !== "string") return undefined;
+  const trimmed = model.trim();
+  return trimmed ? catalogModelPricing(trimmed) : undefined;
+}
+
+export function getModelPricing(model?: string, at: number | Date = Date.now()): ModelPricing | undefined {
+  if (!model || typeof model !== "string") return undefined;
+  const trimmed = model.trim();
+  if (!trimmed) return undefined;
+  const billed = billedEntryFor(trimmed);
+  if (billed) return billed.offPeak && isOffPeakAt(at) ? billed.offPeak : billed.standard;
+  return catalogModelPricing(trimmed);
 }
 
 export function estimateCostUsd(

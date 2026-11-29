@@ -420,6 +420,7 @@ export type SessionsResponse = {
 export type Tab =
   | "invoices"
   | "models"
+  | "pricing"
   | "overview"
   | "accounts"
   | "aliases"
@@ -432,6 +433,9 @@ export type Tab =
   | "users"
   | "payments"
   | "notifications"
+  | "security"
+  | "privacy"
+  | "email"
   | "account";
 
 export type HostUpdateStatus = {
@@ -695,6 +699,14 @@ export type DashboardModelBillingRate = {
     outputPer1M: number;
     cachedInputPer1M?: number;
   };
+};
+
+/** Published prices: enabled subscription plans and configured model rates. */
+export type DashboardPricing = {
+  plans: DashboardSubscriptionPlan[];
+  modelBilling: Record<string, DashboardModelBillingRate>;
+  /** Whether configured off-peak rates can currently apply. */
+  offPeakActive: boolean;
 };
 
 export type DashboardOffPeakDay = "mon" | "tue" | "wed" | "thu" | "fri" | "sat" | "sun";

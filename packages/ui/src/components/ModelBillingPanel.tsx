@@ -1,5 +1,6 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useDashboardApi } from "../adapter";
+import { billingTargetFor } from "../lib/modelBilling";
 import { useT } from "../i18n";
 import type {
   DashboardModelBillingRate,
@@ -38,6 +39,20 @@ const DAY_LABEL: Record<DashboardOffPeakDay, string> = {
   fri: "Friday",
   sat: "Saturday",
   sun: "Sunday",
+};
+
+type PriceSuggestion = {
+  model: string;
+  resolvedModel: string;
+  viaAlias: boolean;
+  source: "catalog" | "alias" | null;
+  /** The fields show an already-configured rate for the target. */
+  saved?: boolean;
+  pricing: {
+    inputPer1M: number;
+    outputPer1M: number;
+    cachedInputPer1M?: number;
+  } | null;
 };
 
 type ScheduleDraft = {
@@ -96,6 +111,14 @@ export function ModelPricingPanel() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const [suggestion, setSuggestion] = useState<PriceSuggestion | null>(null);
+  // Opening a saved price must not be overwritten by the public suggestion.
+  const skipSuggestionFor = useRef<string | null>(null);
+  // Read the latest configured prices without refetching on every save.
+  const billingRef = useRef(billing);
+  useEffect(() => {
+    billingRef.current = billing;
+  }, [billing]);
 
   useEffect(() => {
     void api("model-billing")
@@ -116,8 +139,75 @@ export function ModelPricingPanel() {
     [billing],
   );
 
-  const save = async () => {
+  // Selecting a known model proposes its public price, resolved through the
+  // alias target when the id is an alias. Typing keeps working unchanged.
+  useEffect(() => {
     const model = form.model.trim();
+    if (!model || !models.includes(model)) {
+      setSuggestion(null);
+      return;
+    }
+    if (skipSuggestionFor.current === model) {
+      skipSuggestionFor.current = null;
+      setSuggestion(null);
+      return;
+    }
+    let active = true;
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      void api(`model-billing/suggestion?model=${encodeURIComponent(model)}`, { signal: controller.signal })
+        .then((result: PriceSuggestion) => {
+          if (!active || !result) return;
+          // An alias bills through its target; the target's saved rate wins
+          // over the public suggestion so a selection cannot overwrite it.
+          const resolved = result.viaAlias ? result.resolvedModel : result.model;
+          const saved = billingRef.current[resolved];
+          if (saved) {
+            setSuggestion({
+              ...result,
+              saved: true,
+              pricing: {
+                inputPer1M: saved.inputPer1M,
+                outputPer1M: saved.outputPer1M,
+                ...(saved.cachedInputPer1M !== undefined ? { cachedInputPer1M: saved.cachedInputPer1M } : {}),
+              },
+            });
+            setForm((current) => current.model.trim() === model ? {
+              ...current,
+              inputPer1M: String(saved.inputPer1M),
+              outputPer1M: String(saved.outputPer1M),
+              cachedInputPer1M: saved.cachedInputPer1M === undefined ? "" : String(saved.cachedInputPer1M),
+            } : current);
+            return;
+          }
+          setSuggestion(result);
+          if (!result.pricing) return;
+          const pricing = result.pricing;
+          setForm((current) => current.model.trim() === model ? {
+            ...current,
+            inputPer1M: String(pricing.inputPer1M),
+            outputPer1M: String(pricing.outputPer1M),
+            cachedInputPer1M: pricing.cachedInputPer1M === undefined ? "" : String(pricing.cachedInputPer1M),
+          } : current);
+        })
+        .catch(() => {
+          // Manual entry stays available when no suggestion can be loaded.
+        });
+    }, 320);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [api, form.model, models]);
+
+  const requestedModel = form.model.trim();
+  const billingTarget = billingTargetFor(requestedModel, suggestion);
+
+  const save = async () => {
+    // An alias is priced through the model it serves; saving the alias id
+    // itself would never apply to routed traffic.
+    const model = billingTarget;
     const inputPer1M = Number(form.inputPer1M);
     const outputPer1M = Number(form.outputPer1M);
     const cachedInputPer1M = numberOrUndefined(form.cachedInputPer1M);
@@ -165,7 +255,12 @@ export function ModelPricingPanel() {
       });
       setBilling((result?.billing ?? {}) as Record<string, DashboardModelBillingRate>);
       setForm(EMPTY_FORM);
-      setNotice(t("Price saved."));
+      setSuggestion(null);
+      setNotice(
+        model !== requestedModel
+          ? t("Price saved for the alias target {model}.", { model })
+          : t("Price saved."),
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : t("The price could not be saved."));
     } finally {
@@ -174,6 +269,8 @@ export function ModelPricingPanel() {
   };
 
   const edit = (model: string, rate: DashboardModelBillingRate) => {
+    skipSuggestionFor.current = model.trim();
+    setSuggestion(null);
     setForm({
       model,
       inputPer1M: String(rate.inputPer1M),
@@ -309,9 +406,22 @@ export function ModelPricingPanel() {
           />
         </label>
       </form>
+      {suggestion && (
+        <p className="pricing-suggestion" role="status">
+          {suggestion.saved
+            ? suggestion.viaAlias
+              ? t("Price saved for the alias target {model}.", { model: suggestion.resolvedModel })
+              : t("Saved price for {model}.", { model: suggestion.resolvedModel })
+            : suggestion.pricing
+              ? suggestion.viaAlias
+                ? t("Alias {model}: prices apply to the served model {resolvedModel}.", { model: suggestion.model, resolvedModel: suggestion.resolvedModel })
+                : t("Public catalog price suggested for {model}.", { model: suggestion.resolvedModel })
+              : t("No public catalog price is known for {model}.", { model: suggestion.model })}
+        </p>
+      )}
       <div className="inline" style={{ gap: 8, flexWrap: "wrap", marginTop: 12 }}>
         <button className="btn" type="button" disabled={busy || !form.model.trim()} onClick={() => void save()}>
-          {busy ? t("Saving…") : form.model && billing[form.model] ? t("Update price") : t("Save price")}
+          {busy ? t("Saving…") : billingTarget && billing[billingTarget] ? t("Update price") : t("Save price")}
         </button>
         {form.model && (
           <button className="btn ghost" type="button" disabled={busy} onClick={() => setForm(EMPTY_FORM)}>
