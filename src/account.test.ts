@@ -134,3 +134,37 @@ test("product tips reject a value that is not a boolean", async (t) => {
     { ok: false, status: 400, error: "invalid_product_tips" },
   );
 });
+
+test("the weekly recap can be turned off and on without losing its token", async (t) => {
+  const { store, user } = await makeStore(t);
+  await store.patchUser(user.id, {
+    weeklyEmails: {
+      lastSentFor: "2026-11-22T17:00:00.000Z",
+      token: "weekly-unsubscribe-token-value",
+    },
+  });
+
+  const off = await updateOwnAccount(store, user.id, { weeklyRecap: false });
+  assert.equal(off.ok, true);
+  if (!off.ok) return;
+  assert.ok(off.user.weeklyEmails?.optedOutAt);
+  assert.equal(
+    off.user.weeklyEmails?.lastSentFor,
+    "2026-11-22T17:00:00.000Z",
+  );
+  assert.equal(off.user.weeklyEmails?.token, "weekly-unsubscribe-token-value");
+
+  const on = await updateOwnAccount(store, user.id, { weeklyRecap: true });
+  assert.equal(on.ok, true);
+  if (!on.ok) return;
+  assert.equal(on.user.weeklyEmails?.optedOutAt, undefined);
+  assert.equal(on.user.weeklyEmails?.token, "weekly-unsubscribe-token-value");
+});
+
+test("the weekly recap rejects a value that is not a boolean", async (t) => {
+  const { store, user } = await makeStore(t);
+  assert.deepEqual(
+    await updateOwnAccount(store, user.id, { weeklyRecap: "yes" }),
+    { ok: false, status: 400, error: "invalid_weekly_recap" },
+  );
+});

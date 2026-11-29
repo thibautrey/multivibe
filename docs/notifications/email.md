@@ -136,6 +136,7 @@ English subject, an HTML alternative and a plain-text alternative.
 | `onboarding_create_api_key` | `{ ctaUrl?, unsubscribeUrl? }` | `Create your first MultiVibe API key` |
 | `onboarding_first_request` | `{ ctaUrl?, unsubscribeUrl? }` | `Make your first request through MultiVibe` |
 | `onboarding_explore_features` | `{ ctaUrl?, unsubscribeUrl? }` | `Get more out of MultiVibe` |
+| `weekly_digest` | `{ periodLabel, requests, successRate, activeDays, tokensInput, tokensOutput, tokensTotal, costUsd, avgLatencyMs, topModel?, busiestDay?, ctaUrl?, unsubscribeUrl? }` | `Your MultiVibe week in numbers` |
 | `member_invite` | `{ inviteUrl, expiresAt?, instanceName? }` | `You're invited to MultiVibe` |
 
 Amounts are rendered in USD with `Intl.NumberFormat("en-US", { style:
@@ -197,6 +198,48 @@ or the **Product emails** toggle in Account settings, sets `optedOutAt` and
 stops the journey. Transactional account emails are unaffected.
 
 Disable the whole journey with `MULTIVIBE_ONBOARDING_EMAILS=false`.
+
+### Weekly usage recap
+
+`src/weekly-digest/digest.ts` sends one recap per week to members who used the
+API. The send instant is **Sunday 18:00 in the server timezone** (set `TZ` on
+the container to match the household); the covered window is the seven local
+days ending at that instant.
+
+A scheduler tick runs every 15 minutes and sends the most recent Sunday 18:00
+recap as soon as it is due, so an instance that was down for the evening
+catches up on the next start instead of losing the week. A member is emailed
+only when the report for the window contains at least one request; every other
+member is counted and skipped.
+
+| Number | Source |
+| --- | --- |
+| Requests, success rate, errors | Client traces in the analytics index |
+| Input, output and total tokens | Provider attempts in the analytics index |
+| Estimated cost, average response time | Priced attempts and client latency |
+| Top model | Most used model among the window's attempts |
+| Active days, busiest day | Hourly timeseries, grouped by local calendar day |
+
+The window is queried through the exact user-scoped `stats` analytics report,
+never through `user.usage`, whose counters cover a billing period rather than a
+week. The numbers therefore include requests from before a subscription window
+reset and exclude another member's traffic by construction.
+
+Idempotency is per member and per week: `weeklyEmails.lastSentFor` stores the
+send instant and is written only after the transport reports `sent`. A failed
+delivery is retried by the next tick, while members already served are skipped,
+and a restart never re-sends the same week. The unsubscribe token is written
+before the first send so the footer link works immediately.
+
+Delivery is opt-out and separate from product tips. Every recap links to
+`GET /unsubscribe/weekly?token=…`, which only renders a confirmation page; the
+`POST` behind its button, or the **Send me a weekly usage recap on Sunday
+evening** preference on the account's **Notifications** page, sets
+`weeklyEmails.optedOutAt` and stops the recap. The message also
+carries a `List-Unsubscribe` header so the mail client can offer its own
+unsubscribe control. Transactional account emails are unaffected.
+
+Disable the whole recap with `MULTIVIBE_WEEKLY_DIGEST=false`.
 
 ### Adding an event
 
@@ -297,6 +340,9 @@ An empty list only means no attempt was recorded since this version started.
 
 - All interpolated values are HTML-escaped before entering the layout or an
   attribute; headers are collapsed to a single line.
+- Extra message headers (today only `List-Unsubscribe`) are allow-listed by
+  name and value, and can never shadow `From`, `To`, `Subject` or another header
+  the MIME builder writes itself.
 - CTA links allow only absolute `http:`/`https:` URLs.
 - Emails contain no secrets, API keys, credentials or full payment
   identifiers. Payment ids are intentionally not part of any template.
@@ -313,7 +359,9 @@ An empty list only means no attempt was recorded since this version started.
 npx tsc -b
 npx tsx --test src/notifications/email.test.ts \
   src/notifications/google.test.ts \
-  src/routes/admin/notifications.test.ts
+  src/routes/admin/notifications.test.ts \
+  src/weekly-digest/digest.test.ts \
+  src/weekly-digest/unsubscribe.test.ts
 ```
 
 The suites cover disabled and incomplete configuration, each event's subject

@@ -33,6 +33,46 @@ export function formatUsd(value: number): string {
   return USD_FORMATTER.format(Number.isFinite(value) ? value : 0);
 }
 
+const INTEGER_FORMATTER = new Intl.NumberFormat("en-US", {
+  maximumFractionDigits: 0,
+});
+
+const COMPACT_FORMATTER = new Intl.NumberFormat("en-US", {
+  notation: "compact",
+  maximumFractionDigits: 1,
+});
+
+const PERCENT_FORMATTER = new Intl.NumberFormat("en-US", {
+  maximumFractionDigits: 1,
+});
+
+function formatCount(value: number): string {
+  return INTEGER_FORMATTER.format(Number.isFinite(value) ? Math.round(value) : 0);
+}
+
+/** Token volumes read better as `2.4M` than as a long exact number. */
+function formatCompact(value: number): string {
+  return COMPACT_FORMATTER.format(Number.isFinite(value) ? value : 0);
+}
+
+function formatPercent(value: number): string {
+  const bounded = Number.isFinite(value) ? Math.max(0, Math.min(100, value)) : 0;
+  return `${PERCENT_FORMATTER.format(bounded)}%`;
+}
+
+function formatLatency(value: number): string {
+  if (!Number.isFinite(value) || value <= 0) return "—";
+  return value >= 1_000
+    ? `${(value / 1_000).toFixed(value >= 10_000 ? 0 : 1)} s`
+    : `${Math.round(value)} ms`;
+}
+
+/** Keep a provider model id readable inside a narrow email column. */
+function shortLabel(value: string, max = 44): string {
+  const clean = plainText(value);
+  return clean.length > max ? `${clean.slice(0, max - 1)}…` : clean;
+}
+
 /** Collapse control characters/newlines so a value cannot forge a header or line. */
 function plainText(value: unknown): string {
   return String(value ?? "")
@@ -110,17 +150,24 @@ type TemplateContext = {
 
 type DetailRow = { label: string; value: string };
 
+/** A rounded tile in the two-column metrics grid used by data-heavy emails. */
+type MetricTile = { label: string; value: string; hint?: string };
+
 type TemplateOutput = {
   subject: string;
   preheader: string;
   heading: string;
   intro: string;
   details: DetailRow[];
+  /** Optional stat grid rendered above the CTA. */
+  metrics?: MetricTile[];
   ctaLabel: string;
   ctaUrl: string;
   footerNote?: string;
   /** Optional footer link, for example a one-click unsubscribe. */
   footerLink?: { label: string; url: string };
+  /** Optional transport headers, for example `List-Unsubscribe`. */
+  headers?: Record<string, string>;
 };
 
 const TEMPLATES: {
@@ -258,6 +305,77 @@ const TEMPLATES: {
       ctaLabel: "Open Activity",
       fallbackPath: "/?tab=tracing",
     }),
+  weekly_digest: (data, context) => {
+    const requests = Math.max(
+      0,
+      Math.round(Number.isFinite(data.requests) ? data.requests : 0),
+    );
+    const activeDays = Math.max(
+      0,
+      Math.min(7, Math.round(Number.isFinite(data.activeDays) ? data.activeDays : 0)),
+    );
+    const tokensTotal = Number.isFinite(data.tokensTotal) ? data.tokensTotal : 0;
+    const tokensInput = Number.isFinite(data.tokensInput) ? data.tokensInput : 0;
+    const tokensOutput = Number.isFinite(data.tokensOutput) ? data.tokensOutput : 0;
+    const successRate = Number.isFinite(data.successRate) ? data.successRate : 100;
+    const metrics: MetricTile[] = [
+      { label: "Requests", value: formatCount(requests) },
+      { label: "Success rate", value: formatPercent(successRate) },
+      { label: "Active days", value: `${activeDays} of 7` },
+      {
+        label: "Tokens",
+        value: formatCompact(tokensTotal),
+        hint: `${formatCompact(tokensInput)} in · ${formatCompact(tokensOutput)} out`,
+      },
+      { label: "Estimated cost", value: formatUsd(data.costUsd) },
+      { label: "Average response", value: formatLatency(data.avgLatencyMs) },
+    ];
+    const details: DetailRow[] = [
+      {
+        label: "Period",
+        value: plainText(data.periodLabel) || "Last 7 days",
+      },
+    ];
+    const topModel = typeof data.topModel === "string" ? shortLabel(data.topModel) : "";
+    if (topModel) {
+      const modelRequests = Math.max(0, Math.round(Number(data.topModelRequests ?? 0)));
+      details.push({
+        label: "Top model",
+        value: modelRequests
+          ? `${topModel} · ${formatCount(modelRequests)} requests`
+          : topModel,
+      });
+    }
+    const busiestDay = typeof data.busiestDay === "string" ? shortLabel(data.busiestDay, 20) : "";
+    if (busiestDay) {
+      const dayRequests = Math.max(0, Math.round(Number(data.busiestDayRequests ?? 0)));
+      details.push({
+        label: "Busiest day",
+        value: dayRequests ? `${busiestDay} · ${formatCount(dayRequests)} requests` : busiestDay,
+      });
+    }
+    const unsubscribeUrl = safeHttpUrl(data.unsubscribeUrl);
+    return {
+      subject: "Your MultiVibe week in numbers",
+      preheader: `${formatCount(requests)} requests, ${formatCompact(tokensTotal)} tokens and ${activeDays} active days.`,
+      heading: "Your week on MultiVibe",
+      intro: `${greeting(context.recipientName)} here is your week in numbers: ${formatCount(requests)} ${requests === 1 ? "request" : "requests"} across ${activeDays} ${activeDays === 1 ? "day" : "days"}, with a ${formatPercent(successRate)} success rate.`,
+      details,
+      metrics,
+      ctaLabel: "Open Activity",
+      ctaUrl: safeHttpUrl(data.ctaUrl) ?? `${appBaseUrl(context.appUrl)}/?tab=tracing`,
+      ...(unsubscribeUrl
+        ? {
+            footerLink: {
+              label: "Unsubscribe from weekly recaps",
+              url: unsubscribeUrl,
+            },
+            // Native unsubscribe affordance in clients that honor RFC 2369.
+            headers: { "List-Unsubscribe": `<${unsubscribeUrl}>` },
+          }
+        : {}),
+    };
+  },
   member_invite: (data, context) => {
     const inviteUrl =
       safeHttpUrl(data.inviteUrl) ?? `${appBaseUrl(context.appUrl)}/`;
@@ -303,6 +421,8 @@ function buildTemplate(
       return TEMPLATES.credit_added(event.data, context);
     case "spend_limit_reached":
       return TEMPLATES.spend_limit_reached(event.data, context);
+    case "weekly_digest":
+      return TEMPLATES.weekly_digest(event.data, context);
     case "test_email":
       return TEMPLATES.test_email(event.data, context);
     case "onboarding_connect_provider":
@@ -327,7 +447,27 @@ function buildTemplate(
   }
 }
 
+/** Two-column stat cards; a table keeps the grid intact in email clients. */
+function renderMetrics(metrics: MetricTile[]): string {
+  if (!metrics.length) return "";
+  const card = (metric: MetricTile) => `<div style="background-color:#0f1714;border:1px solid #2c3930;border-radius:12px;padding:14px 16px;">
+    <div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;font-size:12px;line-height:16px;color:#91a59f;text-transform:uppercase;letter-spacing:0.04em;">${escapeHtml(metric.label)}</div>
+    <div style="margin-top:6px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;font-size:22px;line-height:28px;font-weight:800;letter-spacing:-0.01em;color:#edf5f2;">${escapeHtml(metric.value)}</div>
+    ${metric.hint ? `<div style="margin-top:4px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;font-size:12px;line-height:16px;color:#91a59f;">${escapeHtml(metric.hint)}</div>` : ""}
+  </div>`;
+  const rows: string[] = [];
+  for (let index = 0; index < metrics.length; index += 2) {
+    const left = `<td width="50%" valign="top" style="padding:0 5px 10px 0;">${card(metrics[index])}</td>`;
+    const right = metrics[index + 1]
+      ? `<td width="50%" valign="top" style="padding:0 0 10px 5px;">${card(metrics[index + 1])}</td>`
+      : '<td width="50%"></td>';
+    rows.push(`<tr>${left}${right}</tr>`);
+  }
+  return `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:22px 0 0;">${rows.join("")}</table>`;
+}
+
 function renderHtml(output: TemplateOutput): string {
+  const metricsBlock = renderMetrics(output.metrics ?? []);
   const details = output.details
     .map(
       (detail) => `<tr>
@@ -343,7 +483,7 @@ function renderHtml(output: TemplateOutput): string {
     ? `<p style="margin:0 0 8px;">${escapeHtml(output.footerNote)}</p>`
     : "";
   const footerLink = output.footerLink
-    ? `<p style="margin:0 0 8px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;font-size:12px;line-height:18px;"><a href="${escapeHtml(output.footerLink.url)}" style="color:#91a59f;text-decoration:underline;">${escapeHtml(output.footerLink.label)}</a></p>`
+    ? `<p style="margin:0 0 14px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;font-size:12px;line-height:16px;"><a href="${escapeHtml(output.footerLink.url)}" style="display:inline-block;border:1px solid #2c3930;border-radius:8px;padding:8px 14px;color:#91a59f;text-decoration:none;">${escapeHtml(output.footerLink.label)}</a></p>`
     : "";
 
   return `<!doctype html>
@@ -370,6 +510,7 @@ function renderHtml(output: TemplateOutput): string {
 <td style="padding:24px 32px 0;">
 <h1 style="margin:0 0 14px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;font-size:24px;line-height:32px;font-weight:800;letter-spacing:-0.02em;color:#edf5f2;">${escapeHtml(output.heading)}</h1>
 <p style="margin:0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;font-size:15px;line-height:24px;color:#c2d1cc;">${escapeHtml(output.intro)}</p>
+${metricsBlock}
 ${detailsBlock}
 </td>
 </tr>
@@ -396,6 +537,13 @@ ${footerLink}
 
 function renderText(output: TemplateOutput): string {
   const lines = ["MultiVibe", "", output.heading, "", output.intro];
+  if (output.metrics?.length) {
+    lines.push("");
+    for (const metric of output.metrics) {
+      const hint = metric.hint ? ` (${plainText(metric.hint)})` : "";
+      lines.push(`${plainText(metric.label)}: ${plainText(metric.value)}${hint}`);
+    }
+  }
   if (output.details.length) {
     lines.push("");
     for (const detail of output.details) {
@@ -437,5 +585,6 @@ export function renderNotification(
     subject: output.subject,
     html: renderHtml(output),
     text: renderText(output),
+    ...(output.headers ? { headers: output.headers } : {}),
   };
 }

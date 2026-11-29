@@ -210,8 +210,16 @@ reads their account state: connect a provider account after three days without
 one, create an API key, make a first request, then discover Activity and model
 aliases once traffic flows. It sends at most one tip per member every two days,
 stops after 30 days, and every email carries a one-click unsubscribe link.
-Members can turn tips off in **Account settings → Product emails**; operators
+Members can turn tips off in the account's **Notifications** page; operators
 can disable the whole journey with `MULTIVIBE_ONBOARDING_EMAILS=false`.
+
+Members who used the API during the week also receive a short recap on Sunday at
+18:00 in the server timezone (set `TZ`). It lists their requests, success rate,
+tokens, estimated cost, top model, busiest day and average response time, and it
+is never sent to a member with no request that week. Each recap carries a
+one-click unsubscribe link and a `List-Unsubscribe` header, and the same
+preference is available in the account's **Notifications** page. Operators can
+disable it with `MULTIVIBE_WEEKLY_DIGEST=false`.
 
 </details>
 

@@ -226,6 +226,85 @@ test("every event renders its subject, USD amounts and escaped HTML", () => {
   }
 });
 
+test("the weekly digest renders stat tiles, details and an unsubscribe footer", () => {
+  const rendered = renderNotification(
+    {
+      type: "weekly_digest",
+      data: {
+        periodLabel: "Nov 22 – Nov 29",
+        requests: 142,
+        successRate: 98.6,
+        activeDays: 5,
+        tokensInput: 900_000,
+        tokensOutput: 300_000,
+        tokensTotal: 1_200_000,
+        costUsd: 3.456,
+        avgLatencyMs: 1_234,
+        topModel: "claude-sonnet-4-5",
+        topModelRequests: 90,
+        busiestDay: "Wednesday",
+        busiestDayRequests: 40,
+        ctaUrl: "https://dash.example.test/?tab=tracing",
+        unsubscribeUrl:
+          "https://dash.example.test/unsubscribe/weekly?token=abc123",
+      },
+    },
+    { recipientName: "Sam", appUrl: "https://dash.example.test" },
+  );
+
+  assert.equal(rendered.subject, "Your MultiVibe week in numbers");
+  for (const value of [
+    "Your week on MultiVibe",
+    "142",
+    "98.6%",
+    "5 of 7",
+    "1.2M",
+    "900K in · 300K out",
+    "$3.46",
+    "1.2 s",
+    "Period",
+    "Nov 22 – Nov 29",
+    "Top model",
+    "claude-sonnet-4-5 · 90 requests",
+    "Busiest day",
+    "Wednesday · 40 requests",
+  ]) {
+    assert.ok(rendered.html.includes(value), `HTML should include ${value}`);
+    assert.ok(rendered.text.includes(value), `text should include ${value}`);
+  }
+
+  assert.ok(rendered.html.includes('href="https://dash.example.test/?tab=tracing"'));
+  assert.ok(rendered.html.includes("Unsubscribe from weekly recaps"));
+  assert.deepEqual(rendered.headers, {
+    "List-Unsubscribe":
+      "<https://dash.example.test/unsubscribe/weekly?token=abc123>",
+  });
+
+  const escaped = renderNotification({
+    type: "weekly_digest",
+    data: {
+      periodLabel: "<b>week</b>",
+      requests: 1,
+      successRate: 100,
+      activeDays: 1,
+      tokensInput: 0,
+      tokensOutput: 0,
+      tokensTotal: 0,
+      costUsd: 0,
+      avgLatencyMs: 0,
+      topModel: "<script>alert(1)</script>",
+      unsubscribeUrl: "javascript:alert(1)",
+    },
+  }, { appUrl: "https://app.example.test" });
+  assert.ok(!escaped.html.includes("<b>week</b>"));
+  assert.ok(escaped.html.includes("&lt;b&gt;week&lt;/b&gt;"));
+  assert.ok(!escaped.html.includes("<script>alert(1)</script>"));
+  assert.ok(!escaped.html.includes("javascript:"));
+  assert.equal(escaped.headers, undefined);
+  // With no analytics link the CTA opens the member's own Activity page.
+  assert.match(escaped.html, /https:\/\/app\.example\.test\/\?tab=tracing/);
+});
+
 test("event string fields are escaped in HTML", () => {
   const rendered = renderNotification({
     type: "spend_limit_reached",

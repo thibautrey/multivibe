@@ -136,6 +136,7 @@ import {
   NOTIFICATION_CREDENTIALS_PATH,
   NOTIFICATION_DELIVERY_LOG_PATH,
   MULTIVIBE_ONBOARDING_EMAILS,
+  MULTIVIBE_WEEKLY_DIGEST,
   PUBLIC_DASHBOARD_URL,
 } from "./config.js";
 import { createCloudflareAccessProvisioner } from "./cloudflare-access.js";
@@ -154,6 +155,15 @@ import {
   optOutOfOnboarding,
   renderOnboardingUnsubscribePage,
 } from "./onboarding/unsubscribe.js";
+import {
+  runWeeklyDigest,
+  weeklyDigestSchedule,
+} from "./weekly-digest/digest.js";
+import {
+  findUserByWeeklyDigestToken,
+  optOutOfWeeklyDigest,
+  renderWeeklyDigestUnsubscribePage,
+} from "./weekly-digest/unsubscribe.js";
 import { ModuleManager } from "./module-manager.js";
 import { createBodyParserMiddleware } from "./middleware/decompression.js";
 import http from "node:http";
@@ -1327,6 +1337,97 @@ if (MULTIVIBE_ONBOARDING_EMAILS) {
   onboardingTimer.unref();
 }
 
+/**
+ * Weekly usage recap. Every quarter hour the scheduler checks whether this
+ * week's Sunday 18:00 digest is due; a completed week is remembered in memory
+ * and, per member, in `weeklyEmails.lastSentFor`, so repeated ticks and a
+ * restart never send the same week twice. Members with no request in the
+ * window are counted and left alone. Numbers come from the exact user-scoped
+ * analytics report, not from the account counters, which cover a billing period.
+ */
+if (MULTIVIBE_WEEKLY_DIGEST) {
+  const loadWeeklyMailConfig = () =>
+    resolveMailConfig({
+      credentialsPath: NOTIFICATION_CREDENTIALS_PATH,
+      appUrl: PUBLIC_DASHBOARD_URL,
+    });
+  const weeklyNotifications = createNotificationService({
+    deliveryLog: notificationDeliveryLog,
+    loadConfig: loadWeeklyMailConfig,
+  });
+  const queryAnalytics = traceManager.queryAnalytics;
+  let weeklyRun: Promise<void> | undefined;
+  let completedPeriod: string | undefined;
+  let retryAt = 0;
+  const runWeekly = (): Promise<void> => {
+    if (weeklyRun) return weeklyRun;
+    const now = Date.now();
+    const schedule = weeklyDigestSchedule(now);
+    if (now < retryAt || completedPeriod === schedule.key) {
+      return Promise.resolve();
+    }
+    if (!queryAnalytics) {
+      console.warn(
+        "Weekly digest: trace analytics is unavailable; skipping the recap",
+      );
+      completedPeriod = schedule.key;
+      return Promise.resolve();
+    }
+    const analytics = traceManager.getPersistenceStatus?.().analytics;
+    if (analytics && (!analytics.ready || analytics.error)) {
+      // Indexing catches up in the background; retry on a later tick.
+      return Promise.resolve();
+    }
+    weeklyRun = runWeeklyDigest({
+      store,
+      now,
+      schedule,
+      appUrl: PUBLIC_DASHBOARD_URL,
+      report: ({ userId, sinceMs, untilMs }) =>
+        queryAnalytics("stats", { userId, sinceMs, untilMs }),
+      send: (user, event) =>
+        weeklyNotifications.notifyUserEvent(store, user.id, event),
+      mailReady: async () => {
+        const config = await loadWeeklyMailConfig();
+        return config.enabled && hasCompleteMailConfig(config);
+      },
+      logger: { warn: (message) => console.warn(message) },
+    })
+      .then((result) => {
+        if (result.failed.length) {
+          // Back off an hour before retrying the failed members.
+          retryAt = now + 60 * 60 * 1_000;
+        } else if (result.skipped !== "not_configured") {
+          completedPeriod = schedule.key;
+        }
+        if (result.sent.length || result.failed.length) {
+          console.log(
+            `Weekly digest: ${result.sent.length} sent, ${result.failed.length} failed`,
+          );
+        }
+      })
+      .catch((error: unknown) => {
+        retryAt = now + 60 * 60 * 1_000;
+        console.warn(
+          "Weekly digest failed",
+          error instanceof Error ? error.message : String(error),
+        );
+      })
+      .finally(() => {
+        weeklyRun = undefined;
+      });
+    return weeklyRun;
+  };
+  const weeklyBootTimer = setTimeout(() => {
+    void runWeekly();
+  }, 60_000);
+  weeklyBootTimer.unref();
+  const weeklyTimer = setInterval(() => {
+    void runWeekly();
+  }, 15 * 60 * 1_000);
+  weeklyTimer.unref();
+}
+
 function unsubscribeHeaders(res: express.Response): void {
   res.setHeader("cache-control", "no-store");
   res.setHeader("referrer-policy", "no-referrer");
@@ -1367,6 +1468,43 @@ app.post(
       .type("html")
       .send(
         renderOnboardingUnsubscribePage({
+          status: user ? "done" : "invalid",
+          token,
+        }),
+      );
+  },
+);
+/** Same confirmation-then-POST contract as the onboarding unsubscribe link. */
+app.get(
+  "/unsubscribe/weekly",
+  async (req, res) => {
+    const token = typeof req.query.token === "string" ? req.query.token : "";
+    const user = findUserByWeeklyDigestToken(await store.listUsers(), token);
+    const status = !user
+      ? "invalid"
+      : user.weeklyEmails?.optedOutAt
+        ? "done"
+        : "confirm";
+    unsubscribeHeaders(res);
+    res
+      .status(user ? 200 : 404)
+      .type("html")
+      .send(renderWeeklyDigestUnsubscribePage({ status, token }));
+  },
+);
+
+app.post(
+  "/unsubscribe/weekly",
+  express.urlencoded({ extended: false, limit: "4kb" }),
+  async (req, res) => {
+    const token = typeof req.body?.token === "string" ? req.body.token : "";
+    const user = await optOutOfWeeklyDigest(store, token);
+    unsubscribeHeaders(res);
+    res
+      .status(user ? 200 : 404)
+      .type("html")
+      .send(
+        renderWeeklyDigestUnsubscribePage({
           status: user ? "done" : "invalid",
           token,
         }),

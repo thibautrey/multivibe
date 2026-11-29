@@ -67,6 +67,20 @@ export function formatAddress(value: string): string {
   return `${needsQuotes ? `"${name.replace(/(["\\])/g, "\\$1")}"` : encoded} <${address}>`;
 }
 
+/** Headers `buildMimeMessage` writes itself; extras may not shadow them. */
+const RESERVED_MIME_HEADERS = new Set([
+  "from",
+  "to",
+  "cc",
+  "bcc",
+  "reply-to",
+  "subject",
+  "date",
+  "mime-version",
+  "content-type",
+  "content-transfer-encoding",
+]);
+
 function base64Lines(value: Buffer): string {
   return value
     .toString("base64")
@@ -81,11 +95,22 @@ function base64Lines(value: Buffer): string {
  */
 export function buildMimeMessage(message: EmailMessage): string {
   const boundary = `multivibe-${crypto.randomBytes(12).toString("hex")}`;
+  // Extra headers are allow-listed by shape and sanitized: an event template
+  // may add `List-Unsubscribe`, never an arbitrary header from user input, and
+  // never a duplicate of a header this function already writes.
+  const extraHeaders = Object.entries(message.headers ?? {})
+    .filter(
+      ([name]) =>
+        /^[A-Za-z0-9-]{1,64}$/.test(name) &&
+        !RESERVED_MIME_HEADERS.has(name.toLowerCase()),
+    )
+    .map(([name, value]) => `${name}: ${sanitizeHeaderValue(String(value ?? ""))}`);
   const headers = [
     `From: ${formatAddress(message.from)}`,
     `To: ${formatAddress(message.to)}`,
     `Subject: ${encodeHeaderText(message.subject)}`,
     ...(message.replyTo ? [`Reply-To: ${formatAddress(message.replyTo)}`] : []),
+    ...extraHeaders,
     "MIME-Version: 1.0",
     `Content-Type: multipart/alternative; boundary="${boundary}"`,
     `Date: ${new Date().toUTCString()}`,

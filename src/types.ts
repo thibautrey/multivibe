@@ -648,6 +648,20 @@ export type UserOnboardingEmails = {
   token?: string;
 };
 
+/**
+ * Per-member state of the weekly usage recap email.
+ *
+ * `lastSentFor` is the ISO instant (UTC) of the recap already delivered, which
+ * makes the weekly run idempotent across restarts and repeated scheduler ticks.
+ * The token authenticates the one-click unsubscribe link and is written before
+ * the first send so the footer link works as soon as the message arrives.
+ */
+export type UserWeeklyDigestEmails = {
+  lastSentFor?: string;
+  optedOutAt?: number;
+  token?: string;
+};
+
 export type User = {
   id: string;
   email: string;
@@ -685,6 +699,8 @@ export type User = {
   accountedTraceIds?: string[];
   /** Onboarding product-tip journey state; absent means nothing sent yet. */
   onboardingEmails?: UserOnboardingEmails;
+  /** Weekly usage recap state; absent means no recap sent and no opt-out. */
+  weeklyEmails?: UserWeeklyDigestEmails;
   createdAt: number;
   updatedAt: number;
   lastLoginAt?: number;
@@ -713,6 +729,8 @@ export type PublicUser = {
   inviteExpiresAt?: number;
   /** False when the member opted out of onboarding product tips. */
   productTips: boolean;
+  /** False when the member opted out of the weekly usage recap. */
+  weeklyRecap: boolean;
 };
 
 export type StoreFile = {
