@@ -194,7 +194,8 @@ Delivery is opt-out. The journey stores a random `onboardingEmails.token` before
 the send, and every email footer links to
 `GET /unsubscribe/onboarding?token=…`. That GET only renders a confirmation
 page; a link prefetcher cannot unsubscribe anyone. The `POST` behind its button,
-or the **Product emails** toggle in Account settings, sets `optedOutAt` and
+or the **Send me product tips and onboarding guidance** preference on the
+account's **Notifications** page, sets `optedOutAt` and
 stops the journey. Transactional account emails are unaffected.
 
 Disable the whole journey with `MULTIVIBE_ONBOARDING_EMAILS=false`.
@@ -206,11 +207,11 @@ API. The send instant is **Sunday 18:00 in the server timezone** (set `TZ` on
 the container to match the household); the covered window is the seven local
 days ending at that instant.
 
-A scheduler tick runs every 15 minutes and sends the most recent Sunday 18:00
-recap as soon as it is due, so an instance that was down for the evening
-catches up on the next start instead of losing the week. A member is emailed
-only when the report for the window contains at least one request; every other
-member is counted and skipped.
+A scheduler tick runs every 15 minutes. A recap stays shippable for 12 hours
+after its Sunday 18:00 instant, so a short outage is caught up on the next
+start, while enabling the feature or restarting later in the week never emails
+a stale week. A member is emailed only when the report for the window contains
+at least one request; every other member is counted and skipped.
 
 | Number | Source |
 | --- | --- |
