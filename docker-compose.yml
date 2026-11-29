@@ -36,6 +36,10 @@ services:
       - SMTP_REPLY_TO=${SMTP_REPLY_TO:-}
       # Onboarding product-tip journey; enabled unless set to false.
       - MULTIVIBE_ONBOARDING_EMAILS=${MULTIVIBE_ONBOARDING_EMAILS:-}
+      # Weekly usage recap (Sunday 18:00, server timezone); enabled unless set to false.
+      - MULTIVIBE_WEEKLY_DIGEST=${MULTIVIBE_WEEKLY_DIGEST:-}
+      # Server timezone, used by the weekly recap schedule.
+      - TZ=${TZ:-UTC}
       # Dashboard-managed provider (Google Workspace) and its OAuth redirect URI.
       - MULTIVIBE_PUBLIC_URL=${MULTIVIBE_PUBLIC_URL:-}
       # Passkeys bind to the origin the browser sees. Behind a proxy set the

@@ -40,6 +40,7 @@ export function createSmtpTransport(config: SmtpConfig): EmailTransport {
         subject: message.subject,
         text: message.text,
         html: message.html,
+        headers: message.headers,
       });
       return {
         messageId: typeof info.messageId === "string" ? info.messageId : undefined,

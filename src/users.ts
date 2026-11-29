@@ -473,6 +473,7 @@ export function publicUser(user: User): PublicUser {
       ? { invitePending: true, inviteExpiresAt: user.invite.expiresAt }
       : {}),
     productTips: !user.onboardingEmails?.optedOutAt,
+    weeklyRecap: !user.weeklyEmails?.optedOutAt,
   };
 }
 

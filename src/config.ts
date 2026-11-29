@@ -416,6 +416,13 @@ export const NOTIFICATION_DELIVERY_LOG_PATH =
 export const MULTIVIBE_ONBOARDING_EMAILS =
   (process.env.MULTIVIBE_ONBOARDING_EMAILS ?? "").trim().toLowerCase() !== "false";
 /**
+ * Weekly usage recap. It is on by default once account email is configured and
+ * goes out on Sunday at 18:00 in the server timezone; set this to `false` to
+ * keep it off on this instance.
+ */
+export const MULTIVIBE_WEEKLY_DIGEST =
+  (process.env.MULTIVIBE_WEEKLY_DIGEST ?? "").trim().toLowerCase() !== "false";
+/**
  * Exact public dashboard URL used to build the Google OAuth redirect URI. Must
  * match what is registered in Google Cloud, which rejects loopback unless the
  * client is a Desktop type; set it when the dashboard is proxied.

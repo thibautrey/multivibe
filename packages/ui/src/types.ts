@@ -775,6 +775,8 @@ export type DashboardUser = {
   inviteExpiresAt?: number;
   /** False when the member opted out of onboarding product tips. */
   productTips: boolean;
+  /** False when the member opted out of the weekly usage recap. */
+  weeklyRecap: boolean;
 };
 
 export type DashboardSession = {

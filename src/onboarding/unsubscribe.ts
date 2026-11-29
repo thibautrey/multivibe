@@ -1,6 +1,7 @@
 import type { AccountStore } from "../store.js";
 import type { User } from "../types.js";
 import { escapeHtml } from "../notifications/templates.js";
+import { unsubscribePageShell as page } from "../notifications/unsubscribe-page.js";
 
 /** Tokens are 32 random bytes in base64url; reject anything obviously wrong. */
 const MIN_TOKEN_LENGTH = 20;
@@ -40,35 +41,6 @@ export async function optOutOfOnboarding(
   return updated ?? null;
 }
 
-function page(title: string, body: string): string {
-  return `<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="robots" content="noindex,nofollow">
-<title>${escapeHtml(title)} · MultiVibe</title>
-</head>
-<body style="margin:0;padding:0;background:#0b1210;color:#edf5f2;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;">
-<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background:#0b1210;">
-<tr>
-<td align="center" style="padding:48px 16px;">
-<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="max-width:520px;background:#141d19;border:1px solid #2c3930;border-radius:16px;">
-<tr>
-<td style="padding:30px 32px 32px;">
-<div style="font-size:22px;line-height:28px;font-weight:800;letter-spacing:-0.02em;">Multi<span style="color:#72f7b9;">Vibe</span></div>
-<h1 style="margin:22px 0 12px;font-size:22px;line-height:30px;font-weight:800;">${escapeHtml(title)}</h1>
-${body}
-</td>
-</tr>
-</table>
-</td>
-</tr>
-</table>
-</body>
-</html>`;
-}
-
 /**
  * Confirmation before opting out: mail scanners and link prefetchers request
  * the GET page, and only the POST behind the button changes the preference.
@@ -80,14 +52,14 @@ export function renderOnboardingUnsubscribePage(input: {
   if (input.status === "invalid") {
     return page(
       "This link is no longer valid",
-      `<p style="margin:0;color:#c2d1cc;font-size:15px;line-height:24px;">This unsubscribe link is unknown or has expired. Sign in and open <a href="/?tab=account" style="color:#72f7b9;">Account settings</a> to manage product emails.</p>`,
+      `<p style="margin:0;color:#c2d1cc;font-size:15px;line-height:24px;">This unsubscribe link is unknown or has expired. Sign in and open <a href="/?tab=notifications" style="color:#72f7b9;">Email preferences</a> to manage product emails.</p>`,
     );
   }
   if (input.status === "done") {
     return page(
       "You are unsubscribed from product tips",
       `<p style="margin:0;color:#c2d1cc;font-size:15px;line-height:24px;">MultiVibe will not send you any more onboarding or product-tip emails. Account, security and billing emails about your membership are unaffected.</p>
-<p style="margin:14px 0 0;color:#91a59f;font-size:13px;line-height:20px;">You can turn product tips back on in <a href="/?tab=account" style="color:#72f7b9;">Account settings</a>.</p>`,
+<p style="margin:14px 0 0;color:#91a59f;font-size:13px;line-height:20px;">You can turn product tips back on in <a href="/?tab=notifications" style="color:#72f7b9;">Email preferences</a>.</p>`,
     );
   }
   return page(

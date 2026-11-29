@@ -54,6 +54,26 @@ test("headers cannot be forged through the subject, sender or recipient", () => 
   assert.equal(mime.split("\r\n").filter((line) => /^Subject:/.test(line)).length, 1);
 });
 
+test("extra headers are sanitized and cannot shadow the message headers", () => {
+  const mime = buildMimeMessage({
+    ...MESSAGE,
+    headers: {
+      "List-Unsubscribe": "<https://dash.example.test/unsubscribe/weekly?token=abc>",
+      "Subject": "forged",
+      "Bad Header": "ignored",
+      "X-Trace": "ok\r\nBcc: thief@example.test",
+    },
+  });
+  assert.match(
+    mime,
+    /\r\nList-Unsubscribe: <https:\/\/dash\.example\.test\/unsubscribe\/weekly\?token=abc>\r\n/,
+  );
+  assert.equal(mime.split("\r\n").filter((line) => /^Subject:/.test(line)).length, 1);
+  assert.equal(mime.split("\r\n").filter((line) => /^Bcc:/i.test(line)).length, 0);
+  assert.ok(!mime.includes("Bad Header:"));
+  assert.ok(!mime.includes("forged"));
+});
+
 test("a non-ASCII subject is RFC 2047 encoded and a display name quoted", () => {
   const mime = buildMimeMessage({
     ...MESSAGE,

@@ -16,6 +16,8 @@ export type AccountUpdateInput = {
   currentPassword?: unknown;
   /** Opt in or out of onboarding product tips. */
   productTips?: unknown;
+  /** Opt in or out of the weekly usage recap. */
+  weeklyRecap?: unknown;
 };
 
 const MAX_NAME_LENGTH = 80;
@@ -80,6 +82,23 @@ export async function updateOwnAccount(
       if (wantsTips) delete next.optedOutAt;
       else next.optedOutAt = Date.now();
       patch.onboardingEmails = next;
+    }
+  }
+
+  if (input.weeklyRecap !== undefined) {
+    if (typeof input.weeklyRecap !== "boolean") {
+      return { ok: false, status: 400, error: "invalid_weekly_recap" };
+    }
+    const wantsRecap = input.weeklyRecap;
+    const optedOut = Boolean(user.weeklyEmails?.optedOutAt);
+    // The token and the delivered week survive an opt-out, so turning the
+    // recap back on resumes the schedule without breaking old unsubscribe links.
+    if (wantsRecap === optedOut) {
+      const current = user.weeklyEmails ?? {};
+      const next = { ...current };
+      if (wantsRecap) delete next.optedOutAt;
+      else next.optedOutAt = Date.now();
+      patch.weeklyEmails = next;
     }
   }
 

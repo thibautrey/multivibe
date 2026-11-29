@@ -179,6 +179,27 @@ export function AccountTab({
     }
   };
 
+  const saveWeeklyRecap = async (enabled: boolean) => {
+    if (!user || readOnly) return;
+    setTipsBusy(true);
+    setTipsError("");
+    setTipsStatus("");
+    try {
+      const result = (await api("auth/account", {
+        method: "PATCH",
+        body: JSON.stringify({ weeklyRecap: enabled }),
+      })) as { user: DashboardUser };
+      if (result?.user) onUser(result.user);
+      setTipsStatus(
+        enabled ? t("Weekly recaps are on.") : t("Weekly recaps are off."),
+      );
+    } catch {
+      setTipsError(t("Your email preferences could not be saved."));
+    } finally {
+      setTipsBusy(false);
+    }
+  };
+
   const savePassword = async (event: React.FormEvent) => {
     event.preventDefault();
     if (readOnly) return;
@@ -370,9 +391,9 @@ export function AccountTab({
           <section className="panel" aria-labelledby="account-emails-title">
             <div className="section-split-header">
               <div>
-                <h2 id="account-emails-title" className="account-section-title"><MailIcon /> {t("Product emails")}</h2>
+                <h2 id="account-emails-title" className="account-section-title"><MailIcon /> {t("Email preferences")}</h2>
                 <p className="muted">
-                  {t("Occasional tips that help you discover providers, API keys and features. Account, security and billing emails are always sent.")}
+                  {t("Optional updates about your account. Account, security and billing emails are always sent.")}
                 </p>
               </div>
             </div>
@@ -385,6 +406,21 @@ export function AccountTab({
               />
               <span>{t("Send me product tips and onboarding guidance")}</span>
             </label>
+            <p className="field-help">
+              {t("Occasional tips that help you discover providers, API keys and features.")}
+            </p>
+            <label className="inline">
+              <input
+                type="checkbox"
+                checked={user.weeklyRecap !== false}
+                disabled={tipsBusy || readOnly}
+                onChange={(event) => void saveWeeklyRecap(event.target.checked)}
+              />
+              <span>{t("Send me a weekly usage recap on Sunday evening")}</span>
+            </label>
+            <p className="field-help">
+              {t("Requests, tokens and spend for the last seven days, every Sunday at 18:00.")}
+            </p>
             {tipsError && <div className="error" role="alert">{tipsError}</div>}
             {tipsStatus && <div className="notice" role="status">{tipsStatus}</div>}
           </section>

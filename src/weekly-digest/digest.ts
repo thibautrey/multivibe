@@ -1,0 +1,387 @@
+import { randomBytes } from "node:crypto";
+import { MULTIVIBE_CLOUD_API_BASE_URL } from "../config.js";
+import type {
+  NotificationEvent,
+  NotificationResult,
+} from "../notifications/types.js";
+import type { User, UserWeeklyDigestEmails } from "../types.js";
+
+/**
+ * The recap is sent on Sunday at 18:00 in the server's local timezone.
+ *
+ * The instance keeps its members on one schedule, so the timestamps are read
+ * from the process timezone (set `TZ` in the container to match the household)
+ * rather than guessed from each member's address.
+ */
+export const WEEKLY_DIGEST_WEEKDAY = 0;
+export const WEEKLY_DIGEST_HOUR = 18;
+
+const PERIOD_FORMATTER = new Intl.DateTimeFormat("en-US", {
+  month: "short",
+  day: "numeric",
+});
+
+const WEEKDAY_FORMATTER = new Intl.DateTimeFormat("en-US", {
+  weekday: "long",
+});
+
+/** The window a recap covers: the seven days ending at its send instant. */
+export type WeeklyDigestSchedule = {
+  /** Epoch ms of the Sunday 18:00 send instant. */
+  sendAt: number;
+  /** Epoch ms of the window start, exactly seven local days earlier. */
+  sinceMs: number;
+  /** Epoch ms of the window end; equal to `sendAt`. */
+  untilMs: number;
+  /** Stable id of the week, used to make a send idempotent. */
+  key: string;
+};
+
+/**
+ * Most recent Sunday 18:00 at or before `now`, and the seven days before it.
+ *
+ * The function always returns a send instant in the past, so a server that was
+ * down during the evening catches up on its next tick instead of losing the
+ * week. Calendar arithmetic uses local dates, so a DST change keeps 18:00.
+ */
+export function weeklyDigestSchedule(now: number): WeeklyDigestSchedule {
+  const date = new Date(now);
+  const sendAt = new Date(
+    date.getFullYear(),
+    date.getMonth(),
+    date.getDate(),
+    WEEKLY_DIGEST_HOUR,
+    0,
+    0,
+    0,
+  );
+  sendAt.setDate(
+    sendAt.getDate() - sendAt.getDay() + WEEKLY_DIGEST_WEEKDAY,
+  );
+  if (sendAt.getTime() > now) sendAt.setDate(sendAt.getDate() - 7);
+  const since = new Date(sendAt);
+  since.setDate(since.getDate() - 7);
+  return {
+    sendAt: sendAt.getTime(),
+    sinceMs: since.getTime(),
+    untilMs: sendAt.getTime(),
+    key: sendAt.toISOString(),
+  };
+}
+
+export function weeklyDigestPeriodLabel(
+  schedule: WeeklyDigestSchedule,
+): string {
+  return `${PERIOD_FORMATTER.format(new Date(schedule.sinceMs))} – ${PERIOD_FORMATTER.format(new Date(schedule.untilMs))}`;
+}
+
+function count(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0
+    ? Math.round(value)
+    : 0;
+}
+
+function nonNegative(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0
+    ? value
+    : 0;
+}
+
+function shortModel(value: string): string {
+  const clean = value.replace(/\s+/g, " ").trim();
+  return clean.length > 48 ? `${clean.slice(0, 47)}…` : clean;
+}
+
+/** The numbers shown in the email, derived once from the analytics report. */
+export type WeeklyDigestStats = {
+  requests: number;
+  successRate: number;
+  activeDays: number;
+  tokensInput: number;
+  tokensOutput: number;
+  tokensTotal: number;
+  costUsd: number;
+  avgLatencyMs: number;
+  topModel?: string;
+  topModelRequests?: number;
+  busiestDay?: string;
+  busiestDayRequests?: number;
+};
+
+function dayKey(at: number): string {
+  const date = new Date(at);
+  return `${date.getFullYear()}-${date.getMonth()}-${date.getDate()}`;
+}
+
+/**
+ * Map one `stats` analytics report to the digest numbers.
+ *
+ * Every field is optional in practice: an instance can run without priced
+ * models, without token usage or without a timeseries. A member with no request
+ * in the window yields `undefined`, which is how the run decides not to email.
+ */
+export function digestStatsFromAnalytics(
+  report: unknown,
+): WeeklyDigestStats | undefined {
+  const stats = (report as { stats?: unknown } | null)?.stats as
+    | { totals?: unknown; models?: unknown; timeseries?: unknown }
+    | undefined;
+  const totals = stats?.totals as Record<string, unknown> | undefined;
+  if (!totals) return undefined;
+
+  const requests = count(totals.requests);
+  if (requests <= 0) return undefined;
+
+  const errors = Math.min(requests, count(totals.errors));
+  const successRate =
+    Math.round(((requests - errors) / requests) * 1_000) / 10;
+  const tokensInput = count(totals.tokensInput);
+  const tokensOutput = count(totals.tokensOutput);
+  const tokensTotal = count(totals.tokensTotal) || tokensInput + tokensOutput;
+
+  let topModel: string | undefined;
+  let topModelRequests: number | undefined;
+  const models = Array.isArray(stats?.models) ? stats.models : [];
+  for (const entry of models) {
+    const model = (entry as { model?: unknown })?.model;
+    const used = count((entry as { count?: unknown })?.count);
+    if (typeof model !== "string" || !model.trim() || used <= 0) continue;
+    if (topModelRequests === undefined || used > topModelRequests) {
+      topModel = shortModel(model);
+      topModelRequests = used;
+    }
+  }
+
+  const days = new Map<string, { requests: number; label: string }>();
+  const timeseries = Array.isArray(stats?.timeseries) ? stats.timeseries : [];
+  for (const entry of timeseries) {
+    const bucket = entry as { at?: unknown; requests?: unknown };
+    const at = bucket?.at;
+    const used = count(bucket?.requests);
+    if (typeof at !== "number" || !Number.isFinite(at) || used <= 0) continue;
+    const key = dayKey(at);
+    const current = days.get(key);
+    if (current) current.requests += used;
+    else days.set(key, { requests: used, label: WEEKDAY_FORMATTER.format(new Date(at)) });
+  }
+  let activeDays = days.size;
+  let busiest: { requests: number; label: string } | undefined;
+  for (const day of days.values()) {
+    if (!busiest || day.requests > busiest.requests) busiest = day;
+  }
+  if (!timeseries.length) activeDays = 1;
+
+  return {
+    requests,
+    successRate,
+    activeDays,
+    tokensInput,
+    tokensOutput,
+    tokensTotal,
+    costUsd: Math.round(nonNegative(totals.costUsd) * 100) / 100,
+    avgLatencyMs: Math.round(nonNegative(totals.latencyAvgMs)),
+    ...(topModel ? { topModel } : {}),
+    ...(topModelRequests ? { topModelRequests } : {}),
+    ...(busiest ? { busiestDay: busiest.label } : {}),
+    ...(busiest ? { busiestDayRequests: busiest.requests } : {}),
+  };
+}
+
+export type WeeklyDigestLinks = {
+  appUrl: string;
+  activityUrl: string;
+  unsubscribeUrl: string;
+};
+
+function baseUrl(value: string | undefined): string {
+  const candidate = (value ?? MULTIVIBE_CLOUD_API_BASE_URL).trim();
+  return (candidate || MULTIVIBE_CLOUD_API_BASE_URL).replace(/\/+$/, "");
+}
+
+export function weeklyDigestLinks(
+  appUrl: string | undefined,
+  token: string,
+): WeeklyDigestLinks {
+  const base = baseUrl(appUrl);
+  return {
+    appUrl: base,
+    activityUrl: `${base}/?tab=tracing`,
+    unsubscribeUrl: `${base}/unsubscribe/weekly?token=${encodeURIComponent(token)}`,
+  };
+}
+
+export type WeeklyDigestStore = {
+  listUsers(): Promise<User[]>;
+  patchUser(id: string, patch: Partial<User>): Promise<User | null>;
+};
+
+/** Resolve one member's analytics report for the covered window. */
+export type WeeklyDigestReport = (input: {
+  userId: string;
+  sinceMs: number;
+  untilMs: number;
+}) => Promise<unknown>;
+
+export type WeeklyDigestSender = (
+  user: User,
+  event: NotificationEvent,
+) => Promise<NotificationResult>;
+
+export type WeeklyDigestRunResult = {
+  period: string;
+  scanned: number;
+  sent: Array<{ userId: string }>;
+  /** Members with no request in the window; they receive nothing. */
+  withoutUsage: number;
+  failed: Array<{ userId: string; error?: string }>;
+  /** Set when mail delivery is disabled or incomplete for this run. */
+  skipped?: "not_configured";
+};
+
+export type RunWeeklyDigestOptions = {
+  store: WeeklyDigestStore;
+  report: WeeklyDigestReport;
+  send: WeeklyDigestSender;
+  /** Milliseconds since the epoch; injectable for tests. */
+  now?: number;
+  /** Pre-computed schedule, mostly for tests and retries. */
+  schedule?: WeeklyDigestSchedule;
+  /** Dashboard origin; defaults to the public cloud URL. */
+  appUrl?: string;
+  /** Checked once per run so a disabled relay writes no skipped entries. */
+  mailReady?: () => Promise<boolean>;
+  logger?: { warn(message: string): void };
+};
+
+function stateFor(user: User): UserWeeklyDigestEmails {
+  return user.weeklyEmails ?? {};
+}
+
+function isDigestCandidate(user: User): boolean {
+  return (
+    user.role === "member" &&
+    user.status === "active" &&
+    Boolean(user.email) &&
+    !stateFor(user).optedOutAt
+  );
+}
+
+/**
+ * Email the weekly recap to every member who used the API during the window.
+ *
+ * Idempotent per week: `weeklyEmails.lastSentFor` is written only after the
+ * transport reports `sent`, so a failed delivery is retried on the next
+ * scheduler tick while members already served are skipped. The unsubscribe
+ * token is persisted before the first send, so the footer link works as soon
+ * as the message arrives.
+ */
+export async function runWeeklyDigest(
+  options: RunWeeklyDigestOptions,
+): Promise<WeeklyDigestRunResult> {
+  const now = options.now ?? Date.now();
+  const schedule = options.schedule ?? weeklyDigestSchedule(now);
+  const result: WeeklyDigestRunResult = {
+    period: schedule.key,
+    scanned: 0,
+    sent: [],
+    withoutUsage: 0,
+    failed: [],
+  };
+  const users = await options.store.listUsers();
+  result.scanned = users.length;
+  const candidates = users.filter(isDigestCandidate);
+  if (candidates.length === 0) return result;
+
+  if (options.mailReady && !(await options.mailReady())) {
+    return { ...result, skipped: "not_configured" };
+  }
+
+  for (const user of candidates) {
+    let state = stateFor(user);
+    if (state.lastSentFor === schedule.key) continue;
+
+    let stats: WeeklyDigestStats | undefined;
+    try {
+      stats = digestStatsFromAnalytics(
+        await options.report({
+          userId: user.id,
+          sinceMs: schedule.sinceMs,
+          untilMs: schedule.untilMs,
+        }),
+      );
+    } catch (error) {
+      result.failed.push({ userId: user.id, error: errorText(error) });
+      options.logger?.warn(
+        `weekly digest: usage report failed for ${user.id}: ${errorText(error)}`,
+      );
+      continue;
+    }
+    if (!stats) {
+      result.withoutUsage += 1;
+      continue;
+    }
+
+    let token = state.token;
+    if (!token) {
+      token = randomBytes(32).toString("base64url");
+      state = { ...state, token };
+      try {
+        await options.store.patchUser(user.id, { weeklyEmails: state });
+      } catch (error) {
+        options.logger?.warn(
+          `weekly digest: could not store the unsubscribe token for ${user.id}: ${errorText(error)}`,
+        );
+        continue;
+      }
+    }
+
+    const links = weeklyDigestLinks(options.appUrl, token);
+    const event: NotificationEvent = {
+      type: "weekly_digest",
+      data: {
+        ...stats,
+        periodLabel: weeklyDigestPeriodLabel(schedule),
+        ctaUrl: links.activityUrl,
+        unsubscribeUrl: links.unsubscribeUrl,
+      },
+    };
+
+    let outcome: NotificationResult;
+    try {
+      outcome = await options.send({ ...user, weeklyEmails: state }, event);
+    } catch (error) {
+      result.failed.push({ userId: user.id, error: errorText(error) });
+      options.logger?.warn(
+        `weekly digest: email failed for ${user.id}: ${errorText(error)}`,
+      );
+      continue;
+    }
+    if (outcome.status !== "sent") {
+      if (outcome.status === "failed") {
+        result.failed.push({ userId: user.id, error: outcome.error });
+      }
+      continue;
+    }
+
+    state = { ...state, lastSentFor: schedule.key };
+    try {
+      await options.store.patchUser(user.id, { weeklyEmails: state });
+    } catch (error) {
+      // The email is already delivered; keep the failure visible so an
+      // operator understands why the same week may be attempted again.
+      options.logger?.warn(
+        `weekly digest: sent for ${user.id} but could not record it: ${errorText(error)}`,
+      );
+    }
+    result.sent.push({ userId: user.id });
+  }
+
+  return result;
+}
+
+function errorText(error: unknown): string {
+  return (error instanceof Error ? error.message : String(error ?? ""))
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 300);
+}
