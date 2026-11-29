@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <strong>Your providers. Your hardware. One AI gateway.</strong>
+  <strong>Run your own AI cloud.</strong>
 </p>
 
 <p align="center">
@@ -17,23 +17,25 @@
   <a href="https://github.com/thibautrey/multivibe/releases"><img alt="MultiVibe downloads" src="https://img.shields.io/github/downloads/thibautrey/multivibe/total?style=flat-square&amp;color=147D72" /></a>
   <a href="https://github.com/thibautrey/multivibe"><img alt="GitHub stars" src="https://img.shields.io/github/stars/thibautrey/multivibe?style=flat-square&amp;color=147D72" /></a>
   <a href="./LICENSE"><img alt="Apache 2.0 license" src="https://img.shields.io/github/license/thibautrey/multivibe?style=flat-square&amp;color=147D72" /></a>
+  <a href="https://multivibe.cloud/docs/"><img alt="Documentation" src="https://img.shields.io/badge/docs-multivibe.cloud-147D72?style=flat-square" /></a>
 </p>
 
 <p align="center">
-  A free, self-hosted gateway for coding agents and AI apps.<br />
-  Connect provider accounts, route around quotas, and use your preferred AI providers.
+  The open-source stack for running your own AI inference cloud.<br />
+  Connect provider accounts and local runtimes, route around quotas, and operate the control plane.
 </p>
 
 <p align="center">
   <a href="#download-multivibe-host"><strong>Download MultiVibe Host</strong></a> ·
-  <a href="https://github.com/thibautrey/multivibe/wiki/Quick-start#-quick-start"><strong>Run the gateway</strong></a> ·
-  <a href="https://github.com/thibautrey/multivibe/wiki/API-reference#-api-surface">Explore the API</a> ·
+  <a href="https://multivibe.cloud/docs/getting-started/quick-start/"><strong>Quick start</strong></a> ·
+  <a href="https://multivibe.cloud/docs/reference/api/"><strong>API reference</strong></a> ·
+  <a href="https://multivibe.cloud/docs/"><strong>Documentation</strong></a> ·
   <a href="https://github.com/thibautrey/multivibe/wiki/Local-development">Contribute</a>
 </p>
 
 
 <p align="center">
-  <a href="https://github.com/thibautrey/multivibe/wiki/Dashboard"><img src="./assets/screenshots/home.png" alt="Current MultiVibe Home dashboard with fictional demo data" width="1100" /></a>
+  <a href="https://multivibe.cloud/docs/"><img src="./assets/screenshots/home.png" alt="Current MultiVibe Overview dashboard with fictional demo data" width="1100" /></a>
   <br />
   <sub>Current dashboard · Fictional data from the local demo instance</sub>
 </p>
@@ -227,10 +229,10 @@ disable it with `MULTIVIBE_WEEKLY_DIGEST=false`.
 
 | Get started | Use the gateway | Operate and extend |
 | --- | --- | --- |
-| [Download the Host](#download-multivibe-host) | [Providers and onboarding](https://github.com/thibautrey/multivibe/wiki/Providers-and-onboarding#-providers-and-onboarding) | [Tracing and projects](https://github.com/thibautrey/multivibe/wiki/Tracing-and-projects#-tracing-and-project-attribution) |
-| [Gateway quick start](https://github.com/thibautrey/multivibe/wiki/Quick-start#-quick-start) | [API reference and examples](https://github.com/thibautrey/multivibe/wiki/API-reference#-api-surface) | [Storage and local models](https://github.com/thibautrey/multivibe/wiki/Persistence-and-local-models#-persistence) |
-| [Dashboard tour](https://github.com/thibautrey/multivibe/wiki/Dashboard) | [Routing and aliases](https://github.com/thibautrey/multivibe/wiki/Routing-and-aliases#-routing-strategy) | [Configuration](https://github.com/thibautrey/multivibe/wiki/Configuration) |
-| [Installation guide](./packaging/PROVIDER-HOST-README.md) | [Realtime voice gateway](./docs/realtime-voice-gateway.md) · [Audio and live voice](./docs/audio-plugin.md) · [Plugin API](./docs/plugins-api.md) | [Development](https://github.com/thibautrey/multivibe/wiki/Local-development) · [More docs](https://github.com/thibautrey/multivibe/wiki/Home) |
+| [Download the Host](#download-multivibe-host) | [Providers](https://multivibe.cloud/docs/guides/providers/) | [Tracing and projects](https://multivibe.cloud/docs/guides/observability/) |
+| [Quick start](https://multivibe.cloud/docs/getting-started/quick-start/) | [API reference and examples](https://multivibe.cloud/docs/reference/api/) | [Configuration](https://multivibe.cloud/docs/operations/configuration/) |
+| [Documentation](https://multivibe.cloud/docs/) | [Routing and aliases](https://multivibe.cloud/docs/guides/routing/) | [Security](https://multivibe.cloud/docs/operations/security/) · [Plugins](https://multivibe.cloud/docs/extend/plugins/) |
+| [Installation guide](https://multivibe.cloud/docs/getting-started/installation/) | [Realtime voice gateway](./docs/realtime-voice-gateway.md) · [Audio and live voice](./docs/audio-plugin.md) · [Plugin API](./docs/plugins-api.md) | [Development](https://github.com/thibautrey/multivibe/wiki/Local-development) · [More docs](https://github.com/thibautrey/multivibe/wiki/Home) |
 
 ---
 
@@ -375,16 +377,29 @@ mechanism with the published `latest` tag.
 
 ## 📚 Documentation
 
-The **[GitHub wiki](https://github.com/thibautrey/multivibe/wiki/Home)** contains the user guides, API reference, configuration, architecture, and historical reports.
+The maintained user documentation is at
+**[multivibe.cloud/docs](https://multivibe.cloud/docs/)**. It covers the
+four-step deploy path, provider and local-runtime setup, clients, routing,
+members and billing, observability, configuration, security, plugins,
+troubleshooting and the API. Every page also has a Markdown representation for
+agents.
 
-- [Quick start](https://github.com/thibautrey/multivibe/wiki/Quick-start)
-- [Dashboard](https://github.com/thibautrey/multivibe/wiki/Dashboard)
-- [Providers and onboarding](https://github.com/thibautrey/multivibe/wiki/Providers-and-onboarding)
-- [API reference](https://github.com/thibautrey/multivibe/wiki/API-reference)
-- [Plugin API reference and migration guide](./docs/plugins-api.md) — sandbox, settings, model services, private SQLite storage, completion telemetry, and virtual routing
+- [Documentation home](https://multivibe.cloud/docs/)
+- [Quick start](https://multivibe.cloud/docs/getting-started/quick-start/)
+- [Installation](https://multivibe.cloud/docs/getting-started/installation/)
+- [Demo dashboard](https://multivibe.cloud/docs/getting-started/demo-dashboard/)
+- [Providers](https://multivibe.cloud/docs/guides/providers/)
+- [Local models](https://multivibe.cloud/docs/guides/local-models/)
+- [Routing](https://multivibe.cloud/docs/guides/routing/)
+- [Users and billing](https://multivibe.cloud/docs/guides/users-and-billing/)
+- [API reference](https://multivibe.cloud/docs/reference/api/)
+
+The **[GitHub wiki](https://github.com/thibautrey/multivibe/wiki/Home)** keeps
+the deeper architecture notes, provider contracts, benchmarks and historical
+reports. The repository also keeps engineering references:
+
+- [Plugin API reference and migration guide](./docs/plugins-api.md) — QuickJS WASM sandbox, settings, model services, private SQLite storage, completion telemetry, and virtual routing
 - [Audio and live voice](./docs/audio-plugin.md) — configure the models behind a local GPT-Live-compatible voice server
-- [Routing and aliases](https://github.com/thibautrey/multivibe/wiki/Routing-and-aliases)
-- [Configuration](https://github.com/thibautrey/multivibe/wiki/Configuration)
 - [Local development](https://github.com/thibautrey/multivibe/wiki/Local-development)
 
 
