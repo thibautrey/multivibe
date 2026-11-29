@@ -8,6 +8,7 @@ import {
 } from "./model-pricing.js";
 import { createReadStream } from "node:fs";
 import fs from "node:fs/promises";
+import type { FileHandle } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { createInterface } from "node:readline";
@@ -1807,7 +1808,26 @@ export function createTraceManager(config: TraceManagerConfig) {
 
   let traceWriteQueue: Promise<void> = Promise.resolve();
   let historyWriteQueue: Promise<void> = Promise.resolve();
-  const traceCache: TraceEntry[] = [];
+  // Ingestion buffer: one RPC (and one SQLite transaction in the worker) per
+  // batch instead of one per trace, so each hour bucket is decoded and encoded
+  // once per batch. Bounded by size and by a short delay.
+  const ANALYTICS_APPEND_BATCH = 250;
+  const ANALYTICS_APPEND_DELAY_MS = 150;
+  const ANALYTICS_APPEND_MAX = ANALYTICS_APPEND_BATCH * 8;
+  let analyticsQueue: TraceEntry[] = [];
+  let analyticsFlushTimer: ReturnType<typeof setTimeout> | undefined;
+  let analyticsFlushTail: Promise<void> = Promise.resolve();
+  // Insertion-ordered cache with an O(1) id lookup. Replacing an id leaves a
+  // hole that the trim cursor or a lazy compaction reclaims, so an append never
+  // shifts the whole array (the previous findIndex + splice was O(retention)).
+  const traceCache: Array<TraceEntry | undefined> = [];
+  const traceSlots = new Map<string, number>();
+  let traceCacheLive = 0;
+  let traceCacheStarted = 0;
+  let traceCacheCompleted = 0;
+  let traceCacheHoles = 0;
+  let traceTrimCursor = 0;
+  let traceAppendHandle: FileHandle | undefined;
   const statsBuckets = new Map<number, TraceBucketAggregate>();
   const statsHistoryIds = new Set<string>();
   let totalStored = 0;
@@ -1838,34 +1858,126 @@ export function createTraceManager(config: TraceManagerConfig) {
     };
   }
 
+  function scheduleAnalyticsFlush() {
+    analyticsFlushTimer ??= setTimeout(() => {
+      analyticsFlushTimer = undefined;
+      void flushAnalyticsAppends();
+    }, ANALYTICS_APPEND_DELAY_MS);
+    analyticsFlushTimer.unref?.();
+  }
+
+  /** Empties the ingestion buffer; batches flush strictly in order. */
+  function flushAnalyticsAppends(): Promise<void> {
+    if (analyticsFlushTimer) {
+      clearTimeout(analyticsFlushTimer);
+      analyticsFlushTimer = undefined;
+    }
+    if (!analytics || !analyticsQueue.length) return analyticsFlushTail;
+    const batch = analyticsQueue;
+    analyticsQueue = [];
+    const run = analyticsFlushTail.then(() => analytics!.appendTraces(batch));
+    // A background failure is reported by flushPendingWrites, like any other
+    // queued trace write, instead of becoming an unhandled rejection.
+    analyticsFlushTail = run.catch((error) => setLastWriteError(error));
+    return analyticsFlushTail;
+  }
+
+  /** Reads join the buffered appends first so a caller always sees its writes. */
+  async function readAnalytics<T = any>(action: string, args: Record<string, unknown>): Promise<T> {
+    await flushAnalyticsAppends();
+    return analytics!.call<T>(action, args);
+  }
+
   async function ensureParentDir(file: string) {
     await fs.mkdir(path.dirname(file), { recursive: true });
   }
 
-  function trimTraceCache() {
-    if (traceCache.length <= retentionMax) return;
-
-    const completedSlots = Math.max(
-      0,
-      retentionMax -
-        traceCache.reduce(
-          (count, trace) =>
-            count + (trace.lifecycleState === "started" ? 1 : 0),
-          0,
-        ),
-    );
-    let completedToKeep = completedSlots;
-    const keep = new Array<boolean>(traceCache.length).fill(false);
-    for (let i = traceCache.length - 1; i >= 0; i -= 1) {
-      if (traceCache[i].lifecycleState === "started") {
-        keep[i] = true;
-      } else if (completedToKeep > 0) {
-        keep[i] = true;
-        completedToKeep -= 1;
+  /** Raw insert without trimming; callers that batch installs trim once at the end. */
+  function pushTraceCacheEntry(entry: TraceEntry) {
+    const previousSlot = traceSlots.get(entry.id);
+    if (previousSlot !== undefined) {
+      const previous = traceCache[previousSlot];
+      if (previous) {
+        traceCache[previousSlot] = undefined;
+        traceCacheLive -= 1;
+        traceCacheHoles += 1;
+        if (previous.lifecycleState === "started") traceCacheStarted -= 1;
+        else traceCacheCompleted -= 1;
       }
     }
-    const trimmed = traceCache.filter((_trace, index) => keep[index]);
-    traceCache.splice(0, traceCache.length, ...trimmed);
+    const index = traceCache.length;
+    traceCache.push(entry);
+    traceSlots.set(entry.id, index);
+    traceCacheLive += 1;
+    if (entry.lifecycleState === "started") traceCacheStarted += 1;
+    else traceCacheCompleted += 1;
+  }
+
+  function installTraceCache(entries: Iterable<TraceEntry>) {
+    traceCache.length = 0;
+    traceSlots.clear();
+    traceCacheLive = 0;
+    traceCacheStarted = 0;
+    traceCacheCompleted = 0;
+    traceCacheHoles = 0;
+    traceTrimCursor = 0;
+    for (const entry of entries) pushTraceCacheEntry(entry);
+    trimTraceCache();
+  }
+
+  function cacheTrace(entry: TraceEntry) {
+    pushTraceCacheEntry(entry);
+    trimTraceCache();
+  }
+
+  /**
+   * Keeps every running trace and the newest completed ones under
+   * `retentionMax`, oldest-first, exactly like the previous full-array scan.
+   * Removal advances a cursor over live slots, so it is amortised O(1) instead
+   * of recomputing which entries to keep on every append.
+   */
+  function trimTraceCache() {
+    while (
+      traceCacheLive > retentionMax &&
+      traceCacheCompleted > Math.max(0, retentionMax - traceCacheStarted)
+    ) {
+      if (traceTrimCursor >= traceCache.length) break;
+      const entry = traceCache[traceTrimCursor];
+      traceTrimCursor += 1;
+      if (!entry) continue;
+      // Running traces are kept regardless of the retention budget.
+      if (entry.lifecycleState === "started") continue;
+      traceCache[traceTrimCursor - 1] = undefined;
+      traceSlots.delete(entry.id);
+      traceCacheLive -= 1;
+      traceCacheHoles += 1;
+      traceCacheCompleted -= 1;
+    }
+    compactTraceCacheIfNeeded();
+  }
+
+  /** Reclaims tombstones once they dominate the array; keeps insertion order. */
+  function compactTraceCacheIfNeeded() {
+    if (traceCacheHoles < 256 || traceCacheHoles * 2 < traceCache.length) return;
+    const live = traceCache.filter((entry): entry is TraceEntry => !!entry);
+    traceCache.length = 0;
+    traceSlots.clear();
+    traceCacheLive = 0;
+    traceCacheStarted = 0;
+    traceCacheCompleted = 0;
+    traceCacheHoles = 0;
+    traceTrimCursor = 0;
+    for (const entry of live) pushTraceCacheEntry(entry);
+  }
+
+  /** Live entries in insertion order, for readers and compaction output. */
+  function traceCacheEntries(): TraceEntry[] {
+    return traceCache.filter((entry): entry is TraceEntry => !!entry);
+  }
+
+  function traceCacheGet(id: string): TraceEntry | undefined {
+    const slot = traceSlots.get(id);
+    return slot === undefined ? undefined : traceCache[slot];
   }
 
   async function readTraceFileFromDisk(): Promise<{
@@ -1953,8 +2065,7 @@ export function createTraceManager(config: TraceManagerConfig) {
           : readTraceFileFromDisk(),
         analytics ? analytics.initialize() : scanStatsHistory(ingestPersistedStatsTrace),
       ]);
-      traceCache.splice(0, traceCache.length, ...traces);
-      trimTraceCache();
+      installTraceCache(traces);
       physicalTraceLineCount = physicalLineCount;
     })();
     await cacheInit;
@@ -1996,10 +2107,7 @@ export function createTraceManager(config: TraceManagerConfig) {
             let entry: TraceEntry | null = null;
             try { entry = normalizeTrace(JSON.parse(line)); } catch {}
             if (entry) {
-              const index = traceCache.findIndex((trace) => trace.id === entry!.id);
-              if (index >= 0) traceCache.splice(index, 1);
-              traceCache.push(entry);
-              trimTraceCache();
+              cacheTrace(entry);
               if (entry.lifecycleState !== "started") await appendStatsHistory(entry);
             }
             // Commit the cursor only after durable history persistence. A final
@@ -2021,6 +2129,8 @@ export function createTraceManager(config: TraceManagerConfig) {
 
   async function writeTraceWindow(entries: TraceEntry[]): Promise<void> {
     if (config.externalWriter) throw new Error("Cannot rewrite an externally written trace journal");
+    // The append handle points at the inode this rewrite replaces.
+    await closeTraceAppendHandle();
     const tmp = `${filePath}.tmp-${randomUUID()}`;
     const BATCH_SIZE = 1000;
     const MAX_ENTRY_SIZE = 1024 * 1024; // 1MB per entry max
@@ -2057,13 +2167,29 @@ export function createTraceManager(config: TraceManagerConfig) {
     return run;
   }
 
+  async function openTraceAppendHandle(): Promise<FileHandle> {
+    traceAppendHandle ??= await fs.open(filePath, "a", 0o600);
+    return traceAppendHandle;
+  }
+
+  async function closeTraceAppendHandle(): Promise<void> {
+    const handle = traceAppendHandle;
+    traceAppendHandle = undefined;
+    if (handle) await handle.close().catch(() => undefined);
+  }
+
   async function appendTraceRecord(entry: TraceEntry): Promise<void> {
-    const index = traceCache.findIndex((trace) => trace.id === entry.id);
-    if (index >= 0) traceCache.splice(index, 1);
-    traceCache.push(entry);
-    trimTraceCache();
+    cacheTrace(entry);
     await ensureParentDir(filePath);
-    await fs.appendFile(filePath, `${JSON.stringify(entry)}\n`, "utf8");
+    // One long-lived append handle instead of an open/write/close per trace.
+    // Compaction and shutdown close it before the inode or the process goes away.
+    const handle = await openTraceAppendHandle();
+    try {
+      await handle.appendFile(`${JSON.stringify(entry)}\n`, "utf8");
+    } catch (error) {
+      await closeTraceAppendHandle();
+      throw error;
+    }
     physicalTraceLineCount += 1;
   }
 
@@ -2080,7 +2206,7 @@ export function createTraceManager(config: TraceManagerConfig) {
     const run = queueTraceWrite(async () => {
       try {
         if (physicalTraceLineCount > traceCompactionThreshold) {
-          await writeTraceWindow(traceCache);
+          await writeTraceWindow(traceCacheEntries());
         }
       } finally {
         traceCompactionQueued = false;
@@ -2100,7 +2226,15 @@ export function createTraceManager(config: TraceManagerConfig) {
   async function appendStatsHistory(entry: TraceEntry): Promise<void> {
     await ensureCacheReady();
     if (entry.traceKind === "diagnostic") return;
-    if (analytics) { await analytics.call("append", { entries: [toStatsHistoryEntry(entry)] }); return; }
+    if (analytics) {
+      analyticsQueue.push(toStatsHistoryEntry(entry));
+      // Big bursts flush inline; otherwise the timer bounds the delay and reads
+      // flush explicitly, so batching never changes what a caller observes.
+      if (analyticsQueue.length >= ANALYTICS_APPEND_MAX) await flushAnalyticsAppends();
+      else if (analyticsQueue.length >= ANALYTICS_APPEND_BATCH) void flushAnalyticsAppends();
+      else scheduleAnalyticsFlush();
+      return;
+    }
     const normalized = toNormalizedHistoryEntry(entry);
     const line = `${JSON.stringify(toStatsHistoryEntry(entry))}\n`;
     const run = historyWriteQueue.then(async () => {
@@ -2118,19 +2252,19 @@ export function createTraceManager(config: TraceManagerConfig) {
 
   async function readTraceWindow(): Promise<TraceEntry[]> {
     if (analytics && config.externalWriter) {
-      return (await analytics.call("recent", {})).map(stripConversationBody);
+      return (await readAnalytics<TraceEntry[]>("recent", {})).map(stripConversationBody);
     }
     await syncExternalTraces();
-    return traceCache.map(stripConversationBody);
+    return traceCacheEntries().map(stripConversationBody);
   }
 
   async function readTraceById(id: string): Promise<TraceEntry | null> {
     if (analytics && config.externalWriter) {
-      const trace = await analytics.call("trace", { id });
+      const trace = await readAnalytics<TraceEntry | null>("trace", { id });
       return trace ? stripConversationBody(trace) : null;
     }
     await syncExternalTraces();
-    const trace = traceCache.find((entry) => entry.id === id) ?? null;
+    const trace = traceCacheGet(id) ?? null;
     return trace ? stripConversationBody(trace) : null;
   }
 
@@ -2148,11 +2282,11 @@ export function createTraceManager(config: TraceManagerConfig) {
   async function readTraceListWindow(): Promise<TraceListEntry[]> {
     if (analytics && config.externalWriter) return (await readTraceWindow()).map(toTraceListEntry);
     await syncExternalTraces();
-    return traceCache.map(toTraceListEntry);
+    return traceCacheEntries().map(toTraceListEntry);
   }
 
   async function readStatsHistory(): Promise<TraceEntry[]> {
-    if (analytics) return analytics.call("range", {});
+    if (analytics) return readAnalytics<TraceEntry[]>("range", {});
     await syncExternalTraces();
     const traces = await scanStatsHistory<true>(() => undefined, () => true);
     return traces ?? [];
@@ -2162,7 +2296,7 @@ export function createTraceManager(config: TraceManagerConfig) {
     sinceMs?: number,
     untilMs?: number,
   ): Promise<TraceEntry[]> {
-    if (analytics) return analytics.call("range", { sinceMs, untilMs });
+    if (analytics) return readAnalytics<TraceEntry[]>("range", { sinceMs, untilMs });
     await syncExternalTraces();
     const traces = await scanStatsHistory<true>(
       () => undefined,
@@ -2192,7 +2326,7 @@ export function createTraceManager(config: TraceManagerConfig) {
     untilMs: number,
     modelAllowlist: Readonly<Record<string, string>>,
   ): Promise<AnonymousModelOutputTotal[]> {
-    if (analytics) return analytics.call("anonymous", { sinceMs, untilMs, modelAllowlist });
+    if (analytics) return readAnalytics<AnonymousModelOutputTotal[]>("anonymous", { sinceMs, untilMs, modelAllowlist });
     await syncExternalTraces();
     const totals = new Map<string, number>();
     await scanStatsHistory((trace) => {
@@ -2233,7 +2367,7 @@ export function createTraceManager(config: TraceManagerConfig) {
     untilMs: number,
     limit = 50_000,
   ): Promise<CommunityReportTrace[]> {
-    if (analytics) return analytics.call("community", { sinceMs, untilMs, limit });
+    if (analytics) return readAnalytics<CommunityReportTrace[]>("community", { sinceMs, untilMs, limit });
     await syncExternalTraces();
     const selected: CommunityReportTrace[] = [];
     await scanStatsHistory((trace) => {
@@ -2263,7 +2397,7 @@ export function createTraceManager(config: TraceManagerConfig) {
   async function seedStatsHistoryIfMissing() {
     if (analytics && config.externalWriter) return;
     await syncExternalTraces();
-    for (const entry of traceCache) {
+    for (const entry of traceCacheEntries()) {
       if (entry.lifecycleState === "started" || statsHistoryIds.has(entry.id)) {
         continue;
       }
@@ -2278,7 +2412,7 @@ export function createTraceManager(config: TraceManagerConfig) {
     await queueTraceWrite(async () => {
       if (physicalTraceLineCount > traceCompactionThreshold) {
         trimTraceCache();
-        await writeTraceWindow(traceCache);
+        await writeTraceWindow(traceCacheEntries());
       }
     });
   }
@@ -2291,7 +2425,7 @@ export function createTraceManager(config: TraceManagerConfig) {
     await syncExternalTraces();
     // Only narrow through the durable index: legacy in-memory buckets carry no
     // per-key attribution, so an unfiltered fallback would misstate the range.
-    if (analytics) return analytics.call("stats", { sinceMs, untilMs, ...filters });
+    if (analytics) return readAnalytics<{ totalStored: number; matched: number; stats: TraceStats }>("stats", { sinceMs, untilMs, ...filters });
     return buildBucketTraceStats([...statsBuckets.values()].sort((a, b) => a.at - b.at), totalStored, sinceMs, untilMs);
   }
 
@@ -2300,7 +2434,7 @@ export function createTraceManager(config: TraceManagerConfig) {
     filters: { sinceMs?: number; untilMs?: number; application?: string; projectId?: string; apiKeyId?: string; userId?: string } = {},
   ): Promise<ModuleAnalyticsResult> {
     if (!descriptors.length) return {};
-    if (analytics) return analytics.call("module-analytics", { ...filters, descriptors });
+    if (analytics) return readAnalytics<ModuleAnalyticsResult>("module-analytics", { ...filters, descriptors });
     await syncExternalTraces();
     const traces = (await readStatsHistoryRange(filters.sinceMs, filters.untilMs)).filter((trace) => {
       if (filters.application && trace.application !== filters.application) return false;
@@ -2499,8 +2633,10 @@ export function createTraceManager(config: TraceManagerConfig) {
     for (let round = 0; round < 100; round += 1) {
       const trace = traceWriteQueue;
       const history = historyWriteQueue;
+      // The analytics buffer is part of the same durability boundary.
+      await flushAnalyticsAppends();
       await Promise.all([trace, history]);
-      if (trace === traceWriteQueue && history === historyWriteQueue) break;
+      if (trace === traceWriteQueue && history === historyWriteQueue && !analyticsQueue.length) break;
     }
     await Promise.all([...observers]);
     if (lastWriteError) {
@@ -2518,7 +2654,7 @@ export function createTraceManager(config: TraceManagerConfig) {
   async function readTracesLegacy(limit = 200): Promise<TraceEntry[]> {
     if (analytics && config.externalWriter) return (await readTraceWindow()).slice(-Math.max(1, Math.min(limit, legacyLimitMax)));
     await syncExternalTraces();
-    const sliced = traceCache.slice(
+    const sliced = traceCacheEntries().slice(
       -Math.max(1, Math.min(limit, legacyLimitMax)),
     );
     return sliced.map(stripConversationBody);
@@ -2526,8 +2662,15 @@ export function createTraceManager(config: TraceManagerConfig) {
 
   return {
     initialize,
-    queryAnalytics: analytics ? (action: string, args: Record<string, unknown>) => analytics.call(action, args) : undefined,
-    close: async () => { await flushPendingWrites(); await analytics?.close(); },
+    // Reads first drain the ingestion buffer, so a query never misses a trace
+    // this process appended moments ago.
+    queryAnalytics: analytics ? (action: string, args: Record<string, unknown>) => action === "append"
+      ? analytics.appendTraces(Array.isArray(args?.entries) ? args.entries : [])
+      : readAnalytics(action, args) : undefined,
+    close: async () => {
+      try { await flushPendingWrites(); }
+      finally { await analytics?.close(); await closeTraceAppendHandle(); }
+    },
     readTraceWindow,
     readTraceById,
     readTraceListWindow,

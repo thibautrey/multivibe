@@ -1,4 +1,5 @@
 import fs from "node:fs/promises";
+import fsSync from "node:fs";
 import path from "node:path";
 import { createDecipheriv, createHash, createPrivateKey, createPublicKey, diffieHellman, generateKeyPairSync, hkdfSync, randomUUID, sign } from "node:crypto";
 import type { Account, StoreSettings } from "./types.js";
@@ -27,6 +28,18 @@ type Aggregate={
 
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const HISTOGRAM_BOUNDS=[25,50,100,200,350,500,750,1000,1500,2500,5000,10000,20000,30000,60000,Infinity];
+/** At most one outbox rewrite per window: a completed trace must not wait on the filesystem. */
+const OUTBOX_WRITE_INTERVAL_MS=5_000;
+/** Services holding aggregates that are not on disk yet, flushed synchronously on exit. */
+const pendingOutboxWriters=new Set<MultivibeTeamSyncService>();
+let outboxExitHookInstalled=false;
+function installOutboxExitHook():void{
+  if(outboxExitHookInstalled)return;
+  outboxExitHookInstalled=true;
+  // `exit` cannot await, so the last write is synchronous. Aggregates accepted
+  // before a graceful shutdown must not be lost to a pending debounce.
+  process.once('exit',()=>{for(const service of pendingOutboxWriters)service.writeOutboxSync();});
+}
 
 function privateHost(host:string):boolean {
   const value=host.toLowerCase();
@@ -60,6 +73,14 @@ export class MultivibeTeamSyncService {
   private identity?:IdentityDocument;
   private aggregates=new Map<string,Aggregate>();
   private readonly outboxPath:string;
+  // Outbox persistence is debounced and serialized: writing the whole document
+  // per completed trace (temp file, rename, chmod) was the hot path. Versions
+  // make concurrent flushes coalesce instead of rewriting identical content.
+  private outboxTimer:NodeJS.Timeout|null=null;
+  private outboxChain:Promise<void>=Promise.resolve();
+  private outboxVersion=0;
+  private outboxWrittenVersion=0;
+  private outboxWriting=false;
   constructor(private readonly store:AccountStore,private readonly identityPath:string){this.outboxPath=`${identityPath}.analytics-outbox.json`;}
 
   async initialize():Promise<void>{ this.identity=await this.readOrCreateIdentity();await this.readOutbox(); }
@@ -152,12 +173,15 @@ export class MultivibeTeamSyncService {
     const start=new Date(trace.completedAt??trace.at);start.setUTCMinutes(0,0,0);const bucketStart=start.toISOString();const key=aggregateKey(this.identity.instanceId,trace,principal,bucketStart);const existing=this.aggregates.get(key);
     const next:Aggregate=existing??{bucketId:randomUUID(),bucketStart,revision:0,instanceId:this.identity.instanceId,principal,provider:trace.provider??'unknown',model:trace.resolvedModel??trace.model??'unknown',project:trace.projectId,application:trace.application,executionLocation:trace.executionLocation??'cloud',requests:0,succeeded:0,failed:0,inputTokens:0,outputTokens:0,cachedInputTokens:0,reasoningTokens:0,estimatedCostUsd:0,latencyHistogram:Array(16).fill(0),ttftHistogram:Array(16).fill(0)};
     next.revision++;next.requests++;if(trace.isError)next.failed++;else next.succeeded++;next.inputTokens+=trace.tokensInput??0;next.outputTokens+=trace.tokensOutput??0;next.cachedInputTokens+=trace.tokensInputCached??0;next.reasoningTokens+=trace.tokensReasoning??0;next.estimatedCostUsd+=trace.costUsd??0;
-    for(const [index,count] of histogram(trace.latencyMs).entries())next.latencyHistogram[index]+=count;for(const [index,count]of histogram(trace.ttftMs).entries())next.ttftHistogram[index]+=count;this.aggregates.set(key,next);await this.writeOutbox();
+    for(const [index,count] of histogram(trace.latencyMs).entries())next.latencyHistogram[index]+=count;for(const [index,count]of histogram(trace.ttftMs).entries())next.ttftHistogram[index]+=count;this.aggregates.set(key,next);this.outboxVersion++;this.scheduleOutboxWrite();
   }
   analyticsBatch():Readonly<{schemaVersion:'multivibe-team-analytics-v1';buckets:readonly (Aggregate&{sourceDigest:string})[]}>{
     return Object.freeze({schemaVersion:'multivibe-team-analytics-v1',buckets:Object.freeze([...this.aggregates.values()].map(value=>Object.freeze({...value,sourceDigest:createHash('sha256').update(JSON.stringify(value)).digest('hex')})))});
   }
-  async acknowledgeAnalytics(bucketIds:readonly string[]):Promise<void>{const ids=new Set(bucketIds);for(const [key,value]of this.aggregates)if(ids.has(value.bucketId))this.aggregates.delete(key);await this.writeOutbox();}
+  async acknowledgeAnalytics(bucketIds:readonly string[]):Promise<void>{const ids=new Set(bucketIds);let removed=false;for(const [key,value]of this.aggregates)if(ids.has(value.bucketId)){this.aggregates.delete(key);removed=true;}if(removed)this.outboxVersion++;
+    // An acknowledgement is a durability point: the cloud now believes these
+    // buckets were delivered, so the local copy cannot wait for the debounce.
+    await this.flushPendingWrites();}
 
   signRequest(payload:unknown,issuedAt=new Date()):Readonly<{schemaVersion:'multivibe-team-instance-envelope-v1';instanceId:string;issuedAt:string;payload:unknown;signature:string}>{
     if(!this.identity)throw new Error('Team Sync is not initialized');const at=issuedAt.toISOString();const canonical=JSON.stringify({instanceId:this.identity.instanceId,issuedAt:at,payload});const signature=sign(null,Buffer.from(canonical),createPrivateKey(this.identity.privateKeyPkcs8)).toString('base64url');return Object.freeze({schemaVersion:'multivibe-team-instance-envelope-v1',instanceId:this.identity.instanceId,issuedAt:at,payload,signature});
@@ -187,8 +211,58 @@ export class MultivibeTeamSyncService {
     try{const raw=await fs.readFile(this.outboxPath,'utf8');const parsed=JSON.parse(raw) as {schemaVersion:number;aggregates:Aggregate[]};if(parsed.schemaVersion!==1||!Array.isArray(parsed.aggregates))throw new Error('invalid');for(const value of parsed.aggregates){if(!UUID.test(value.bucketId)||!UUID.test(value.instanceId)||!Number.isSafeInteger(value.revision)||value.revision<1)throw new Error('invalid');const key=[value.instanceId,value.bucketStart,value.principal.type,value.principal.id??'',value.provider,value.model,value.project??'',value.application??'',value.executionLocation].join('\0');this.aggregates.set(key,value);}}
     catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw new Error('Team analytics outbox is invalid');}
   }
+  /** Bounded, coalesced outbox write. Public so a caller (tests, shutdown)
+   * that needs the aggregates on disk can wait for them. */
+  async flushPendingWrites():Promise<void>{await this.flushOutbox();}
+
+  private get outboxDirty():boolean{return this.outboxWrittenVersion!==this.outboxVersion;}
+
+  private scheduleOutboxWrite():void{
+    installOutboxExitHook();pendingOutboxWriters.add(this);
+    if(this.outboxTimer||this.outboxWriting)return;
+    this.outboxTimer=setTimeout(()=>{this.outboxTimer=null;this.flushOutbox().catch((error)=>{console.error('Team analytics outbox write failed',error);this.scheduleOutboxWrite();});},OUTBOX_WRITE_INTERVAL_MS);
+    this.outboxTimer.unref?.();
+  }
+
+  /** Serialize writers behind one chain; concurrent callers share the write. */
+  private flushOutbox():Promise<void>{
+    if(this.outboxTimer){clearTimeout(this.outboxTimer);this.outboxTimer=null;}
+    const run=this.outboxChain.catch(()=>undefined).then(()=>this.writeOutboxOnce());
+    this.outboxChain=run;
+    return run;
+  }
+
+  private async writeOutboxOnce():Promise<void>{
+    if(!this.outboxDirty){pendingOutboxWriters.delete(this);return;}
+    const version=this.outboxVersion;
+    this.outboxWriting=true;
+    try{await this.writeOutbox();}
+    finally{this.outboxWriting=false;}
+    this.outboxWrittenVersion=version;
+    if(this.outboxDirty)this.scheduleOutboxWrite();
+    else pendingOutboxWriters.delete(this);
+  }
+
+  private outboxDocument():string{
+    return `${JSON.stringify({schemaVersion:1,aggregates:[...this.aggregates.values()]})}\n`;
+  }
+
+  /** Last-resort write from the process exit hook: no timers, no promises. */
+  writeOutboxSync():void{
+    if(!this.outboxDirty)return;
+    try{
+      fsSync.mkdirSync(path.dirname(this.outboxPath),{recursive:true});
+      const temporary=`${this.outboxPath}.tmp-${randomUUID()}`;
+      fsSync.writeFileSync(temporary,this.outboxDocument(),{mode:0o600});
+      fsSync.renameSync(temporary,this.outboxPath);
+      fsSync.chmodSync(this.outboxPath,0o600);
+      this.outboxWrittenVersion=this.outboxVersion;
+      pendingOutboxWriters.delete(this);
+    }catch{/* best effort: the next start re-reads whatever is on disk */}
+  }
+
   private async writeOutbox():Promise<void>{
-    await fs.mkdir(path.dirname(this.outboxPath),{recursive:true});const temporary=`${this.outboxPath}.tmp-${randomUUID()}`;await fs.writeFile(temporary,`${JSON.stringify({schemaVersion:1,aggregates:[...this.aggregates.values()]})}\n`,{mode:0o600});await fs.rename(temporary,this.outboxPath);await fs.chmod(this.outboxPath,0o600);
+    await fs.mkdir(path.dirname(this.outboxPath),{recursive:true});const temporary=`${this.outboxPath}.tmp-${randomUUID()}`;await fs.writeFile(temporary,this.outboxDocument(),{mode:0o600});await fs.rename(temporary,this.outboxPath);await fs.chmod(this.outboxPath,0o600);
   }
 
   private async readOrCreateIdentity():Promise<IdentityDocument>{

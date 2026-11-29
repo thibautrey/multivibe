@@ -37,6 +37,23 @@ const MAX_PAYMENT_AWARDS = 500;
 const MAX_ACCOUNTED_TRACES = 2000;
 const roundUsd = (value: number) => Math.round(value * 1e6) / 1e6;
 
+/**
+ * Replay guard for one member's usage.
+ *
+ * `queue` is a FIFO of trace ids in the order they were accounted: `head`
+ * marks the oldest live entry and everything before it has been dropped by
+ * the cap. `ids` answers "was this trace already accounted" in O(1), so
+ * recording a trace no longer scans (or copies) a 2 000-entry array.
+ * `dirty` says the persisted `accountedTraceIds` mirror is stale; it is
+ * rewritten on the next read or flush, not per trace.
+ */
+type AccountedTraceIndex = {
+  ids: Set<string>;
+  queue: string[];
+  head: number;
+  dirty: boolean;
+};
+
 function appendCreditEntry(
   user: User,
   entry: {
@@ -82,7 +99,9 @@ async function ensureFile(filePath: string, seed: object) {
 
 async function writeJsonAtomic(filePath: string, data: unknown): Promise<void> {
   const tmp = `${filePath}.tmp-${randomUUID()}`;
-  await fs.writeFile(tmp, JSON.stringify(data, null, 2), { mode: 0o600 });
+  // Compact on purpose: this document is rewritten under traffic and the
+  // indentation was most of its size. No reader depends on the whitespace.
+  await fs.writeFile(tmp, JSON.stringify(data), { mode: 0o600 });
   await fs.rename(tmp, filePath);
   await fs.chmod(filePath, 0o600);
 }
@@ -167,6 +186,19 @@ export class AccountStore {
   private dirty = false;
   private flushTimer: NodeJS.Timeout | null = null;
   private flushPromise: Promise<void> | null = null;
+  // `mtime:size` of the document this process last read for the merge. The
+  // merge only needs to run when the other writer changed the file.
+  private mergedFileStamp: string | undefined;
+  // Identity indexes kept in sync with `inMemoryUsers`, so a request that only
+  // needs one member never scans the list.
+  private userById = new Map<string, User>();
+  private userByEmail = new Map<string, User>();
+  // Deep-cloned member snapshots for the current store revision. Several calls
+  // inside one HTTP request share them instead of re-running the period roll
+  // and `structuredClone` for every member; any mutation bumps `revision` and
+  // invalidates the snapshot.
+  private usersSnapshot: { revision: number; users: User[] } | null = null;
+  private accountedTraces = new Map<string, AccountedTraceIndex>();
   // Persistence writes use their own generation so a mutation that arrives
   // during a flush cannot be lost.
   private revision = 0;
@@ -295,6 +327,12 @@ export class AccountStore {
         structuredClone(alias),
       ]),
     );
+    this.rebuildUserIndexes();
+    this.accountedTraces.clear();
+    this.usersSnapshot = null;
+    // The document read here is not merged yet, so the first flush must look
+    // at the file once rather than trust a stale stamp.
+    this.mergedFileStamp = undefined;
     this.dirty = migrated;
     if (migrated) {
       this.revision += 1;
@@ -306,11 +344,22 @@ export class AccountStore {
     if (this.dirty && !this.flushTimer) {
       this.flushTimer = setTimeout(() => {
         this.flushTimer = null;
-        this.flushIfDirty().catch((error) => {
+        // One write per tick. Traffic keeps the document dirty (every trace
+        // records usage), so looping here rewrote the file back-to-back.
+        this.flushOnce().catch((error) => {
           console.error("account store flush failed", error);
         });
       }, ACCOUNT_FLUSH_INTERVAL_MS);
       this.flushTimer.unref?.();
+    }
+  }
+
+  private async fileStamp(): Promise<string | undefined> {
+    try {
+      const stat = await fs.stat(this.filePath);
+      return `${stat.mtimeMs}:${stat.size}`;
+    } catch {
+      return undefined;
     }
   }
 
@@ -334,6 +383,16 @@ export class AccountStore {
     proxyApiKeys: StoredProxyApiKey[];
     applicationPolicies: ApplicationPolicy[];
   }> {
+    const stamp = await this.fileStamp();
+    // The other writer has not touched the document since this process last
+    // read it, so the merge would adopt exactly what memory already holds.
+    // Skip re-reading and re-parsing a multi-MiB file on every flush.
+    if (stamp !== undefined && stamp === this.mergedFileStamp) {
+      return {
+        proxyApiKeys: this.inMemoryProxyApiKeys,
+        applicationPolicies: this.inMemoryApplicationPolicies,
+      };
+    }
     let onDisk: StoreFile;
     try {
       onDisk = JSON.parse(await fs.readFile(this.filePath, "utf8")) as StoreFile;
@@ -343,6 +402,10 @@ export class AccountStore {
         applicationPolicies: this.inMemoryApplicationPolicies,
       };
     }
+    // The stamp is taken before the read: if the file changed while it was
+    // being parsed, this process recorded an older state and must re-read next
+    // time instead of skipping an adoption it never saw.
+    this.mergedFileStamp = stamp;
 
     const diskKeys = Array.isArray(onDisk.proxyApiKeys) ? onDisk.proxyApiKeys : [];
     const byKeyId = new Map(
@@ -383,48 +446,79 @@ export class AccountStore {
   }
 
   async flushIfDirty() {
-    if (this.flushPromise) return this.flushPromise;
+    // A write may already be in flight with a snapshot older than this caller's
+    // mutation. Wait for it, then perform one write that includes everything
+    // dirty at that instant: the caller's change is durable when this resolves.
+    const pending = this.flushPromise;
+    if (pending) await pending;
     if (!this.dirty) return;
+    await this.flushOnce();
+  }
 
-    this.flushPromise = (async () => {
-      while (this.dirty) {
-        const revision = this.revision;
-        try {
-          // The account store file has a second writer: the Rust edge rewrites
-          // it wholesale for enrollment and token persistence. Reading before
-          // every write keeps entries that this process did not author, so a
-          // flush cannot silently delete an enrolled application's API key.
-          await withStoreLock(this.filePath, async () => {
-            const merged = await this.mergeUnmanagedCollections();
-            await writeJsonAtomic(this.filePath, {
-              accounts: this.inMemoryAccounts,
-              modelAliases: this.inMemoryModelAliases,
-              proxyApiKeys: merged.proxyApiKeys,
-              applicationPolicies: merged.applicationPolicies,
-              users: this.inMemoryUsers,
-              settings: this.inMemorySettings,
-            });
-          });
-          this.lastFlushError = undefined;
-          if (this.revision === revision) this.dirty = false;
-        } catch (error: any) {
-          this.lastFlushError = {
-            at: Date.now(),
-            message: error?.message ?? String(error),
-          };
-          throw error;
+  /**
+   * Write the document at most once. Mutations that land while the write runs
+   * stay dirty and are picked up by the next flush interval instead of
+   * triggering an immediate rewrite, so traffic cannot turn the flush into a
+   * continuous loop over a multi-MiB file.
+   */
+  private flushOnce(): Promise<void> {
+    if (this.flushPromise) return this.flushPromise;
+    if (!this.dirty) return Promise.resolve();
+
+    const running: Promise<void> = this.writeDocument()
+      .catch((error: any) => {
+        this.lastFlushError = {
+          at: Date.now(),
+          message: error?.message ?? String(error),
+        };
+        throw error;
+      })
+      .finally(() => {
+        this.flushPromise = null;
+        if (this.flushTimer) {
+          clearTimeout(this.flushTimer);
+          this.flushTimer = null;
         }
-      }
-    })().finally(() => {
-      this.flushPromise = null;
-      if (this.flushTimer) {
-        clearTimeout(this.flushTimer);
-        this.flushTimer = null;
-      }
-      if (this.dirty) this.scheduleFlush();
-    });
+        if (this.dirty) this.scheduleFlush();
+      });
+    this.flushPromise = running;
+    return running;
+  }
 
-    return this.flushPromise;
+  /** Copy the accounted trace mirrors and serialize one document snapshot. */
+  private documentSnapshot(merged: {
+    proxyApiKeys: StoredProxyApiKey[];
+    applicationPolicies: ApplicationPolicy[];
+  }): StoreFile {
+    for (const user of this.inMemoryUsers) this.materializeAccountedTraces(user);
+    return {
+      accounts: this.inMemoryAccounts,
+      modelAliases: this.inMemoryModelAliases,
+      proxyApiKeys: merged.proxyApiKeys,
+      applicationPolicies: merged.applicationPolicies,
+      users: this.inMemoryUsers,
+      settings: this.inMemorySettings,
+    };
+  }
+
+  private async writeDocument(): Promise<void> {
+    await withStoreLock(this.filePath, async () => {
+      // The account store file has a second writer: the Rust edge rewrites
+      // it wholesale for enrollment and token persistence. Reading before
+      // every write keeps entries that this process did not author, so a
+      // flush cannot silently delete an enrolled application's API key.
+      const merged = await this.mergeUnmanagedCollections();
+      const document = this.documentSnapshot(merged);
+      // Serialization happens synchronously inside the write call below, so a
+      // revision captured here is exactly what the file will contain.
+      const revision = this.revision;
+      await writeJsonAtomic(this.filePath, document);
+      if (this.revision === revision) this.dirty = false;
+      // Inside the lock nothing else rewrote the document, so the merged view
+      // and the file now agree and the next flush can skip re-reading it.
+      this.mergedFileStamp = await this.fileStamp();
+    });
+    this.lastFlushError = undefined;
   }
 
   getPersistenceStatus() {
@@ -739,9 +833,82 @@ export class AccountStore {
     this.scheduleFlush();
   }
 
-  getCachedUsers(): User[] {
+  private rebuildUserIndexes(): void {
+    this.userById = new Map();
+    this.userByEmail = new Map();
+    for (const user of this.inMemoryUsers) {
+      this.userById.set(user.id, user);
+      this.userByEmail.set(user.email, user);
+    }
+  }
+
+  private accountedIndexFor(user: User): AccountedTraceIndex {
+    let index = this.accountedTraces.get(user.id);
+    if (!index) {
+      const persisted = Array.isArray(user.accountedTraceIds)
+        ? user.accountedTraceIds.slice(-MAX_ACCOUNTED_TRACES)
+        : [];
+      index = { ids: new Set(persisted), queue: persisted, head: 0, dirty: false };
+      this.accountedTraces.set(user.id, index);
+    }
+    return index;
+  }
+
+  /**
+   * Remember an accounted trace id. Returns false when it was already
+   * accounted, which keeps a replay from debiting twice.
+   */
+  private recordAccountedTrace(user: User, traceId: string): boolean {
+    const index = this.accountedIndexFor(user);
+    if (index.ids.has(traceId)) return false;
+    index.queue.push(traceId);
+    index.ids.add(traceId);
+    index.dirty = true;
+    // Drop the oldest ids beyond the cap. `head` advances instead of shifting
+    // the array, and the dead prefix is compacted in batches.
+    while (index.queue.length - index.head > MAX_ACCOUNTED_TRACES) {
+      const evicted = index.queue[index.head];
+      if (evicted !== undefined) index.ids.delete(evicted);
+      index.head += 1;
+    }
+    if (index.head >= 512) {
+      index.queue.splice(0, index.head);
+      index.head = 0;
+    }
+    return true;
+  }
+
+  /** Mirror the bounded replay ring into the persisted `accountedTraceIds`. */
+  private materializeAccountedTraces(user: User): void {
+    const index = this.accountedTraces.get(user.id);
+    if (!index || !index.dirty) return;
+    user.accountedTraceIds = index.queue.slice(index.head);
+    index.dirty = false;
+  }
+
+  private cloneUser(user: User): User {
+    this.materializeAccountedTraces(user);
+    return structuredClone(user);
+  }
+
+  /**
+   * Deep-cloned member snapshots for the current revision. Callers get shared
+   * clones: reading is safe, and every mutation of a member bumps `revision`,
+   * which discards the snapshot, so a stale graph is never handed out.
+   */
+  private safeUsers(): User[] {
     this.rollUserPeriods();
-    return this.inMemoryUsers.map((user) => structuredClone(user));
+    const cached = this.usersSnapshot;
+    if (cached && cached.revision === this.revision) return cached.users;
+    const users = this.inMemoryUsers.map((user) => this.cloneUser(user));
+    this.usersSnapshot = { revision: this.revision, users };
+    return users;
+  }
+
+  getCachedUsers(): User[] {
+    // The array is per-call so a caller may sort or filter it in place; the
+    // member objects are the revision's snapshot.
+    return [...this.safeUsers()];
   }
 
   async listUsers(): Promise<User[]> {
@@ -750,25 +917,27 @@ export class AccountStore {
 
   async findUser(id: string): Promise<User | undefined> {
     this.rollUserPeriods();
-    const user = this.inMemoryUsers.find((candidate) => candidate.id === id);
-    return user ? structuredClone(user) : undefined;
+    const user = this.userById.get(id);
+    return user ? this.cloneUser(user) : undefined;
   }
 
   async findUserByEmail(email: string): Promise<User | undefined> {
     this.rollUserPeriods();
-    const normalized = normalizeEmail(email);
-    const user = this.inMemoryUsers.find((candidate) => candidate.email === normalized);
-    return user ? structuredClone(user) : undefined;
+    const user = this.userByEmail.get(normalizeEmail(email));
+    return user ? this.cloneUser(user) : undefined;
   }
 
   async addUser(user: User): Promise<User> {
-    if (this.inMemoryUsers.some((candidate) => candidate.id === user.id)) {
+    if (this.userById.has(user.id)) {
       throw new Error("user id already exists");
     }
-    if (this.inMemoryUsers.some((candidate) => candidate.email === normalizeEmail(user.email))) {
+    if (this.userByEmail.has(normalizeEmail(user.email))) {
       throw new Error("user email already exists");
     }
-    this.inMemoryUsers.push(structuredClone(user));
+    const stored = structuredClone(user);
+    this.inMemoryUsers.push(stored);
+    this.userById.set(stored.id, stored);
+    this.userByEmail.set(stored.email, stored);
     this.dirty = true;
     this.revision += 1;
     await this.flushIfDirty();
@@ -780,7 +949,7 @@ export class AccountStore {
     if (index === -1) return null;
     const existing = this.inMemoryUsers[index];
     const email = patch.email === undefined ? existing.email : normalizeEmail(patch.email);
-    if (this.inMemoryUsers.some((candidate) => candidate.id !== id && candidate.email === email)) {
+    if (this.userByEmail.has(email) && this.userByEmail.get(email)?.id !== id) {
       throw new Error("user email already exists");
     }
     this.inMemoryUsers[index] = {
@@ -791,6 +960,16 @@ export class AccountStore {
       createdAt: existing.createdAt,
       updatedAt: Date.now(),
     };
+    const updated = this.inMemoryUsers[index];
+    this.userById.set(id, updated);
+    if (email !== existing.email) {
+      this.userByEmail.delete(existing.email);
+      this.userByEmail.set(email, updated);
+    }
+    // An explicit replay-ring replacement wins over the in-memory index.
+    if (patch.accountedTraceIds !== undefined) {
+      this.accountedTraces.delete(id);
+    }
     // A direct quota edit from the dashboard is still a balance movement: keep
     // it in the same audit trail as the dedicated grant route.
     const nextAllowance = patch.quota?.creditUsd;
@@ -812,8 +991,12 @@ export class AccountStore {
 
   async deleteUser(id: string): Promise<boolean> {
     const before = this.inMemoryUsers.length;
+    const removed = this.userById.get(id);
     this.inMemoryUsers = this.inMemoryUsers.filter((user) => user.id !== id);
     if (this.inMemoryUsers.length === before) return false;
+    if (removed) this.userByEmail.delete(removed.email);
+    this.userById.delete(id);
+    this.accountedTraces.delete(id);
     this.dirty = true;
     this.revision += 1;
     await this.flushIfDirty();
@@ -837,13 +1020,9 @@ export class AccountStore {
     },
     traceId?: string,
   ): boolean {
-    const user = this.inMemoryUsers.find((candidate) => candidate.id === userId);
+    const user = this.userById.get(userId);
     if (!user) return false;
-    if (traceId) {
-      const accounted = user.accountedTraceIds;
-      if (accounted?.includes(traceId)) return false;
-      user.accountedTraceIds = [...(accounted ?? []), traceId].slice(-MAX_ACCOUNTED_TRACES);
-    }
+    if (traceId && !this.recordAccountedTrace(user, traceId)) return false;
     rollUsagePeriod(user);
     rollUserWindows(user);
     const cost = roundUsd(Math.max(0, delta.costUsd ?? 0));
@@ -919,7 +1098,7 @@ export class AccountStore {
     amountUsd: number,
     options: { actor?: string; note?: string } = {},
   ): Promise<User | null> {
-    const user = this.inMemoryUsers.find((candidate) => candidate.id === id);
+    const user = this.userById.get(id);
     if (!user) return null;
     const amount = roundUsd(amountUsd);
     if (!Number.isFinite(amount) || amount <= 0) return null;
@@ -937,7 +1116,7 @@ export class AccountStore {
     this.dirty = true;
     this.revision += 1;
     await this.flushIfDirty();
-    return structuredClone(user);
+    return this.cloneUser(user);
   }
 
   /**
@@ -956,7 +1135,7 @@ export class AccountStore {
       paymentId?: string;
     } = {},
   ): Promise<User | null> {
-    const user = this.inMemoryUsers.find((candidate) => candidate.id === id);
+    const user = this.userById.get(id);
     if (!user) return null;
     const amount = roundUsd(amountUsd);
     if (!Number.isFinite(amount) || amount === 0) return null;
@@ -977,7 +1156,7 @@ export class AccountStore {
     this.dirty = true;
     this.revision += 1;
     await this.flushIfDirty();
-    return structuredClone(user);
+    return this.cloneUser(user);
   }
 
   /**
@@ -994,12 +1173,12 @@ export class AccountStore {
       note?: string;
     },
   ): Promise<{ user: User; applied: boolean } | null> {
-    const user = this.inMemoryUsers.find((candidate) => candidate.id === id);
+    const user = this.userById.get(id);
     if (!user) return null;
     const amount = roundUsd(input.creditUsd);
     if (!Number.isFinite(amount) || amount <= 0) return null;
     if ((user.paymentAwards?.[input.paymentId]?.creditUsd ?? 0) > 0) {
-      return { user: structuredClone(user), applied: false };
+      return { user: this.cloneUser(user), applied: false };
     }
     rollUsagePeriod(user);
     if (user.usage.grantedCostUsd === undefined) {
@@ -1021,7 +1200,7 @@ export class AccountStore {
     this.dirty = true;
     this.revision += 1;
     await this.flushIfDirty();
-    return { user: structuredClone(user), applied: true };
+    return { user: this.cloneUser(user), applied: true };
   }
 
   /**
@@ -1040,21 +1219,21 @@ export class AccountStore {
       note?: string;
     },
   ): Promise<{ user: User; applied: boolean; amountUsd: number } | null> {
-    const user = this.inMemoryUsers.find((candidate) => candidate.id === id);
+    const user = this.userById.get(id);
     if (!user) return null;
     const award = user.paymentAwards?.[input.paymentId];
-    if (!award) return { user: structuredClone(user), applied: false, amountUsd: 0 };
+    if (!award) return { user: this.cloneUser(user), applied: false, amountUsd: 0 };
     const total = Math.max(0, Math.floor(input.amountCents));
     const refunded = input.disputed
       ? total
       : Math.min(total, Math.max(0, Math.floor(input.refundedCents)));
     if (total <= 0 || refunded <= 0) {
-      return { user: structuredClone(user), applied: false, amountUsd: 0 };
+      return { user: this.cloneUser(user), applied: false, amountUsd: 0 };
     }
     const target = roundUsd((award.creditUsd * refunded) / total);
     const delta = roundUsd(target - award.refundedUsd);
     if (delta <= 0) {
-      return { user: structuredClone(user), applied: false, amountUsd: 0 };
+      return { user: this.cloneUser(user), applied: false, amountUsd: 0 };
     }
     rollUsagePeriod(user);
     if (user.usage.grantedCostUsd === undefined) {
@@ -1076,7 +1255,7 @@ export class AccountStore {
     this.dirty = true;
     this.revision += 1;
     await this.flushIfDirty();
-    return { user: structuredClone(user), applied: true, amountUsd: delta };
+    return { user: this.cloneUser(user), applied: true, amountUsd: delta };
   }
 
   async resetUserUsage(id: string): Promise<User | null> {

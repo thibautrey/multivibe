@@ -27,7 +27,9 @@ export function createPricingRouter({ store }: PricingOptions): express.Router {
           (windows) => windows.length > 0,
         ),
     );
-    res.setHeader("cache-control", "no-store");
+    // Display data: enabled plans and billed rates. Admin-only today, and a
+    // settings save refetches it, so a short private window is safe.
+    res.setHeader("cache-control", "private, max-age=30");
     res.json({
       plans,
       modelBilling: settings.modelBilling ?? {},

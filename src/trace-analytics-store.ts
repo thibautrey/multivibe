@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import { setImmediate as yieldToQueries } from "node:timers/promises";
 import {
   normalizeTrace, toStatsHistoryEntry, isHiddenTraceRoute,
-  createEmptyBucket, addTraceToBucket, buildBucketTraceStats, buildTraceStats,
+  createEmptyBucket, addTraceToBucket, buildBucketTraceStats,
   createUsageAggregate, addTraceToAggregate, finalizeAggregate,
   type TraceEntry, type TraceBucketAggregate, type UsageAggregate, ttftInputTokenBucket,
 } from "./traces.js";
@@ -27,6 +27,15 @@ const HOUR = 3_600_000;
 const MIN = -Number.MAX_SAFE_INTEGER;
 const MAX = Number.MAX_SAFE_INTEGER;
 const BATCH = 1000;
+/** Default reporting horizon; `0`/`off` in the environment keeps history forever. */
+const DEFAULT_RETENTION_DAYS = 90;
+/** Retention deletes at most this many rows per small transaction. */
+const RETENTION_BATCH = 2000;
+/** One retention sweep per hour at most, on the existing sync cadence. */
+const RETENTION_INTERVAL = HOUR;
+/** Result TTL per action: dashboards may read a few seconds behind the journal. */
+const CACHE_TTL_MS: Record<string, number> = { "module-analytics": 2000, stats: 3000, usage: 4000, sessions: 5000, turns: 1000 };
+const CACHE_MAX_ENTRIES = 16;
 const encode = (value: unknown) => JSON.stringify(value, (_key, item) => item instanceof Map ? { $map: [...item] } : item);
 const decode = (value: string) => JSON.parse(value, (_key, item) => item && item.$map ? new Map(item.$map) : item);
 type Filter = { sinceMs?: number; untilMs?: number; accountId?: string; route?: string; application?: string; projectId?: string; apiKeyId?: string; userId?: string };
@@ -60,6 +69,8 @@ export class TraceAnalyticsStore {
   private keyBucketBackfill?: KeyBucketBackfill;
   private generation = 0;
   private cache = new Map<string, { generation: number; expires: number; value: any }>();
+  private lastPruneAt = 0;
+  private appendPlan?: ReturnType<typeof TraceAnalyticsStore.appendPlan>;
   status: AnalyticsStatus = { ready: false, indexed: 0, pendingBytes: 0, invalidLines: 0 };
   constructor(private config: { dbPath: string; filePath: string; historyFilePath: string; externalWriter?: boolean; retentionMax: number }, private publish: (status: AnalyticsStatus) => void = () => {}) {
     this.db = new Database(config.dbPath);
@@ -72,6 +83,7 @@ export class TraceAnalyticsStore {
       CREATE TABLE IF NOT EXISTS entries (id TEXT PRIMARY KEY, at INTEGER NOT NULL, completed_at INTEGER NOT NULL, session_key TEXT, application TEXT, project_id TEXT, turn_id TEXT NOT NULL, kind TEXT, payload TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS entries_at ON entries(at);
       CREATE INDEX IF NOT EXISTS entries_completed ON entries(completed_at);
+      CREATE INDEX IF NOT EXISTS entries_at_session ON entries(at, session_key);
       CREATE INDEX IF NOT EXISTS entries_session_at ON entries(session_key, at, id);
       CREATE INDEX IF NOT EXISTS entries_turn_at ON entries(session_key,turn_id,at,id);
       CREATE INDEX IF NOT EXISTS entries_project_at ON entries(project_id, at);
@@ -104,6 +116,8 @@ export class TraceAnalyticsStore {
     // Dashboard users are an additive dimension too; older rows simply have no owner.
     if (!entryColumns.has("user_id")) this.db.exec("ALTER TABLE entries ADD COLUMN user_id TEXT");
     this.db.exec("CREATE INDEX IF NOT EXISTS entries_user_at ON entries(user_id, at)");
+    // The anonymous and community reports filter on completed_at, not at.
+    this.db.exec("CREATE INDEX IF NOT EXISTS entries_user_completed ON entries(user_id, completed_at)");
     this.status.indexed = Number((this.db.prepare("SELECT value FROM metadata WHERE key='count'").get() as any)?.value ?? 0);
     this.status.ready = !!this.db.prepare("SELECT 1 FROM metadata WHERE key='history_imported'").get();
     const keyBackfillRow = this.db.prepare("SELECT value FROM metadata WHERE key=?").get(KEY_BUCKET_BACKFILL) as { value: string } | undefined;
@@ -310,83 +324,163 @@ export class TraceAnalyticsStore {
     this.emit();
   }
 
+  /**
+   * Every statement an append batch needs, prepared once per store instance:
+   * the old code re-prepared most of them and one of them per trace.
+   */
+  private static appendPlan(db: Database.Database) {
+    return {
+      insert: db.prepare("INSERT OR IGNORE INTO entries VALUES (?,?,?,?,?,?,?,?,?,?,?)"),
+      getEntry: db.prepare("SELECT payload FROM entries WHERE id=?"),
+      deleteRecent: db.prepare("DELETE FROM recent WHERE id=?"),
+      insertRecent: db.prepare("INSERT INTO recent(id,payload) VALUES (?,?)"),
+      getBucket: db.prepare("SELECT payload FROM buckets WHERE at=?"),
+      putBucket: db.prepare("INSERT OR REPLACE INTO buckets VALUES (?,?)"),
+      getKeyBucket: db.prepare("SELECT payload FROM buckets_by_key WHERE at=? AND key=?"),
+      putKeyBucket: db.prepare("INSERT OR REPLACE INTO buckets_by_key VALUES (?,?,?)"),
+      getRollup: db.prepare("SELECT payload FROM usage_buckets WHERE at=? AND key=?"),
+      putRollup: db.prepare("INSERT OR REPLACE INTO usage_buckets VALUES (?,?,?)"),
+      markRevision: db.prepare("INSERT INTO entry_revisions VALUES (?,?)"),
+      markSessionDirty: db.prepare("INSERT OR REPLACE INTO session_dirty VALUES (?,?)"),
+      trimRecent: db.prepare("DELETE FROM recent WHERE seq < COALESCE((SELECT seq FROM recent ORDER BY seq DESC LIMIT 1 OFFSET ?),0)"),
+      putCursor: db.prepare("INSERT OR REPLACE INTO cursors VALUES (?,?)"),
+      putMeta: db.prepare("INSERT OR REPLACE INTO metadata VALUES (?,?)"),
+    };
+  }
+
   /** Entries, deduplication, aggregates and input cursor commit in one transaction. */
   append(entries: TraceEntry[], cursor?: { identity: string; offset: number }, journal = false) {
+    if (!entries.length) return;
     const buckets = new Map<number, TraceBucketAggregate>();
     const keyBuckets = new Map<string, { at: number; key: string; value: TraceBucketAggregate }>();
-    const getKeyBucket = this.db.prepare("SELECT payload FROM buckets_by_key WHERE at=? AND key=?");
     const rollups = new Map<string, { at: number; key: string; value: Rollup }>();
-    const insert = this.db.prepare("INSERT OR IGNORE INTO entries VALUES (?,?,?,?,?,?,?,?,?,?,?)");
-    const deleteRecent = this.db.prepare("DELETE FROM recent WHERE id=?");
-    const insertRecent = this.db.prepare("INSERT INTO recent(id,payload) VALUES (?,?)");
-    const getBucket = this.db.prepare("SELECT payload FROM buckets WHERE at=?");
-    const getRollup = this.db.prepare("SELECT payload FROM usage_buckets WHERE at=? AND key=?");
+    const plan = this.appendPlan ??= TraceAnalyticsStore.appendPlan(this.db);
+    const { insert, getEntry, deleteRecent, insertRecent, getBucket, putBucket, getKeyBucket, putKeyBucket,
+      getRollup, putRollup, markRevision, markSessionDirty, trimRecent, putCursor, putMeta } = plan;
     // An acknowledged Rust segment may be deleted: its cursor and entries must
-    // survive power loss together, not merely a process restart.
+    // survive power loss together, not merely a process restart. Only the
+    // journal transaction pays for FULL fsyncs; the connection returns to
+    // WAL + NORMAL immediately afterwards instead of staying at FULL forever.
     if (journal) this.db.pragma("synchronous = FULL");
-    const markRevision = this.db.prepare("INSERT INTO entry_revisions VALUES (?,?)");
-    const markSessionDirty = this.db.prepare("INSERT OR REPLACE INTO session_dirty VALUES (?,?)");
     let inserted = 0;
-    this.db.transaction(() => {
-      for (const raw of entries) {
-        let normalized = normalizeTrace(raw);
-        if (!normalized) continue;
-        if (raw.costUsd == null) {
-          const existing = this.db.prepare("SELECT payload FROM entries WHERE id=?").get(normalized.id) as { payload: string } | undefined;
-          const recorded = existing ? JSON.parse(existing.payload) : undefined;
-          if (typeof recorded?.costUsd === "number" || (recorded?.costStatus === "unpriced" && recorded.pricingVersion?.startsWith("models.dev:")))
-            normalized = { ...normalized, costUsd: recorded.costUsd, pricingVersion: recorded.pricingVersion, costStatus: recorded.costStatus };
+    try {
+      this.db.transaction(() => {
+        for (const raw of entries) {
+          let normalized = normalizeTrace(raw);
+          if (!normalized) continue;
+          if (raw.costUsd == null) {
+            const existing = getEntry.get(normalized.id) as { payload: string } | undefined;
+            const recorded = existing ? JSON.parse(existing.payload) : undefined;
+            if (typeof recorded?.costUsd === "number" || (recorded?.costStatus === "unpriced" && recorded.pricingVersion?.startsWith("models.dev:")))
+              normalized = { ...normalized, costUsd: recorded.costUsd, pricingVersion: recorded.pricingVersion, costStatus: recorded.costStatus };
+          }
+          if (journal) {
+            deleteRecent.run(normalized.id);
+            insertRecent.run(normalized.id, JSON.stringify(normalized));
+          }
+          if (normalized.lifecycleState === "started" || !visible(normalized)) continue;
+          const t = toStatsHistoryEntry(normalized);
+          if (!insert.run(t.id, t.at, t.completedAt ?? t.at, sessionKeyOf(t) ?? null, t.application ?? null, t.projectId ?? null, t.clientRequestId ?? t.id, t.traceKind ?? null, JSON.stringify(t), t.apiKeyId ?? null, t.userId ?? null).changes) continue;
+          inserted++;
+          markRevision.run(t.id,this.status.indexed+inserted);
+          const sessionKey = attempt(t) ? sessionKeyOf(t) : undefined;
+          if (sessionKey) markSessionDirty.run(sessionKey, this.status.indexed + inserted);
+          const hour = Math.floor(t.at / HOUR) * HOUR;
+          let bucket = buckets.get(hour);
+          if (!bucket) { const row = getBucket.get(hour) as any; bucket = row ? decode(row.payload) : createEmptyBucket(hour); buckets.set(hour, bucket!); }
+          addTraceToBucket(bucket!, t);
+          // Per-key hourly buckets keep key-filtered stats bounded to the key's own
+          // hours instead of scanning raw entries for the whole range.
+          const keyId = t.apiKeyId ?? "unattributed";
+          const keyCombined = `${hour}:${keyId}`;
+          let keyBucket = keyBuckets.get(keyCombined);
+          if (!keyBucket) {
+            const row = getKeyBucket.get(hour, keyId) as any;
+            keyBucket = { at: hour, key: keyId, value: row ? decode(row.payload) : createEmptyBucket(hour) };
+            keyBuckets.set(keyCombined, keyBucket);
+          }
+          addTraceToBucket(keyBucket.value, t);
+          if (!attempt(t)) continue;
+          const key = JSON.stringify([t.accountId, t.route, t.application, t.apiKeyId, t.projectId, t.model]);
+          const combined = `${hour}:${key}`;
+          let rollup = rollups.get(combined);
+          if (!rollup) {
+            const row = getRollup.get(hour, key) as any;
+            rollup = { at: hour, key, value: row ? JSON.parse(row.payload) : { meta: { accountId: t.accountId, route: t.route, application: t.application, apiKeyId: t.apiKeyId, apiKeyPreview: t.apiKeyPreview, userId: t.userId, projectId: t.projectId, projectName: t.projectName, projectRemote: t.projectRemote, model: t.model }, usage: createUsageAggregate(), project: emptyUsage(), sessionAttempts: 0 } };
+            rollups.set(combined, rollup);
+          }
+          if (sessionKeyOf(t)) rollup.value.sessionAttempts++;
+          addTraceToAggregate(rollup.value.usage, t);
+          addTrace(rollup.value.project, t);
         }
-        if (journal) {
-          deleteRecent.run(normalized.id);
-          insertRecent.run(normalized.id, JSON.stringify(normalized));
-        }
-        if (normalized.lifecycleState === "started" || !visible(normalized)) continue;
-        const t = toStatsHistoryEntry(normalized);
-        if (!insert.run(t.id, t.at, t.completedAt ?? t.at, sessionKeyOf(t) ?? null, t.application ?? null, t.projectId ?? null, t.clientRequestId ?? t.id, t.traceKind ?? null, JSON.stringify(t), t.apiKeyId ?? null, t.userId ?? null).changes) continue;
-        inserted++;
-        markRevision.run(t.id,this.status.indexed+inserted);
-        const sessionKey = attempt(t) ? sessionKeyOf(t) : undefined;
-        if (sessionKey) markSessionDirty.run(sessionKey, this.status.indexed + inserted);
-        const hour = Math.floor(t.at / HOUR) * HOUR;
-        let bucket = buckets.get(hour);
-        if (!bucket) { const row = getBucket.get(hour) as any; bucket = row ? decode(row.payload) : createEmptyBucket(hour); buckets.set(hour, bucket!); }
-        addTraceToBucket(bucket!, t);
-        // Per-key hourly buckets keep key-filtered stats bounded to the key's own
-        // hours instead of scanning raw entries for the whole range.
-        const keyId = t.apiKeyId ?? "unattributed";
-        const keyCombined = `${hour}:${keyId}`;
-        let keyBucket = keyBuckets.get(keyCombined);
-        if (!keyBucket) {
-          const row = getKeyBucket.get(hour, keyId) as any;
-          keyBucket = { at: hour, key: keyId, value: row ? decode(row.payload) : createEmptyBucket(hour) };
-          keyBuckets.set(keyCombined, keyBucket);
-        }
-        addTraceToBucket(keyBucket.value, t);
-        if (!attempt(t)) continue;
-        const key = JSON.stringify([t.accountId, t.route, t.application, t.apiKeyId, t.projectId, t.model]);
-        const combined = `${hour}:${key}`;
-        let rollup = rollups.get(combined);
-        if (!rollup) {
-          const row = getRollup.get(hour, key) as any;
-          rollup = { at: hour, key, value: row ? JSON.parse(row.payload) : { meta: { accountId: t.accountId, route: t.route, application: t.application, apiKeyId: t.apiKeyId, apiKeyPreview: t.apiKeyPreview, userId: t.userId, projectId: t.projectId, projectName: t.projectName, projectRemote: t.projectRemote, model: t.model }, usage: createUsageAggregate(), project: emptyUsage(), sessionAttempts: 0 } };
-          rollups.set(combined, rollup);
-        }
-        if (sessionKeyOf(t)) rollup.value.sessionAttempts++;
-        addTraceToAggregate(rollup.value.usage, t);
-        addTrace(rollup.value.project, t);
-      }
-      for (const [at, bucket] of buckets) this.db.prepare("INSERT OR REPLACE INTO buckets VALUES (?,?)").run(at, encode(bucket));
-      // (at, key) is the primary key, so replacements are idempotent.
-      const insertKeyBucket = this.db.prepare("INSERT OR REPLACE INTO buckets_by_key VALUES (?,?,?)");
-      for (const entry of keyBuckets.values()) insertKeyBucket.run(entry.at, entry.key, encode(entry.value));
-      for (const r of rollups.values()) this.db.prepare("INSERT OR REPLACE INTO usage_buckets VALUES (?,?,?)").run(r.at, r.key, JSON.stringify(r.value));
-      if (journal) this.db.prepare("DELETE FROM recent WHERE seq < COALESCE((SELECT seq FROM recent ORDER BY seq DESC LIMIT 1 OFFSET ?),0)").run(Math.max(0, this.config.retentionMax - 1));
-      if (cursor) this.db.prepare("INSERT OR REPLACE INTO cursors VALUES (?,?)").run(cursor.identity, cursor.offset);
-      this.saveMeta("count", String(this.status.indexed + inserted));
-    })();
+        for (const [at, bucket] of buckets) putBucket.run(at, encode(bucket));
+        // (at, key) is the primary key, so replacements are idempotent.
+        for (const entry of keyBuckets.values()) putKeyBucket.run(entry.at, entry.key, encode(entry.value));
+        for (const r of rollups.values()) putRollup.run(r.at, r.key, JSON.stringify(r.value));
+        if (journal) trimRecent.run(Math.max(0, this.config.retentionMax - 1));
+        if (cursor) putCursor.run(cursor.identity, cursor.offset);
+        putMeta.run("count", String(this.status.indexed + inserted));
+      })();
+    } finally {
+      if (journal) this.db.pragma("synchronous = NORMAL");
+    }
     this.status.indexed += inserted;
-    if (inserted || journal) { this.generation++; this.cache.clear(); }
+  }
+
+  /** Reporting horizon in days, or undefined when retention is disabled. */
+  private retentionDays(): number | undefined {
+    const raw = String(process.env.TRACE_ANALYTICS_RETENTION_DAYS ?? "").trim();
+    if (!raw) return DEFAULT_RETENTION_DAYS;
+    if (/^(0|off|none|no|false|disabled)$/i.test(raw)) return undefined;
+    const days = Number(raw);
+    return Number.isFinite(days) && days > 0 ? days : undefined;
+  }
+
+  /**
+   * Bounds the index and the hourly aggregates to the reporting horizon. Rows
+   * are deleted in small batches so a large backlog never holds one long write
+   * transaction; the sweep runs at most once an hour on the sync cadence.
+   * The horizon is anchored to the newest stored trace, not the wall clock, so
+   * an import or a journal that stopped days ago is not emptied on first sync.
+   */
+  private pruneExpired() {
+    if (this.stopped) return;
+    const days = this.retentionDays();
+    if (days === undefined) return;
+    const now = Date.now();
+    if (now - this.lastPruneAt < RETENTION_INTERVAL) return;
+    this.lastPruneAt = now;
+    const newest = Number((this.db.prepare("SELECT at FROM entries ORDER BY at DESC LIMIT 1").get() as { at: number } | undefined)?.at);
+    if (!Number.isFinite(newest)) return;
+    const horizon = newest - days * 24 * HOUR;
+    const pick = this.db.prepare("SELECT rowid AS rowid, id FROM entries WHERE at < ? LIMIT ?");
+    const dropEntry = this.db.prepare("DELETE FROM entries WHERE rowid=?");
+    const dropRevision = this.db.prepare("DELETE FROM entry_revisions WHERE id=?");
+    const dropUsage = this.db.prepare("DELETE FROM usage_buckets WHERE rowid IN (SELECT rowid FROM usage_buckets WHERE at < ? LIMIT ?)");
+    const dropKeyBuckets = this.db.prepare("DELETE FROM buckets_by_key WHERE rowid IN (SELECT rowid FROM buckets_by_key WHERE at < ? LIMIT ?)");
+    const dropBuckets = this.db.prepare("DELETE FROM buckets WHERE rowid IN (SELECT rowid FROM buckets WHERE at < ? LIMIT ?)");
+    const hourHorizon = Math.floor(horizon / HOUR) * HOUR;
+    let traces = 0;
+    try {
+      for (let batch = 0; batch < 100 && !this.stopped; batch += 1) {
+        const rows = pick.all(horizon, RETENTION_BATCH) as Array<{ rowid: number; id: string }>;
+        if (!rows.length) break;
+        this.db.transaction(() => {
+          for (const row of rows) {
+            dropRevision.run(row.id);
+            dropEntry.run(row.rowid);
+          }
+        })();
+        traces += rows.length;
+        if (rows.length < RETENTION_BATCH) break;
+      }
+      for (const statement of [dropUsage, dropKeyBuckets, dropBuckets]) {
+        while (!this.stopped) { if (statement.run(hourHorizon, RETENTION_BATCH).changes < RETENTION_BATCH) break; }
+      }
+    } finally {
+      // A partial sweep is safe: the next hourly run resumes from the same horizon.
+      if (traces) console.info(`Trace analytics retention: pruned ${traces} trace row(s) older than ${days} day(s)`);
+    }
   }
 
   private async consume(file: string, journal: boolean): Promise<boolean | "missing"> {
@@ -458,6 +552,7 @@ export class TraceAnalyticsStore {
       if (this.stopped) return;
       await this.backfillMissingCosts();
       if (this.stopped) return;
+      this.pruneExpired();
       this.status.ready = true;
       this.status.error = undefined; this.emit();
     } catch (e) { this.status.error = (e as Error).message; this.emit(); throw e; }
@@ -495,8 +590,20 @@ export class TraceAnalyticsStore {
     // A user view is always exact: hourly rollups are global, and rebuilding
     // per-user rollups would duplicate the per-key machinery for little gain.
     if (args.userId) {
-      const traces = [...this.range(args)].filter(t => visible(t) && t.lifecycleState !== "started");
-      return { totalStored: this.status.indexed, matched: traces.length, stats: buildTraceStats(traces) };
+      // Stream the owner's rows into bounded hourly buckets instead of
+      // materialising the whole window as one array of objects.
+      const buckets = new Map<number, TraceBucketAggregate>();
+      let matched = 0;
+      for (const t of this.range(args)) {
+        if (!visible(t) || t.lifecycleState === "started") continue;
+        matched += 1;
+        const hour = Math.floor(t.at / HOUR) * HOUR;
+        const bucket = buckets.get(hour) ?? createEmptyBucket(hour);
+        addTraceToBucket(bucket, t);
+        buckets.set(hour, bucket);
+      }
+      const built = buildBucketTraceStats(buckets.values(), this.status.indexed, args.sinceMs, args.untilMs);
+      return { totalStored: built.totalStored, matched, stats: built.stats };
     }
     const { firstFull, fullEnd, edge } = this.edgeAndHours(args);
     const edges = new Map<number, TraceBucketAggregate>();
@@ -719,8 +826,11 @@ export class TraceAnalyticsStore {
     const clause=`session_key=? AND at>=? AND at<=? AND (kind IS NULL OR kind='upstream-attempt')${keyClause}${userClause}`;
     const total=(this.db.prepare(`SELECT count(DISTINCT turn_id) AS n FROM entries WHERE ${clause}`).get(args.sessionKey,since,until,...keyParams,...userParams) as any).n;
     const keys=this.db.prepare(`SELECT turn_id FROM entries WHERE ${clause} GROUP BY turn_id ORDER BY min(at),turn_id LIMIT ? OFFSET ?`).all(args.sessionKey,since,until,...keyParams,...userParams,limit,offset) as {turn_id:string}[];
-    const turns=[];
-    for(const {turn_id} of keys) turns.push(...sessionTurnsFor(this.range(args,"AND session_key=? AND turn_id=? ORDER BY at,id",[args.sessionKey,turn_id]),args.sessionKey));
+    if (!keys.length) return {turns:[],total,limit,offset};
+    // One stream for the whole page: the per-turn loop read the same rows, and
+    // sessionTurnsFor re-sorts turns by their first `at`, so ordering is equal.
+    const placeholders=keys.map(()=>"?").join(",");
+    const turns=sessionTurnsFor(this.range(args,`AND session_key=? AND turn_id IN (${placeholders}) ORDER BY at,id`,[args.sessionKey,...keys.map(key=>key.turn_id)]),args.sessionKey);
     return {turns,total,limit,offset};
   }
 
@@ -766,7 +876,11 @@ export class TraceAnalyticsStore {
     if (action === "set-user-usage-cursor") { this.saveMeta("user_usage_cursor", String(Math.max(0, Math.floor(Number(args.value) || 0)))); return true; }
     if (action === "range") return [...this.range(args)];
     const key = JSON.stringify([action,args]); const cached = this.cache.get(key);
-    if (cached && cached.generation === this.generation && cached.expires > Date.now()) return cached.value;
+    if (cached && cached.generation === this.generation && cached.expires > Date.now()) {
+      // Map insertion order is the reuse order: move a hit to the tail.
+      this.cache.delete(key); this.cache.set(key, cached);
+      return cached.value;
+    }
     let value: any;
     if (action === "stats") value=this.stats(args);
     else if (action === "module-analytics") value=this.moduleAnalytics(args);
@@ -780,8 +894,16 @@ export class TraceAnalyticsStore {
     } else if (action === "community") {
       value=[];for(const row of this.db.prepare("SELECT payload FROM entries WHERE completed_at>=? AND completed_at<? ORDER BY completed_at").iterate(args.sinceMs,args.untilMs) as Iterable<any>) { const t=JSON.parse(row.payload);if(t.lifecycleState!=="completed"|| !["local","personal-cluster"].includes(t.executionLocation))continue; const {lifecycleState,isError,provider,model,requestedModel,resolvedModel,executionLocation,latencyMs,ttftMs,tokensInput,tokensOutput,tokensInputCached,tokensReasoning}=t;value.push({lifecycleState,isError,provider,model,requestedModel,resolvedModel,executionLocation,latencyMs,ttftMs,tokensInput,tokensOutput,tokensInputCached,tokensReasoning});if(value.length>=args.limit)break; }
     } else throw new Error(`Unknown analytics query: ${action}`);
-    if (this.cache.size >= 8) this.cache.delete(this.cache.keys().next().value!);
-    this.cache.set(key,{generation:this.generation,expires:Date.now()+5000,value});return value;
+    // TTL-only invalidation: inserts no longer wipe reports, so dashboard polls
+    // between writes are served from this small LRU. The generation guard only
+    // moves when a one-off backfill rewrites history and clears the cache.
+    const ttl = CACHE_TTL_MS[action] ?? 2000;
+    while (this.cache.size >= CACHE_MAX_ENTRIES) {
+      const oldest = this.cache.keys().next().value;
+      if (oldest === undefined) break;
+      this.cache.delete(oldest);
+    }
+    this.cache.set(key,{generation:this.generation,expires:Date.now()+ttl,value});return value;
   }
 
   async close() { if (this.closed) return; this.stopped=true; await this.scanning; if (this.closed) return; this.closed=true; this.db.pragma("wal_checkpoint(TRUNCATE)"); this.db.close(); }

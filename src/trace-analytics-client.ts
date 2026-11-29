@@ -13,6 +13,8 @@ export type AnalyticsStatus = {
 };
 
 /** One bounded RPC queue and one worker per store, never one full scan per viewer. */
+const APPEND_CHUNK = 1000;
+
 export class TraceAnalyticsClient {
   status: AnalyticsStatus = { ready: false, indexed: 0, pendingBytes: 0, invalidLines: 0 };
   private worker?: Worker;
@@ -72,6 +74,30 @@ export class TraceAnalyticsClient {
     this.inFlight.set(key, promise);
     try { return await promise; }
     finally { this.inFlight.delete(key); if (!this.pending.size) this.worker?.unref(); }
+  }
+
+  /**
+   * Batch ingestion. One RPC (and one SQLite transaction in the worker) commits
+   * a whole chunk, so the hourly buckets are decoded and encoded once per batch
+   * instead of once per trace. Repeated identical appends are not deduplicated:
+   * the insert is idempotent per trace id anyway.
+   */
+  async appendTraces(entries: unknown[]): Promise<void> {
+    if (!entries.length) return;
+    await this.initialize();
+    if (this.stopped) throw new Error("Analytics store is closed");
+    if (this.status.error) throw new Error(this.status.error);
+    for (let i = 0; i < entries.length; i += APPEND_CHUNK) {
+      if (this.pending.size >= 64) throw new Error("Analytics query capacity exceeded");
+      const id = ++this.sequence;
+      const promise = new Promise<void>((resolve, reject) => {
+        this.pending.set(id, { resolve: () => resolve(), reject });
+        this.worker!.ref();
+        this.worker!.postMessage({ id, action: "append", args: { entries: entries.slice(i, i + APPEND_CHUNK) } });
+      });
+      try { await promise; }
+      finally { if (!this.pending.size) this.worker?.unref(); }
+    }
   }
 
   async close(): Promise<void> {

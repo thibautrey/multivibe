@@ -48,6 +48,9 @@ export type PaymentsServiceOptions = {
   now?: () => number;
 };
 
+/** Dashboard reads share one Connect snapshot; only an explicit refresh writes. */
+const CONNECT_STATUS_CACHE_MS = 30_000;
+
 export type PublicPayment = {
   paymentId: string;
   sessionId?: string;
@@ -126,6 +129,8 @@ export class PaymentsService {
   private readonly now: () => number;
   private credentials: PaymentsCredentials | null | undefined;
   private syncing: Promise<{ applied: number; cursor: number }> | null = null;
+  private connectSnapshot?: { value: BrokerConnectStatus; expiresAt: number };
+  private connectInFlight?: Promise<BrokerConnectStatus>;
 
   constructor(options: PaymentsServiceOptions) {
     this.store = options.store;
@@ -200,7 +205,10 @@ export class PaymentsService {
     ]);
     return {
       ...settings,
-      brokerConfigured: Boolean(await this.brokerUrl()),
+      // Resolved from the values already in hand instead of re-reading settings.
+      brokerConfigured: Boolean(
+        credentials?.brokerUrl || this.configuredBrokerUrl || settings.brokerUrl,
+      ),
       secretConfigured: Boolean(credentials?.instanceId && credentials.secret),
       pendingEnrollment: credentials?.pending
         ? {
@@ -209,10 +217,37 @@ export class PaymentsService {
             expiresAt: credentials.pending.expiresAt,
           }
         : undefined,
+      // A read must never write settings: the live status is cached in memory
+      // and the persisted value stays the last explicit refresh.
       connect: credentials?.secret
-        ? await this.refreshConnect().catch(() => settings.connect ?? emptyConnect())
+        ? await this.connectStatus().catch(() => settings.connect ?? emptyConnect())
         : settings.connect ?? emptyConnect(),
     };
+  }
+
+  /**
+   * Live Connect status without persisting anything. Dashboard reads share one
+   * short-lived snapshot so a poll does not become a broker round-trip; an
+   * explicit `refreshConnect()` is what updates the stored status.
+   */
+  async connectStatus(maxAgeMs = CONNECT_STATUS_CACHE_MS): Promise<BrokerConnectStatus> {
+    const now = this.now();
+    if (this.connectSnapshot && now < this.connectSnapshot.expiresAt) {
+      return this.connectSnapshot.value;
+    }
+    if (this.connectInFlight) return this.connectInFlight;
+    const credentials = await this.credentialsValue();
+    if (!credentials?.secret) return emptyConnect();
+    this.connectInFlight = this.client()
+      .then((client) => client.connectStatus({ refresh: false }))
+      .then((status) => {
+        this.connectSnapshot = { value: status, expiresAt: this.now() + maxAgeMs };
+        return status;
+      })
+      .finally(() => {
+        this.connectInFlight = undefined;
+      });
+    return this.connectInFlight;
   }
 
   // --- Enrollment ----------------------------------------------------------
@@ -352,6 +387,7 @@ export class PaymentsService {
   /** Forget the instance credentials (disconnect). */
   async disconnect(): Promise<void> {
     this.credentials = null;
+    this.connectSnapshot = undefined;
     await deleteCredentials(this.credentialsPath);
     await this.patchSettings({
       enabled: false,
@@ -387,6 +423,7 @@ export class PaymentsService {
         updatedAt: this.now(),
       },
     });
+    this.connectSnapshot = undefined;
     return { url: result.url };
   }
 
@@ -409,6 +446,8 @@ export class PaymentsService {
       },
       ...(status.chargesEnabled ? { enabled: true } : {}),
     });
+    // A fresh value from the broker supersedes the dashboard snapshot.
+    this.connectSnapshot = { value: status, expiresAt: this.now() + CONNECT_STATUS_CACHE_MS };
     return status;
   }
 
