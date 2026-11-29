@@ -6,6 +6,7 @@ import { headroomPluginManifest } from "../../src/headroom-plugin";
 import { aggregateProjectUsage } from "../../src/project-usage";
 import { aggregateSessionUsage, sessionTurnsFor } from "../../src/session-usage";
 import { createDemoFixtures } from "./fixtures";
+import { getCatalogModelPricing } from "../../src/model-pricing";
 
 export const DEMO_READ_ONLY = "Demo instance is read-only. Provider connections, configuration changes, exports, and inference are unavailable.";
 
@@ -151,6 +152,19 @@ export function createDemoApi(now = Date.now(), workspace: "personal" | "owner" 
           },
         },
       },
+      "/admin/pricing": {
+        offPeakActive: true,
+        plans: [
+          { id: "starter", name: "Starter", priceUsd: 0, fiveHour: { maxRequests: 40, creditUsd: 1 }, week: { maxRequests: 250, creditUsd: 5 } },
+          { id: "pro", name: "Pro", priceUsd: 19, fiveHour: { maxRequests: 150, creditUsd: 4 }, week: { maxRequests: 1200, creditUsd: 30 } },
+          { id: "studio", name: "Studio", priceUsd: 49, week: { maxTokens: 8_000_000, creditUsd: 90 } },
+        ],
+        modelBilling: {
+          "gpt-5.4": { inputPer1M: 3, cachedInputPer1M: 0.3, outputPer1M: 18, offPeak: { inputPer1M: 1.5, cachedInputPer1M: 0.15, outputPer1M: 9 } },
+          "gpt-5.3-codex": { inputPer1M: 1.25, cachedInputPer1M: 0.125, outputPer1M: 10 },
+          "mistral-small-latest": { inputPer1M: 0.2, outputPer1M: 0.6 },
+        },
+      },
       "/admin/settings": { settings: { anonymousUsageSharingEnabled: false, defaultPassthroughAccountId: fixtures.accounts[0].id } },
       // Email delivery is read-only in the demo: the read-only guard rejects the
       // PUT and the Google consent flow before they reach a transport.
@@ -186,6 +200,42 @@ export function createDemoApi(now = Date.now(), workspace: "personal" | "owner" 
       "/admin/quota-reset-forecast": { forecast: { score: 18, state: "low", horizonHours: 24 } },
       "/health": { status: "ok", demo: true },
     };
+    if (path === "/admin/model-billing/suggestion") {
+      const requested = (url.searchParams.get("model") ?? "").trim();
+      if (!requested) return json({ error: "invalid_model" }, 400);
+      let current = requested;
+      let viaAlias = false;
+      const visited = new Set<string>();
+      for (let hop = 0; hop < 3; hop += 1) {
+        if (visited.has(current)) break;
+        const alias = fixtures.aliases.find((entry) => entry.id === current);
+        if (!alias) break;
+        visited.add(alias.id);
+        let target: string | undefined;
+        for (const rule of alias.rules ?? []) {
+          if (rule.enabled === false) continue;
+          const candidate = (rule.candidates ?? []).find((entry) => entry.model?.trim());
+          if (candidate) { target = candidate.model.trim(); break; }
+        }
+        if (!target) break;
+        viaAlias = true;
+        current = target;
+      }
+      const pricing = getCatalogModelPricing(current);
+      return json({
+        model: requested,
+        resolvedModel: current,
+        viaAlias,
+        source: pricing ? "catalog" : null,
+        pricing: pricing
+          ? {
+              inputPer1M: pricing.inputPer1M,
+              outputPer1M: pricing.outputPer1M,
+              ...(pricing.cachedInputPer1M !== undefined ? { cachedInputPer1M: pricing.cachedInputPer1M } : {}),
+            }
+          : null,
+      });
+    }
     if (hostApplication && path === "/admin/host-update") return json({
       schema_version: "multivibe-host-updater-state-v1", mode: "notify", channel: "stable", current_version: "0.2.0-demo", status: "current",
       last_checked_at: new Date(now).toISOString(), next_check_at: new Date(now + 3600000).toISOString(), available_version: null,

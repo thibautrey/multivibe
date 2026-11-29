@@ -26,7 +26,11 @@ const catalog: Record<string, string> = {
   "Payments": "Paiements",
   "Marketplace billing and Stripe payouts": "Facturation par la place de marché et versements Stripe",
   "Notifications": "Notifications",
-  "Email delivery and sender": "Envoi des e-mails et expéditeur",
+  "Email preferences": "Préférences e-mail",
+  "Profile and sign-in email": "Profil et e-mail de connexion",
+  "Password and passkeys": "Mot de passe et clés d’accès",
+  "Email delivery": "Envoi des e-mails",
+  "Sender and delivery history": "Expéditeur et historique d’envoi",
   "Host updates": "Mises à jour de l’hôte",
   "Verified releases and update policy": "Versions vérifiées et politique de mise à jour",
   "Operate": "Exploiter",
@@ -53,7 +57,7 @@ const catalog: Record<string, string> = {
   "accounts": "comptes",
   "model": "modèle",
   "models": "modèles",
-  "Lock dashboard": "Verrouiller le tableau de bord",
+  "Logout": "Se déconnecter",
   "View on GitHub": "Voir sur GitHub",
 
   // Authentication

@@ -213,6 +213,21 @@ test('member catalog enforces the allow-list by model id suffix', () => {
   assert.deepEqual(memberCatalog(catalog, [], []).map((model) => model.id).sort(), ['gpt-5.4', 'gpt-5.4-mini']);
 });
 
+test('member catalog keeps an assigned model even when the operator Cloud exposes the same id', () => {
+  const catalog = aggregateModels(
+    [
+      { id: 'gpt-5.4', metadata: { provider: 'openai' } },
+      { id: 'cloud-only', metadata: { provider: 'openai' } },
+    ],
+    [], [], [],
+  );
+  // The operator's Cloud account exposes both ids; only the assigned one is a
+  // member model.
+  const visible = memberCatalog(catalog, ['gpt-5.4', 'cloud-only'], ['gpt-5.4']);
+  assert.deepEqual(visible.map((model) => model.id), ['gpt-5.4']);
+  assert.deepEqual(memberCatalog(catalog, ['gpt-5.4', 'cloud-only'], []).map((model) => model.id), []);
+});
+
 test('member catalog marks edge-listed shared aliases ready without account records', () => {
   // Members never load provider accounts, so the readiness the admin view
   // derives from account health is unavailable. The edge already lists only

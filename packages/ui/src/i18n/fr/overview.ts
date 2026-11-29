@@ -58,6 +58,17 @@ const catalog: Record<string, string> = {
   "Use the models shared with your account through one API, and follow your usage and credit in one place.": "Utilisez les modèles partagés avec votre compte via une seule API, et suivez votre consommation et votre crédit au même endroit.",
   "Waiting for model access": "En attente d’accès aux modèles",
   "View models": "Voir les modèles",
+  "Playground": "Bac à sable",
+  "Search models…": "Rechercher des modèles…",
+  "Open in playground": "Ouvrir dans le bac à sable",
+  "Shortcuts": "Raccourcis",
+  "Jump straight to the tools you use most.": "Accédez directement aux outils que vous utilisez le plus.",
+  "Send a test request": "Envoyer une requête de test",
+  "Keys for your applications": "Clés pour vos applications",
+  "Balance and usage limits": "Solde et limites d’utilisation",
+  "24h": "24 h",
+  "7d": "7 j",
+  "30d": "30 j",
 };
 
 export default catalog;

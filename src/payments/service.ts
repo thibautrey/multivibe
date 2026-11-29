@@ -26,6 +26,7 @@ import {
   type PaymentsCredentials,
 } from "./credentials.js";
 import { MARKETPLACE_POLL_INTERVAL_MS, MARKETPLACE_REQUEST_TIMEOUT_MS } from "../config.js";
+import { trimTrailingSlashes } from "../string-utils.js";
 
 export class PaymentsError extends Error {
   constructor(
@@ -92,7 +93,7 @@ function moneyNote(payment: { amountCents: number; currency: string }): string {
  * runs and Stripe shows its own completion page.
  */
 function stripeRedirectOrigin(origin: string | undefined): string | undefined {
-  const base = origin?.replace(/\/+$/, "");
+  const base = origin ? trimTrailingSlashes(origin) : undefined;
   if (!base) return undefined;
   try {
     const url = new URL(base);
@@ -129,7 +130,7 @@ export class PaymentsService {
   constructor(options: PaymentsServiceOptions) {
     this.store = options.store;
     this.credentialsPath = options.credentialsPath;
-    this.configuredBrokerUrl = options.brokerUrl?.replace(/\/+$/, "") || undefined;
+    this.configuredBrokerUrl = options.brokerUrl ? trimTrailingSlashes(options.brokerUrl) || undefined : undefined;
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.timeoutMs = options.timeoutMs ?? MARKETPLACE_REQUEST_TIMEOUT_MS;
     this.now = options.now ?? Date.now;
@@ -465,7 +466,7 @@ export class PaymentsService {
       throw new PaymentsError(400, "invalid_pack", "This pack is misconfigured.");
     }
     const client = await this.client();
-    const base = origin.replace(/\/+$/, "");
+    const base = trimTrailingSlashes(origin);
     const request: CheckoutRequest = {
       packId: pack.id,
       amountCents: pack.amountCents,

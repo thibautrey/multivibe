@@ -222,7 +222,7 @@ test("every event renders its subject, USD amounts and escaped HTML", () => {
     assert.ok(
       rendered.html.includes('href="https://app.example.test/billing"'),
     );
-    assert.ok(rendered.text.includes("https://app.example.test/billing"));
+    assert.match(rendered.text, /https:\/\/app\.example\.test\/billing/);
   }
 });
 
@@ -332,7 +332,7 @@ test("unsafe CTA schemes fall back to the app billing URL", () => {
   );
 
   assert.ok(!rendered.html.includes("javascript:"));
-  assert.ok(rendered.html.includes("https://app.example.test/billing"));
+  assert.match(rendered.html, /https:\/\/app\.example\.test\/billing/);
 });
 
 test("missing users and missing/invalid emails are skipped", async () => {

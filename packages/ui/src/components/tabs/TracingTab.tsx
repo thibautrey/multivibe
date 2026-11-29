@@ -28,7 +28,7 @@ import { Metric } from "../Metric";
 import { TtftComparisonChart } from "../TtftComparisonChart";
 import { WidgetGrid } from "../WidgetGrid";
 import { TracingSessions } from "./TracingSessions";
-import type { ActivityView, Account, DashboardUser, ProjectUsageStats, ProxyApiKey, SessionTurn, SessionsResponse, StoreSettings, Trace, TracePagination, TraceRange, TraceStats } from "../../types";
+import type { ActivityView, Account, DashboardUser, ProjectUsageStats, ProxyApiKey, SessionTurn, SessionsResponse, Trace, TracePagination, TraceRange, TraceStats } from "../../types";
 
 type Props = {
   accounts: Account[];
@@ -66,8 +66,6 @@ type Props = {
   expandedTraceLoading: boolean;
   toggleExpandedTrace: (id: string) => Promise<void>;
   sanitized: boolean;
-  settings: StoreSettings;
-  patchSettings: (body: Partial<StoreSettings>) => Promise<void>;
   activeView?: ActivityView;
   onActiveViewChange?: (view: ActivityView) => void;
 };
@@ -256,45 +254,12 @@ function TracingTabContent(props: Props) {
     expandedTraceLoading,
     toggleExpandedTrace,
     sanitized,
-    settings,
-    patchSettings,
   } = props;
   const t = useT();
   const accountRuntimeById = React.useMemo(
     () => new Map(accounts.map((account) => [account.id, runtimeIdentityForAccount(account)])),
     [accounts],
   );
-  const [sharingBusy, setSharingBusy] = React.useState(false);
-  const [sharingNotice, setSharingNotice] = React.useState<string | null>(null);
-
-  const setAnonymousUsageSharing = async (enabled: boolean) => {
-    setSharingBusy(true);
-    setSharingNotice(null);
-    try {
-      await patchSettings({ anonymousUsageSharingEnabled: enabled });
-      setSharingNotice(enabled ? t("Anonymous model demand sharing is enabled for future usage.") : t("Sharing stopped and unsent data was deleted."));
-    } catch (error: any) {
-      setSharingNotice(error?.message ?? String(error));
-    } finally {
-      setSharingBusy(false);
-    }
-  };
-
-  const setCommunityBenchmarksSharing = async (enabled: boolean) => {
-    setSharingBusy(true);
-    setSharingNotice(null);
-    try {
-      await patchSettings({ communityBenchmarksSharingEnabled: enabled });
-      setSharingNotice(enabled
-        ? t("Community benchmarks sharing is enabled. The first report covers the next completed day.")
-        : t("Community benchmarks sharing stopped and unsent data was deleted."));
-    } catch (error: any) {
-      setSharingNotice(error?.message ?? String(error));
-    } finally {
-      setSharingBusy(false);
-    }
-  };
-
   const formatTokenChartValue = (value: number | string | null | undefined) => formatTokenCount(value == null ? null : Number(value));
 
   const formatTooltipValue = (value: any) => formatTokenChartValue(value?.[0] ?? value);
@@ -403,45 +368,6 @@ function TracingTabContent(props: Props) {
             <span className="trace-export-format">ZIP</span>
           </button>
         </div>
-        </div>
-        <div className="trace-sharing-setting">
-          <div className="trace-sharing-controls">
-            <label className="inline" htmlFor="anonymous-usage-sharing-enabled">
-              <input
-                id="anonymous-usage-sharing-enabled"
-                type="checkbox"
-                checked={settings.anonymousUsageSharingEnabled !== false}
-                disabled={sharingBusy}
-                aria-describedby="trace-sharing-summary"
-                onChange={(event) => void setAnonymousUsageSharing(event.target.checked)}
-              />
-              <span>{t("Share anonymous demand")}</span>
-            </label>
-            <label className="inline" htmlFor="community-benchmarks-sharing-enabled">
-              <input
-                id="community-benchmarks-sharing-enabled"
-                type="checkbox"
-                checked={settings.communityBenchmarksSharingEnabled === true}
-                disabled={sharingBusy}
-                aria-describedby="trace-sharing-summary"
-                onChange={(event) => void setCommunityBenchmarksSharing(event.target.checked)}
-              />
-              <span>{t("Share community benchmarks")} <small className="muted">{t("(off by default)")}</small></span>
-            </label>
-          </div>
-          <p id="trace-sharing-summary" className="muted">
-            {t("Anonymous daily totals. No prompts or responses. Turning off deletes unsent data.")}
-          </p>
-          <details className="trace-sharing-details">
-            <summary>{t("Privacy details")}</summary>
-            <p id="anonymous-usage-sharing-description" className="muted">
-              {t("MultiVibe shares only anonymous daily model usage totals—never your prompts, responses, or personal data.")}
-            </p>
-            <p id="community-benchmarks-description" className="muted">
-              {t("Off by default. When enabled, MultiVibe reports one daily aggregate for this machine: the model IDs you ran locally, request and token counts, latency and time-to-first-token distributions, the context sizes you used, plus already-measured synthetic runtime benchmark results. It never includes prompts, responses, project or account names, host names, serial numbers or an installation identifier. Your machine is reduced to a public hardware profile before anything is stored, and results are published only in aggregate.")}
-            </p>
-          </details>
-          <span className="muted trace-sharing-notice" role="status" aria-live="polite">{sharingNotice}</span>
         </div>
       </section>
 

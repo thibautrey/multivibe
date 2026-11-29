@@ -2,6 +2,7 @@ import shared from "./shared";
 import app from "./app";
 import overview from "./overview";
 import models from "./models";
+import pricing from "./pricing";
 import accounts from "./accounts";
 import providers from "./providers";
 import sessions from "./sessions";
@@ -28,6 +29,7 @@ export const FR_CATALOG: Record<string, string> = {
   ...app,
   ...overview,
   ...models,
+  ...pricing,
   ...accounts,
   ...providers,
   ...sessions,
@@ -50,6 +52,7 @@ export {
   app as appCatalog,
   overview as overviewCatalog,
   models as modelsCatalog,
+  pricing as pricingCatalog,
   accounts as accountsCatalog,
   providers as providersCatalog,
   sessions as sessionsCatalog,

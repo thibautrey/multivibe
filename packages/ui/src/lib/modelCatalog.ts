@@ -195,7 +195,9 @@ export function modelKey(id: string): string {
 /**
  * Member view of the catalog: only the member's allow-list, and never the
  * instance operator's MultiVibe Cloud models. A route backed by one of the
- * member's own accounts stays visible even when Cloud exposes the same id.
+ * member's own accounts stays visible even when Cloud exposes the same id, and
+ * so does a model the administrator assigned explicitly: the grant wins over
+ * the operator's Cloud catalog, even when both expose the same id.
  *
  * Members never load provider accounts, so account health cannot mark a route
  * ready here. The edge only lists the models a member may route, so every
@@ -205,14 +207,19 @@ export function memberCatalog(catalog: CatalogEntry[], cloudModelIds: string[], 
   const allowed = (allowedModels ?? []).map(modelKey).filter(Boolean);
   const allowedKeys = allowed.length ? new Set(allowed) : null;
   const cloudKeys = new Set(cloudModelIds.map(modelKey).filter(Boolean));
+  const assigned = (modelId: string) => Boolean(allowedKeys?.has(modelKey(modelId)));
   return catalog
     .map((model) => ({
       ...model,
       routes: model.routes
         .filter((route) => {
-          if (route.source === 'cloud' || route.accessSource === 'cloud') return false;
-          if (!route.accountId && cloudKeys.has(modelKey(route.modelId))) return false;
-          return !allowedKeys || allowedKeys.has(modelKey(model.id)) || allowedKeys.has(modelKey(route.modelId));
+          // A granted model stays available even when the operator's Cloud
+          // account exposes the same id; only an ungranted Cloud route is the
+          // operator's and must not leak into a member's catalog.
+          const granted = assigned(model.id) || assigned(route.modelId);
+          if ((route.source === 'cloud' || route.accessSource === 'cloud') && !granted) return false;
+          if (!route.accountId && cloudKeys.has(modelKey(route.modelId)) && !granted) return false;
+          return !allowedKeys || granted;
         })
         .map((route) => route.ready ? route : { ...route, ready: true }),
     }))

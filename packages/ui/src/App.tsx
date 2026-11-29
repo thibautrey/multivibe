@@ -7,7 +7,8 @@ import { tabVisibleForRole } from "./lib/tabAccess";
 import { AccountMenu } from "./components/ui/AccountMenu";
 import { AccountTab } from "./components/tabs/AccountTab";
 import { getRangeBounds } from "./lib/trace-range";
-import { ModelsTab } from "./components/tabs/ModelsTab";
+import { ModelsTab, type ModelsTabSection } from "./components/tabs/ModelsTab";
+import { PricingTab } from "./components/tabs/PricingTab";
 import type { ModelRoute } from "./lib/modelCatalog";
 import { findAvailableCount } from "./lib/resetCredits";
 import ModalPortal from "./components/ModalPortal";
@@ -63,6 +64,7 @@ import { ReleaseAnnouncementCard, ReleaseNotesModal } from "./components/Release
 import { HostOnboarding } from "./host/HostOnboarding";
 import {
   initialThemeMode,
+  ThemeSwitcher,
   type ThemeMode,
 } from "./components/ui/ThemeSwitcher";
 import { dismissGitHubPromotion, GITHUB_NEW_ISSUE_URL, GITHUB_REPOSITORY_URL, readGitHubPromotionState } from "./github-promotion";
@@ -78,25 +80,32 @@ import {
 } from "./release-announcement";
 
 /** Pages a non-admin dashboard user may reach. Everything else is admin-only. */
-const MEMBER_TAB_IDS: ReadonlyArray<string> = ["overview", "models", "accounts", "invoices", "aliases", "tracing", "api-keys", "billing", "docs", "account"];
+const MEMBER_TAB_IDS: ReadonlyArray<string> = ["overview", "models", "accounts", "invoices", "aliases", "tracing", "api-keys", "billing", "docs", "account", "notifications", "security", "pricing"];
+
+/** Member-owned pages reached from the account menu, never from the sidebar. */
+const ACCOUNT_PAGE_IDS: ReadonlyArray<string> = ["account", "notifications", "security", "privacy"];
 
 const TAB_ITEMS: Array<{ id: Tab; label: string; description: string; group: "Operate" | "Build" | "Advanced"; hiddenFromNavigation?: boolean }> = [
   { id: "overview", label: "Overview", description: "System status and next steps", group: "Operate" },
   { id: "models", label: "Models", description: "Explore providers, local models, and MultiVibe Cloud", group: "Operate" },
+  { id: "pricing", label: "Pricing", description: "Plans and model prices", group: "Operate" },
   { id: "accounts", label: "Providers", description: "Accounts, models and quotas", group: "Operate" },
   { id: "invoices", label: "Invoices", description: "Subscriptions and API purchases", group: "Operate" },
   { id: "aliases", label: "Routing", description: "Rules and fallbacks", group: "Operate" },
   { id: "tracing", label: "Activity", description: "Requests, performance and cost", group: "Operate" },
   { id: "billing", label: "Credit", description: "Prepaid balance, usage and limits", group: "Operate" },
   // Reached from the account menu, never listed among the workspace sections.
-  { id: "account", label: "Account", description: "Your profile, password, passkeys and email", group: "Operate", hiddenFromNavigation: true },
+  { id: "account", label: "Account", description: "Profile and sign-in email", group: "Operate", hiddenFromNavigation: true },
+  { id: "notifications", label: "Notifications", description: "Email preferences", group: "Operate", hiddenFromNavigation: true },
+  { id: "security", label: "Security", description: "Password and passkeys", group: "Operate", hiddenFromNavigation: true },
+  { id: "privacy", label: "Privacy", description: "Anonymous sharing", group: "Operate", hiddenFromNavigation: true },
   { id: "api-keys", label: "API access", description: "Application keys and webhooks", group: "Build" },
   { id: "docs", label: "Playground & docs", description: "Quick start and full reference", group: "Build" },
   { id: "plugins", label: "Extensions", description: "Optional lifecycle modules", group: "Advanced" },
   { id: "updates", label: "Host updates", description: "Verified releases and update policy", group: "Advanced" },
   { id: "users", label: "Users", description: "Accounts, quotas and credit", group: "Advanced" },
   { id: "payments", label: "Payments", description: "Marketplace billing and Stripe payouts", group: "Advanced" },
-  { id: "notifications", label: "Notifications", description: "Email delivery and sender", group: "Advanced" },
+  { id: "email", label: "Email delivery", description: "Sender and delivery history", group: "Advanced" },
 ];
 
 function tabFromSearch(search: string): Tab {
@@ -152,6 +161,9 @@ function TabIcon({ tab }: { tab: string }) {
   if (tab === "accounts") {
     return <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="8" r="4"/><path d="M3 20c.6-4 2.6-6 6-6s5.4 2 6 6"/><path d="M16 7h5M18.5 4.5v5"/></svg>;
   }
+  if (tab === "pricing") {
+    return <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 13.5 13.5 20.5a2.1 2.1 0 0 1-3 0l-7-7A2 2 0 0 1 3 12V5a2 2 0 0 1 2-2h7a2 2 0 0 1 1.5.6l7 7a2.1 2.1 0 0 1 0 3Z"/><circle cx="7.5" cy="7.5" r="1.4"/></svg>;
+  }
   if (tab === "aliases") {
     return <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4v5a3 3 0 0 0 3 3h9"/><path d="m15 9 3 3-3 3"/><path d="M6 20v-3a5 5 0 0 1 5-5"/></svg>;
   }
@@ -173,8 +185,14 @@ function TabIcon({ tab }: { tab: string }) {
   if (tab === "users") {
     return <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c.5-4 2.7-6 6.5-6s6 2 6.5 6"/><path d="M17 8h5M19.5 5.5v5"/></svg>;
   }
-  if (tab === "notifications") {
+  if (tab === "notifications" || tab === "email") {
     return <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m3.5 6.5 8.5 6 8.5-6"/></svg>;
+  }
+  if (tab === "security") {
+    return <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 5 6v5c0 4.4 3 8.4 7 10 4-1.6 7-5.6 7-10V6z"/><path d="m9 12 2 2 4-4"/></svg>;
+  }
+  if (tab === "privacy") {
+    return <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17"/><path d="M12 3.5c2.4 2.4 3.7 5.3 3.7 8.5s-1.3 6.1-3.7 8.5c-2.4-2.4-3.7-5.3-3.7-8.5S9.6 5.9 12 3.5Z"/></svg>;
   }
   if (tab === "billing" || tab === "payments") {
     return <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="5" width="19" height="14" rx="2.5"/><path d="M2.5 10h19M6 15h4"/></svg>;
@@ -323,6 +341,8 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
     }
   };
   const [themeMode, setThemeMode] = useState<ThemeMode>(initialThemeMode);
+  // One-shot landing section so the pricing alert opens the price editor.
+  const [modelsLandingSection, setModelsLandingSection] = useState<ModelsTabSection | undefined>(undefined);
   const [mobileNavigationOpen, setMobileNavigationOpen] = useState(false);
   const [githubPromotionOpen, setGitHubPromotionOpen] = useState(capabilities.githubPromotion && !demo && !githubPromotion.dismissed && Date.now() >= githubPromotion.showAt);
   const [githubPromotionDismissed, setGitHubPromotionDismissed] = useState(!capabilities.githubPromotion || demo || githubPromotion.dismissed);
@@ -417,19 +437,23 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
     return () => { active = false; window.clearTimeout(timeout); controller.abort(); };
   }, [baseLoaded, authenticated, canViewInvoices, isMember, invoiceAccountSignature, multivibeCloud.status, invoiceRefresh]);
   const availableTabItems = allTabs.filter(item =>
-    // The account page exists for sessions that have local credentials to
+    // The account pages exist for sessions that have local credentials to
     // manage; a Cloud-hosted dashboard owns its own account surface.
-    (item.id === "account" ? capabilities.localAuthentication : true) &&
+    (ACCOUNT_PAGE_IDS.includes(item.id) ? capabilities.localAuthentication : true) &&
     (!isMember || MEMBER_TAB_IDS.includes(item.id)) &&
     tabVisibleForRole(item.id, isMember) &&
     (item.id !== "users" || (capabilities.localAuthentication && canManage)) &&
     (item.id !== "updates" || (capabilities.hostUpdates && hostApplication)) &&
     (item.id !== "plugins" || capabilities.plugins) &&
-    (allowedPages ? (item.id === "account" || allowedPages.includes(item.id)) :
+    (allowedPages ? (ACCOUNT_PAGE_IDS.includes(item.id) || allowedPages.includes(item.id)) :
       (item.id !== "invoices" || (canViewInvoices && (isMember || Boolean(pageOverrides.invoices) || pages.some(page => page.id === "invoices") || invoiceData.providers.length > 0))) &&
-      (canManage || (item.id === "invoices" && canViewInvoices) || (isMember ? MEMBER_TAB_IDS.includes(item.id) : ["overview", "models", "updates", "account"].includes(item.id)))));
+      (canManage || (item.id === "invoices" && canViewInvoices) || (isMember ? MEMBER_TAB_IDS.includes(item.id) : ["overview", "models", "updates", ...ACCOUNT_PAGE_IDS].includes(item.id)))));
   const visibleTabItems = availableTabItems.filter(item => !("hiddenFromNavigation" in item && item.hiddenFromNavigation));
   const tab = requestedTab === "invoices" && canViewInvoices && (invoicesLoading || invoicesError) ? "invoices" : availableTabItems.some(item => item.id === requestedTab) ? requestedTab : (visibleTabItems[0]?.id ?? "overview");
+  // The pricing alert lands on the price editor once; later visits start clean.
+  useEffect(() => {
+    if (tab === "models" && modelsLandingSection) setModelsLandingSection(undefined);
+  }, [tab, modelsLandingSection]);
   const activeTabItem = availableTabItems.find((item) => item.id === tab) ?? visibleTabItems[0];
   const sanitized = useMemo(() => {
     const params = new URLSearchParams(locationSearch);
@@ -804,7 +828,7 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
     const params = new URLSearchParams();
     if (typeof sinceMs === "number") params.set("sinceMs", String(sinceMs));
     if (typeof untilMs === "number") params.set("untilMs", String(untilMs));
-    if (traceApiKeyFilterRef.current) params.set("apiKeyId", traceApiKeyFilterRef.current);
+    if (traceApiKeyFilterRef.current) params.set("keyId", traceApiKeyFilterRef.current);
     if (traceUserFilterRef.current) params.set("userId", traceUserFilterRef.current);
     return params;
   };
@@ -1257,6 +1281,33 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
     }, 30_000);
     return () => window.clearInterval(timer);
   }, []);
+
+  // The Models tab filters the catalog against the member's grant. Refresh that
+  // grant alongside the catalog so a model the administrator just assigned is
+  // not hidden until the whole page is reloaded. Scoped to the Models tab so a
+  // background refresh never resets an unsaved profile draft.
+  useEffect(() => {
+    if (!isMember || tab !== "models") return;
+    let cancelled = false;
+    const refreshGrant = () => {
+      if (cancelled) return;
+      // A failed refresh keeps the current grant: never fall back to the
+      // token-session shape here, which would swap the member's surface.
+      void (api("me") as Promise<DashboardSession>)
+        .then((session) => {
+          if (!cancelled) applySession(session);
+        })
+        .catch(() => {});
+    };
+    refreshGrant();
+    const timer = window.setInterval(refreshGrant, 30_000);
+    window.addEventListener("focus", refreshGrant);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      window.removeEventListener("focus", refreshGrant);
+    };
+  }, [isMember, tab]);
 
   useEffect(() => {
     if (authenticated !== true || !capabilities.usageRefresh) return;
@@ -1770,7 +1821,6 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
             aria-haspopup="dialog"
             aria-expanded={mobileNavigationOpen}
             aria-controls="mobile-navigation-dialog"
-            aria-label={t("Open navigation. Current section: {section}", { section: activeTabItem.label })}
             onClick={() => setMobileNavigationOpen(true)}
           >
             <span className="mobile-navigation-current-icon"><TabIcon tab={tab} /></span>
@@ -1794,7 +1844,7 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
               {(chatUrl || cloudConnected) && <a className="btn workspace-chat-link" href={chatUrl ?? "https://chat.multivibe.cloud"}>{t("Open chat")} →</a>}
               {visibleTabItems.map((item, index) => (
                 <React.Fragment key={item.id}>
-                {(index === 0 || visibleTabItems[index - 1].group !== item.group) && <span className="sidebar-nav-label">{canManage ? t(item.group) : t("Workspace")}</span>}
+                {(index === 0 || (canManage && visibleTabItems[index - 1].group !== item.group)) && <span className="sidebar-nav-label">{canManage ? t(item.group) : t("Workspace")}</span>}
                 <button
                   type="button"
                   className={tab === item.id ? "nav-tab active" : "nav-tab"}
@@ -1828,13 +1878,18 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
                   <small>{canManage ? `${accounts.length} ${accounts.length === 1 ? t("account") : t("accounts")} · ` : ""}{models.length} {models.length === 1 ? t("model") : t("models")}</small>
                 </span>
               </div>
+              <div className="sidebar-preferences">
+                <ThemeSwitcher value={themeMode} onChange={setThemeMode} />
+                <LanguageSwitcher />
+              </div>
               {userMenu}
               <AccountMenu
                 user={sessionUser}
                 role={sessionRole}
-                themeMode={themeMode}
-                onThemeChange={setThemeMode}
                 onOpenAccount={() => setTab("account")}
+                onOpenNotifications={() => setTab("notifications")}
+                onOpenSecurity={() => setTab("security")}
+                onOpenPrivacy={canManage ? () => setTab("privacy") : undefined}
                 onLock={capabilities.localAuthentication ? () => void logout() : undefined}
                 showGitHub={capabilities.githubPromotion && githubPromotionDismissed}
                 githubUrl={GITHUB_REPOSITORY_URL}
@@ -1885,7 +1940,7 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
             <nav className="mobile-navigation-list" aria-label={t("Mobile primary navigation")}>
               {visibleTabItems.map((item, index) => (
                 <React.Fragment key={item.id}>
-                {(index === 0 || visibleTabItems[index - 1].group !== item.group) && <span className="mobile-navigation-group">{canManage ? t(item.group) : t("Workspace")}</span>}
+                {(index === 0 || (canManage && visibleTabItems[index - 1].group !== item.group)) && <span className="mobile-navigation-group">{canManage ? t(item.group) : t("Workspace")}</span>}
                 <button
                   type="button"
                   className={tab === item.id ? "mobile-navigation-item active" : "mobile-navigation-item"}
@@ -1922,13 +1977,18 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
                   <small>{canManage ? `${accounts.length} ${accounts.length === 1 ? t("account") : t("accounts")} · ` : ""}{models.length} {models.length === 1 ? t("model") : t("models")}</small>
                 </span>
               </div>
+              <div className="sidebar-preferences">
+                <ThemeSwitcher value={themeMode} onChange={setThemeMode} />
+                <LanguageSwitcher />
+              </div>
               {userMenu}
               <AccountMenu
                 user={sessionUser}
                 role={sessionRole}
-                themeMode={themeMode}
-                onThemeChange={setThemeMode}
                 onOpenAccount={() => { setMobileNavigationOpen(false); setTab("account"); }}
+                onOpenNotifications={() => { setMobileNavigationOpen(false); setTab("notifications"); }}
+                onOpenSecurity={() => { setMobileNavigationOpen(false); setTab("security"); }}
+                onOpenPrivacy={canManage ? () => { setMobileNavigationOpen(false); setTab("privacy"); } : undefined}
                 onLock={capabilities.localAuthentication ? () => { setMobileNavigationOpen(false); void logout(); } : undefined}
                 showGitHub={capabilities.githubPromotion && githubPromotionDismissed}
                 githubUrl={GITHUB_REPOSITORY_URL}
@@ -1996,6 +2056,9 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
           {error && <div className="panel error workspace-error">{error}</div>}
 
           <main className={`workspace-content workspace-${tab}`}>
+        {!["overview", "models", "invoices"].includes(tab) && (
+          <h1 className="sr-only">{activeTabItem.label}</h1>
+        )}
         {typeof pageAddon?.before === "function" ? pageAddon.before(pageContext) : null}
         {typeof override === "function" ? override(pageContext) : customPage ? customPage.render(pageContext) : <>
 
@@ -2021,6 +2084,8 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
             traceStats={filteredTraceStats}
             traceStatsLoading={traceStatsLoading}
             traceStatsLoaded={traceStatsLoaded}
+            traceRange={traceRange}
+            onTraceRangeChange={setTraceRange}
             models={models}
             openModelInDocs={openModelInDocs}
             navigate={(nextTab, nextActivityView) => {
@@ -2029,12 +2094,14 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
             }}
             hostApplication={hostApplication}
             onHarnessesChanged={loadBase}
+            canConfigurePricing={canManage && capabilities.host}
+            onConfigurePricing={() => { setModelsLandingSection("pricing"); setTab("models"); }}
             member={isMember}
             apiKeyCount={proxyApiKeys.length}
           />
         )}
 
-        {tab === "models" && <ModelsTab canConfigure={canManage || (!capabilities.host && allowedPages?.includes("models") === true)} member={isMember} models={models} accounts={accounts}
+        {tab === "models" && <ModelsTab canConfigure={canManage || (!capabilities.host && allowedPages?.includes("models") === true)} member={isMember} initialSection={modelsLandingSection} models={models} accounts={accounts}
           allowedModels={isMember ? sessionUser?.allowedModels : undefined}
           onDetails={!capabilities.host && onNavigate ? model => onNavigate("models", { model }) : undefined}
           cloudConnected={cloudConnected} onUse={canManage || isMember || (!capabilities.host && allowedPages?.includes("docs") === true) ? openModelInDocs : () => { if (cloudConnected) window.location.assign("https://chat.multivibe.cloud"); }}
@@ -2049,6 +2116,14 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
             setProviderSetupRequest(value => value + 1);
             setTab("accounts");
           }} />}
+
+        {tab === "pricing" && <PricingTab
+          canManage={canManage}
+          canConfigurePrices={canManage && capabilities.host}
+          currentPlanName={sessionUser?.plan?.name}
+          onManagePlans={() => setTab("users")}
+          onConfigurePrices={() => setTab("models")}
+        />}
 
         {tab === "invoices" && <InvoicesTab sanitized={sanitized} overview={invoiceData} loading={invoicesLoading} error={invoicesError} onRefresh={() => setInvoiceRefresh(value => value + 1)} purchases={isMember ? memberPurchases : undefined} onOpenCredit={isMember ? () => setTab("billing") : undefined} />}
 
@@ -2124,8 +2199,9 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
           <BillingTab api={api} />
         )}
 
-        {tab === "account" && (
+        {ACCOUNT_PAGE_IDS.includes(tab) && (
           <AccountTab
+            page={tab as "account" | "notifications" | "security" | "privacy"}
             api={api}
             user={sessionUser}
             role={sessionRole}
@@ -2135,6 +2211,8 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
             onOpenUsers={() => setTab("users")}
             passkeysSupported={passkeysSupported}
             passkeyLocalhostUrl={passkeyLocalhostUrl}
+            settings={settings}
+            patchSettings={patchSettings}
           />
         )}
 
@@ -2142,7 +2220,7 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
           <UsersTab api={api} onSession={refreshIdentity} onViewAnalytics={openUserAnalytics} />
         )}
         {tab === "payments" && canManage && <PaymentsPanel api={api} />}
-        {tab === "notifications" && canManage && <EmailTab api={api} />}
+        {tab === "email" && canManage && <EmailTab api={api} />}
 
         {tab === "tracing" && (
           <TracingTab
@@ -2189,8 +2267,6 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
             expandedTraceLoading={expandedTraceLoading}
             toggleExpandedTrace={toggleExpandedTrace}
             sanitized={sanitized}
-            settings={settings}
-            patchSettings={patchSettings}
             activeView={activityView}
             onActiveViewChange={setActivityView}
           />
@@ -2207,6 +2283,8 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
             models={models}
             initialEndpointId={docsLink.endpointId}
             initialModel={docsLink.model}
+            member={isMember}
+            onOpenApiKeys={() => setTab("api-keys")}
           />
         )}
         </>}

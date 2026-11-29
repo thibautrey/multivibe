@@ -13,6 +13,8 @@ import { HeadroomProvisioner } from "./headroom-provisioner.js";
 import { codingEconomyManifest, createCodingEconomy } from "./coding-economy.js";
 import { syncVirtualModelAliases } from "./virtual-model-registry.js";
 import { createAuthRateLimiter } from "./auth-rate-limit.js";
+import { rateLimit } from "express-rate-limit";
+import { ADMIN_RATE_LIMIT_OPTIONS } from "./http-rate-limit.js";
 import { adminTokenLoginState } from "./admin-token-login.js";
 import { getAuth, requireAdmin, scopedUserId, type AuthIdentity } from "./auth-context.js";
 import {
@@ -59,6 +61,7 @@ import { createAdminRouter } from "./routes/admin/index.js";
 import { createAdminUsersRouter } from "./routes/admin/users.js";
 import { createAdminSubscriptionPlansRouter } from "./routes/admin/subscription-plans.js";
 import { createAdminModelBillingRouter } from "./routes/admin/model-billing.js";
+import { createPricingRouter } from "./routes/pricing.js";
 import { createAdminPaymentsRouter } from "./routes/admin/payments.js";
 import { createAdminNotificationsRouter } from "./routes/admin/notifications.js";
 import { createBillingRouter } from "./routes/billing.js";
@@ -832,6 +835,14 @@ app.get("/health", (_req, res) =>
 
 app.head("/api/hello", (_req, res) => res.sendStatus(200));
 
+// Every operator surface below touches users, credentials, settings or payment
+// state. One generous budget covers them all while the dashboard and the
+// menu-bar app keep polling.
+app.use(
+  "/admin",
+  rateLimit(ADMIN_RATE_LIMIT_OPTIONS),
+);
+
 if (!MULTIVIBE_CONTROL_PLANE) {
   app.get("/admin/session", (req, res) => {
     res.setHeader("cache-control", "no-store");
@@ -1260,6 +1271,8 @@ app.use("/admin/users", adminGuard, createAdminUsersRouter({
     }),
 }));
 app.use("/admin/model-billing", adminGuard, createAdminModelBillingRouter({ store }));
+// Published prices: enabled plans and billed rates, readable by members.
+app.use("/admin/pricing", adminGuard, createPricingRouter({ store }));
 app.use(
   "/admin/subscription-plans",
   adminGuard,
@@ -1533,23 +1546,27 @@ app.use("/admin", adminGuard, adminRouter);
 
 // Public inference, realtime, and WebSocket routes are owned by the Rust edge.
 app.use(express.static(webDist));
-app.get("/{*path}", (req, res, next) => {
-  if (
-    req.path.startsWith("/admin/") ||
-    req.path.startsWith("/v1/") ||
-    req.path === "/health" ||
-    req.path === "/chat/completions" ||
-    req.path === "/responses" ||
-    req.path === "/responses/compact" ||
-    req.path === "/messages" ||
-    req.path === "/models" ||
-    /^\/models\//.test(req.path)
-  )
-    return next();
-  res.sendFile(path.join(webDist, "index.html"), (err) => {
-    if (err) next();
-  });
-});
+app.get(
+  "/{*path}",
+  rateLimit(ADMIN_RATE_LIMIT_OPTIONS),
+  (req, res, next) => {
+    if (
+      req.path.startsWith("/admin/") ||
+      req.path.startsWith("/v1/") ||
+      req.path === "/health" ||
+      req.path === "/chat/completions" ||
+      req.path === "/responses" ||
+      req.path === "/responses/compact" ||
+      req.path === "/messages" ||
+      req.path === "/models" ||
+      /^\/models\//.test(req.path)
+    )
+      return next();
+    res.sendFile(path.join(webDist, "index.html"), (err) => {
+      if (err) next();
+    });
+  },
+);
 
 // Sentry error handler must be registered after all routes and before listen().
 Sentry.setupExpressErrorHandler(app);

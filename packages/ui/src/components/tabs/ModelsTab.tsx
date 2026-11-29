@@ -12,10 +12,12 @@ import { ModelPricingPanel, OffPeakPanel } from '../ModelBillingPanel';
 const coreSources = [{ id: 'all', label: 'All sources' }, { id: 'provider', label: 'Providers' }, { id: 'cloud', label: 'MultiVibe Cloud' }];
 const PAGE_SIZE = 20;
 
-type ModelsTabSection = 'models' | 'pricing' | 'off-peak';
+export type ModelsTabSection = 'models' | 'pricing' | 'off-peak';
 
-export function ModelsTab({ canConfigure = true, member = false, models, accounts, cloudConnected, allowedModels, onUse, onConfigure, onConnectCloud, onDetails }: {
+export function ModelsTab({ canConfigure = true, member = false, models, accounts, cloudConnected, allowedModels, initialSection = 'models', onUse, onConfigure, onConnectCloud, onDetails }: {
   canConfigure?: boolean; member?: boolean; models: ExposedModel[]; accounts: Account[]; cloudConnected: boolean;
+  /** Landing section, so a pricing alert can open the price editor directly. */
+  initialSection?: ModelsTabSection;
   allowedModels?: string[];
   onDetails?: (id: string) => void;
   onUse: (id: string) => void; onConfigure: (route: ModelRoute) => void; onConnectCloud: () => Promise<void>;
@@ -24,7 +26,7 @@ export function ModelsTab({ canConfigure = true, member = false, models, account
   const api = useDashboardApi();
   const { capabilities } = useDashboardRuntime();
   const showBillingSections = canConfigure && capabilities.host;
-  const [activeSection, setActiveSection] = useState<ModelsTabSection>('models');
+  const [activeSection, setActiveSection] = useState<ModelsTabSection>(initialSection);
   const sourceItems = capabilities.host
     ? coreSources
     : [{ id: 'all', label: 'All sources' }, { id: 'cloud', label: 'MultiVibe' }, { id: 'personal', label: 'Personal connections' }, { id: 'team', label: 'Team' }];
@@ -154,6 +156,7 @@ export function ModelsTab({ canConfigure = true, member = false, models, account
   const shownSection = sections.some((section) => section.id === activeSection) ? activeSection : 'models';
   const showModels = sections.length === 1 || shownSection === 'models';
   return <section className="models-catalog" aria-label={t("Models")}>
+    <h1 className="sr-only">{t("Models")}</h1>
     {sections.length > 1 && <div className="models-view-tabs" role="tablist" aria-label={t("Model workspace sections")}>
       {sections.map((section) => <button key={section.id} type="button" role="tab" id={`models-tab-${section.id}`} aria-selected={shownSection === section.id} aria-controls={`models-panel-${section.id}`} className={`models-view-tab${shownSection === section.id ? ' active' : ''}`} onClick={() => setActiveSection(section.id)}>
         <strong>{section.label}</strong>
@@ -186,7 +189,7 @@ export function ModelsTab({ canConfigure = true, member = false, models, account
         <ul className="models-list">{filtered.slice(currentPage * PAGE_SIZE, (currentPage + 1) * PAGE_SIZE).map(model => {
           const ready = model.routes.find(route => route.ready);
           const preferred = ready ?? model.routes.find(route => route.accountId) ?? model.routes.find(route => route.source === 'cloud') ?? model.routes[0];
-          return <li key={model.id}><div className="models-row"><div className="models-identity"><span className={`models-mark${model.logo ? ' has-logo' : ''}`} aria-hidden="true">{model.logo ? <img src={`/assets/catalog-icons/models/${model.logo}`} alt="" loading="lazy" decoding="async" /> : model.name.replace(/^(hf|openrouter):/, '').slice(0, 2).toUpperCase()}</span><div className="models-copy"><strong>{model.name}</strong><code>{model.id}</code><span className="muted">{[...new Set(model.routes.map(route => route.label))].join(' · ')}</span>{preferred.priceSummary && <span className="muted">{preferred.priceSummary}</span>}</div></div><span className={`models-status${ready ? ' is-ready' : ''}`}><i />{ready ? t('Ready to use') : (preferred.availabilityLabel ?? t('Unavailable'))}</span><div className="inline wrap">{onDetails && <button className="btn ghost" aria-label={t('Details: {name}', { name: model.name })} onClick={() => onDetails(model.id)}>{t("Details")}</button>}{(canConfigure || cloudConnected || preferred.ready) && <button className={`btn ${ready ? '' : 'ghost'}`} disabled={connecting || (!canConfigure && !preferred.ready)} aria-label={t('{action}: {name}', { action: actionLabel(preferred), name: model.name })} onClick={() => useRoute(preferred)}>{actionLabel(preferred)}<span aria-hidden="true"> →</span></button>}</div></div>
+          return <li key={model.id}><div className="models-row"><div className="models-identity"><span className={`models-mark${model.logo ? ' has-logo' : ''}`} aria-hidden="true">{model.logo ? <img src={`/assets/catalog-icons/models/${model.logo}`} alt="" loading="lazy" decoding="async" /> : model.name.replace(/^(hf|openrouter):/, '').slice(0, 2).toUpperCase()}</span><div className="models-copy"><strong>{model.name}</strong>{model.name !== model.id && <code>{model.id}</code>}<span className="muted">{[...new Set(model.routes.map(route => route.label))].join(' · ')}</span>{preferred.priceSummary && <span className="muted">{preferred.priceSummary}</span>}</div></div><span className={`models-status${ready ? ' is-ready' : ''}`}><i />{ready ? t('Ready to use') : (preferred.availabilityLabel ?? t('Unavailable'))}</span><div className="inline wrap">{onDetails && <button className="btn ghost" aria-label={t('Details: {name}', { name: model.name })} onClick={() => onDetails(model.id)}>{t("Details")}</button>}{(canConfigure || cloudConnected || preferred.ready) && <button className={`btn ${ready ? '' : 'ghost'}`} disabled={connecting || (!canConfigure && !preferred.ready)} aria-label={t('{action}: {name}', { action: actionLabel(preferred), name: model.name })} onClick={() => useRoute(preferred)}>{actionLabel(preferred)}<span aria-hidden="true"> →</span></button>}</div></div>
             {model.routes.length > 1 && <details className="models-routes"><summary>{t('View {count} connection options', { count: model.routes.length })}</summary><ul>{model.routes.map((route, index) => <li key={index}><div><strong>{route.label}</strong><span className="muted">{route.availabilityLabel ?? (route.ready ? t('Ready to use') : t('Unavailable'))}{route.priceSummary ? ` · ${route.priceSummary}` : ''} · {route.source === 'local' ? t('Local') : route.source === 'cloud' ? t('Cloud') : t('Provider')}</span></div>{(canConfigure || cloudConnected || route.ready) && <button className="btn ghost" disabled={connecting || (!canConfigure && !route.ready)} onClick={() => useRoute(route)}>{actionLabel(route)}</button>}</li>)}</ul></details>}
           </li>;
         })}</ul>

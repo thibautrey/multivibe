@@ -1,11 +1,13 @@
 import express from "express";
 import type { AccountStore } from "../../store.js";
 import { requireAdmin } from "../../auth-context.js";
-import { setModelBillingOverrides } from "../../model-pricing.js";
+import { getCatalogModelPricing, setModelBillingOverrides } from "../../model-pricing.js";
 import { normalizeOffPeakSchedule, setOffPeakSchedule } from "../../off-peak.js";
-import type { ModelBillingRate } from "../../types.js";
+import type { ModelAlias, ModelBillingRate } from "../../types.js";
 
-type CreateModelBillingRouterOptions = { store: AccountStore };
+type CreateModelBillingRouterOptions = {
+  store: Pick<AccountStore, "getCachedSettings" | "patchSettings" | "getCachedModelAliases">;
+};
 
 const RESERVED_KEYS = new Set([
   "__proto__",
@@ -71,6 +73,71 @@ function cleanModel(value: unknown): string {
   return typeof value === "string" ? value.trim().slice(0, 200) : "";
 }
 
+/** First model an alias would serve: first enabled rule, first candidate. */
+function firstAliasCandidate(alias: ModelAlias): { model: string; input?: number; output?: number } | undefined {
+  for (const rule of alias.rules ?? []) {
+    if (rule.enabled === false) continue;
+    for (const candidate of rule.candidates ?? []) {
+      const model = typeof candidate.model === "string" ? candidate.model.trim() : "";
+      if (!model) continue;
+      return {
+        model,
+        ...(candidate.inputCostPerMillionUsd !== undefined ? { input: candidate.inputCostPerMillionUsd } : {}),
+        ...(candidate.outputCostPerMillionUsd !== undefined ? { output: candidate.outputCostPerMillionUsd } : {}),
+      };
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Resolve a model id to the public price an operator would start from. Aliases
+ * follow their first served model, and operator-set rates are ignored so a
+ * saved price never becomes its own suggestion.
+ */
+function priceSuggestion(aliases: ModelAlias[], model: string) {
+  let current = model;
+  let viaAlias = false;
+  let fallback: { input?: number; output?: number } | undefined;
+  const visited = new Set<string>();
+  for (let hop = 0; hop < 3; hop += 1) {
+    if (visited.has(current)) break;
+    const alias = aliases.find((entry) => entry.id === current);
+    if (!alias) break;
+    visited.add(alias.id);
+    const candidate = firstAliasCandidate(alias);
+    if (!candidate) break;
+    viaAlias = true;
+    fallback = candidate;
+    current = candidate.model;
+  }
+
+  const pricing = getCatalogModelPricing(current);
+  if (pricing) {
+    return {
+      model,
+      resolvedModel: current,
+      viaAlias,
+      source: "catalog" as const,
+      pricing: {
+        inputPer1M: pricing.inputPer1M,
+        outputPer1M: pricing.outputPer1M,
+        ...(pricing.cachedInputPer1M !== undefined ? { cachedInputPer1M: pricing.cachedInputPer1M } : {}),
+      },
+    };
+  }
+  if (viaAlias && fallback?.input !== undefined && fallback.output !== undefined) {
+    return {
+      model,
+      resolvedModel: current,
+      viaAlias,
+      source: "alias" as const,
+      pricing: { inputPer1M: fallback.input, outputPer1M: fallback.output },
+    };
+  }
+  return { model, resolvedModel: current, viaAlias, source: null, pricing: null };
+}
+
 /**
  * Billed rates are an operator concern: they set what users are charged, in
  * USD per million input, cached-input and output tokens. Upstream discovery
@@ -86,6 +153,13 @@ export function createAdminModelBillingRouter({ store }: CreateModelBillingRoute
   router.get("/", (_req, res) => {
     res.setHeader("cache-control", "no-store");
     res.json({ billing: read(), schedule: store.getCachedSettings().offPeak ?? null });
+  });
+
+  router.get("/suggestion", (req, res) => {
+    const model = cleanModel(req.query.model);
+    if (!model) return res.status(400).json({ error: "invalid_model" });
+    res.setHeader("cache-control", "no-store");
+    res.json(priceSuggestion(store.getCachedModelAliases(), model));
   });
 
   router.put("/", async (req, res) => {

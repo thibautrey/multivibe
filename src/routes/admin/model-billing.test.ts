@@ -36,6 +36,79 @@ async function withBillingServer(run: (baseUrl: string, store: AccountStore) => 
 
 const json = async (response: Response) => ({ status: response.status, body: (await response.json()) as any });
 
+test("price suggestions use public catalog prices, never the saved override", async () => {
+  setModelBillingOverrides(undefined);
+  await withBillingServer(async (baseUrl) => {
+    setModelBillingOverrides({
+      "gpt-5.4": { inputPer1M: 99, outputPer1M: 199 },
+    });
+
+    const direct = await json(
+      await fetch(`${baseUrl}/admin/model-billing/suggestion?model=gpt-5.4`),
+    );
+    assert.equal(direct.status, 200);
+    assert.equal(direct.body.resolvedModel, "gpt-5.4");
+    assert.equal(direct.body.viaAlias, false);
+    assert.equal(direct.body.source, "catalog");
+    assert.equal(direct.body.pricing.inputPer1M, 2.5);
+    assert.equal(direct.body.pricing.cachedInputPer1M, 0.25);
+    assert.equal(direct.body.pricing.outputPer1M, 15);
+  });
+});
+
+test("an alias is priced from its first served model", async () => {
+  setModelBillingOverrides(undefined);
+  await withBillingServer(async (baseUrl, store) => {
+    await store.upsertModelAlias({
+      schemaVersion: 2,
+      id: "coding",
+      enabled: true,
+      rules: [
+        {
+          id: "r1",
+          candidates: [{ model: "gpt-5.3-codex" }, { model: "gpt-5.4" }],
+        },
+      ],
+    });
+
+    const alias = await json(
+      await fetch(`${baseUrl}/admin/model-billing/suggestion?model=coding`),
+    );
+    assert.equal(alias.status, 200);
+    assert.equal(alias.body.viaAlias, true);
+    assert.equal(alias.body.resolvedModel, "gpt-5.3-codex");
+    assert.equal(alias.body.pricing.inputPer1M, 1.75);
+    assert.equal(alias.body.pricing.outputPer1M, 14);
+
+    // A candidate may carry its own prices when the catalog has none.
+    await store.upsertModelAlias({
+      schemaVersion: 2,
+      id: "local-coding",
+      enabled: true,
+      rules: [
+        {
+          id: "r1",
+          candidates: [
+            { model: "private-model-7b", inputCostPerMillionUsd: 0.4, outputCostPerMillionUsd: 1.2 },
+          ],
+        },
+      ],
+    });
+    const declared = await json(
+      await fetch(`${baseUrl}/admin/model-billing/suggestion?model=local-coding`),
+    );
+    assert.equal(declared.body.resolvedModel, "private-model-7b");
+    assert.equal(declared.body.source, "alias");
+    assert.equal(declared.body.pricing.inputPer1M, 0.4);
+    assert.equal(declared.body.pricing.outputPer1M, 1.2);
+
+    const unknown = await json(
+      await fetch(`${baseUrl}/admin/model-billing/suggestion?model=not-a-model`),
+    );
+    assert.equal(unknown.body.pricing, null);
+  });
+});
+
 test("prices are stored per model, applied immediately and removable", async () => {
   setModelBillingOverrides(undefined);
   await withBillingServer(async (baseUrl, store) => {

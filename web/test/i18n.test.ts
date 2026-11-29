@@ -12,6 +12,7 @@ import shared from "../../packages/ui/src/i18n/fr/shared.js";
 import app from "../../packages/ui/src/i18n/fr/app.js";
 import overview from "../../packages/ui/src/i18n/fr/overview.js";
 import models from "../../packages/ui/src/i18n/fr/models.js";
+import pricing from "../../packages/ui/src/i18n/fr/pricing.js";
 import accounts from "../../packages/ui/src/i18n/fr/accounts.js";
 import providers from "../../packages/ui/src/i18n/fr/providers.js";
 import sessions from "../../packages/ui/src/i18n/fr/sessions.js";
@@ -29,7 +30,7 @@ import notifications from "../../packages/ui/src/i18n/fr/notifications.js";
 import account from "../../packages/ui/src/i18n/fr/account.js";
 
 const CATALOGS: Record<string, Record<string, string>> = {
-  shared, app, overview, models, accounts, providers, sessions, invoices,
+  shared, app, overview, models, pricing, accounts, providers, sessions, invoices,
   routing, activity, api, docs, plugins, updates, host, users, audio, notifications, account,
 };
 

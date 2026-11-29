@@ -1,6 +1,7 @@
 import express from "express";
 import type { AccountStore } from "../../store.js";
 import { getAuth, requireAdmin } from "../../auth-context.js";
+import { trimTrailingSlashes } from "../../string-utils.js";
 import type { PaymentsService } from "../../payments/service.js";
 import { PaymentsError } from "../../payments/service.js";
 import type { PaymentPack } from "../../types.js";
@@ -13,7 +14,7 @@ type Options = { store: AccountStore; payments: PaymentsService; publicBaseUrl?:
  * public URL, then the scheme the proxy forwarded, then the request.
  */
 function requestOrigin(req: express.Request, publicBaseUrl?: string): string {
-  const configured = publicBaseUrl?.replace(/\/+$/, "");
+  const configured = publicBaseUrl ? trimTrailingSlashes(publicBaseUrl) : undefined;
   if (configured) return configured;
   const forwarded = req.header("x-forwarded-proto")?.split(",")[0]?.trim();
   const protocol = forwarded === "https" || forwarded === "http" ? forwarded : req.protocol;
@@ -104,7 +105,7 @@ export function createAdminPaymentsRouter({ store, payments, publicBaseUrl }: Op
       patch.packs = packs;
     }
     if ("brokerUrl" in body) {
-      const brokerUrl = String(body.brokerUrl ?? "").trim().replace(/\/+$/, "");
+      const brokerUrl = trimTrailingSlashes(String(body.brokerUrl ?? "").trim());
       if (brokerUrl && !/^https?:\/\//.test(brokerUrl)) {
         return res.status(400).json({ error: "invalid_broker_url" });
       }

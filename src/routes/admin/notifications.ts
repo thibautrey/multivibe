@@ -1,5 +1,7 @@
 import crypto from "node:crypto";
 import express from "express";
+import { rateLimit } from "express-rate-limit";
+import { ADMIN_RATE_LIMIT_OPTIONS } from "../../http-rate-limit.js";
 import type { AccountStore } from "../../store.js";
 import { getAuth } from "../../auth-context.js";
 import type { EmailTransport } from "../../notifications/types.js";
@@ -172,6 +174,7 @@ export function createAdminNotificationsRouter(
   options: AdminNotificationsOptions,
 ): express.Router {
   const router = express.Router();
+  router.use(rateLimit(ADMIN_RATE_LIMIT_OPTIONS));
   const now = () => (options.now ? options.now() : Date.now());
 
   router.get("/", async (req, res) => {
@@ -317,7 +320,7 @@ export function createAdminNotificationsRouter(
         }
       }
       const query = new URLSearchParams({
-        tab: "notifications",
+        tab: "email",
         google: status,
         ...(reason ? { reason } : {}),
       }).toString();

@@ -8,6 +8,8 @@ import { COPILOT_BASE_URL, requestCopilotDeviceCode, pollCopilotDeviceCode, acco
 import { withVirtualModels } from "../../module-virtual-models.js";
 import { ARTIFICIAL_ANALYSIS_API_KEY, MULTIVIBE_CONTROL_PLANE } from "../../config.js";
 import { createAuthRateLimiter } from "../../auth-rate-limit.js";
+import { rateLimit } from "express-rate-limit";
+import { ADMIN_RATE_LIMIT_OPTIONS } from "../../http-rate-limit.js";
 import { normalizeAdminTokenLoginMode } from "../../admin-token-login.js";
 import { getAuth, ownsResource, scopedUserId } from "../../auth-context.js";
 import { trimTrailingSlashes } from "../../string-utils.js";
@@ -473,6 +475,7 @@ export function createAdminRouter(options: AdminRoutesOptions) {
   } = traceManager;
 
   const router = express.Router();
+  router.use(rateLimit(ADMIN_RATE_LIMIT_OPTIONS));
 
   /**
    * Members may only reach their own dashboard surfaces. Everything else
@@ -2208,8 +2211,8 @@ export function createAdminRouter(options: AdminRoutesOptions) {
         : "";
     const projectIdFilter =
       typeof req.query.projectId === "string" ? req.query.projectId.trim() : "";
-    const apiKeyFilter =
-      typeof req.query.apiKeyId === "string" ? req.query.apiKeyId.trim() : "";
+    const keyIdFilter =
+      typeof req.query.keyId === "string" ? req.query.keyId.trim() : "";
     const sinceMs = parseQueryNumber(req.query.sinceMs);
     const untilMs = parseQueryNumber(req.query.untilMs);
     const ownScope = scopedUserId(req);
@@ -2218,7 +2221,7 @@ export function createAdminRouter(options: AdminRoutesOptions) {
       (typeof req.query.userId === "string" ? req.query.userId.trim() : "");
 
     if (traceManager.queryAnalytics) {
-      const report = await traceManager.queryAnalytics("usage", { sinceMs, untilMs, accountId: accountIdFilter, route: routeFilter, application: applicationFilter, projectId: projectIdFilter, apiKeyId: apiKeyFilter, userId: userIdFilter || undefined });
+      const report = await traceManager.queryAnalytics("usage", { sinceMs, untilMs, accountId: accountIdFilter, route: routeFilter, application: applicationFilter, projectId: projectIdFilter, apiKeyId: keyIdFilter, userId: userIdFilter || undefined });
       const accounts = await store.listAccounts();
       const meta = new Map(
         accounts
@@ -2226,7 +2229,7 @@ export function createAdminRouter(options: AdminRoutesOptions) {
           .map(a => [a.id, { id: a.id, provider: a.provider ?? "openai", email: a.email, enabled: a.enabled }]),
       );
       report.byAccount = report.byAccount.map((entry: any) => ({ ...entry, account: meta.get(entry.accountId) ?? { id: entry.accountId } }));
-      return res.json({ ok: true, filters: { sinceMs, untilMs, accountId: accountIdFilter || undefined, route: routeFilter || undefined, application: applicationFilter || undefined, projectId: projectIdFilter || undefined, apiKeyId: apiKeyFilter || undefined, userId: userIdFilter || undefined }, ...report, analytics: traceManager.getPersistenceStatus().analytics });
+      return res.json({ ok: true, filters: { sinceMs, untilMs, accountId: accountIdFilter || undefined, route: routeFilter || undefined, application: applicationFilter || undefined, projectId: projectIdFilter || undefined, apiKeyId: keyIdFilter || undefined, userId: userIdFilter || undefined }, ...report, analytics: traceManager.getPersistenceStatus().analytics });
     }
 
     const traces = filterVisibleTraces(await readStatsHistoryRange(sinceMs, untilMs));
@@ -2235,7 +2238,7 @@ export function createAdminRouter(options: AdminRoutesOptions) {
       if (routeFilter && t.route !== routeFilter) return false;
       if (applicationFilter && t.application !== applicationFilter) return false;
       if (projectIdFilter && t.projectId !== projectIdFilter) return false;
-      if (apiKeyFilter && t.apiKeyId !== apiKeyFilter) return false;
+      if (keyIdFilter && t.apiKeyId !== keyIdFilter) return false;
       if (userIdFilter && t.userId !== userIdFilter) return false;
       return true;
     });
@@ -2329,7 +2332,7 @@ export function createAdminRouter(options: AdminRoutesOptions) {
         route: routeFilter || undefined,
         application: applicationFilter || undefined,
         projectId: projectIdFilter || undefined,
-        apiKeyId: apiKeyFilter || undefined,
+        apiKeyId: keyIdFilter || undefined,
         sinceMs,
         untilMs,
       },
@@ -2351,8 +2354,8 @@ export function createAdminRouter(options: AdminRoutesOptions) {
         : "";
     const projectIdFilter =
       typeof req.query.projectId === "string" ? req.query.projectId.trim() : "";
-    const apiKeyFilter =
-      typeof req.query.apiKeyId === "string" ? req.query.apiKeyId.trim() : "";
+    const keyIdFilter =
+      typeof req.query.keyId === "string" ? req.query.keyId.trim() : "";
     const sinceMs = parseQueryNumber(req.query.sinceMs);
     const untilMs = parseQueryNumber(req.query.untilMs);
     const ownScope = scopedUserId(req);
@@ -2369,8 +2372,8 @@ export function createAdminRouter(options: AdminRoutesOptions) {
     );
 
     if (traceManager.queryAnalytics) {
-      const report = await traceManager.queryAnalytics("sessions", { sinceMs, untilMs, application: applicationFilter, projectId: projectIdFilter, apiKeyId: apiKeyFilter, userId: userIdFilter || undefined, limit, offset });
-      return res.json({ ok: true, filters: { sinceMs, untilMs, application: applicationFilter || undefined, projectId: projectIdFilter || undefined, apiKeyId: apiKeyFilter || undefined, userId: userIdFilter || undefined }, ...report,
+      const report = await traceManager.queryAnalytics("sessions", { sinceMs, untilMs, application: applicationFilter, projectId: projectIdFilter, apiKeyId: keyIdFilter, userId: userIdFilter || undefined, limit, offset });
+      return res.json({ ok: true, filters: { sinceMs, untilMs, application: applicationFilter || undefined, projectId: projectIdFilter || undefined, apiKeyId: keyIdFilter || undefined, userId: userIdFilter || undefined }, ...report,
         coverage: { totalAttempts: report.summary.totalAttempts, identifiedAttempts: report.summary.attempts, ratio: report.summary.coverage }, analytics: traceManager.getPersistenceStatus().analytics });
     }
 
@@ -2380,7 +2383,7 @@ export function createAdminRouter(options: AdminRoutesOptions) {
     const filtered = traces.filter((t) => {
       if (applicationFilter && t.application !== applicationFilter) return false;
       if (projectIdFilter && t.projectId !== projectIdFilter) return false;
-      if (apiKeyFilter && t.apiKeyId !== apiKeyFilter) return false;
+      if (keyIdFilter && t.apiKeyId !== keyIdFilter) return false;
       if (userIdFilter && t.userId !== userIdFilter) return false;
       return true;
     });
@@ -2391,7 +2394,7 @@ export function createAdminRouter(options: AdminRoutesOptions) {
       filters: {
         application: applicationFilter || undefined,
         projectId: projectIdFilter || undefined,
-        apiKeyId: apiKeyFilter || undefined,
+        apiKeyId: keyIdFilter || undefined,
         sinceMs,
         untilMs,
       },
@@ -2413,16 +2416,16 @@ export function createAdminRouter(options: AdminRoutesOptions) {
     }
     const sinceMs = parseQueryNumber(req.query.sinceMs);
     const untilMs = parseQueryNumber(req.query.untilMs);
-    const apiKeyFilter =
-      typeof req.query.apiKeyId === "string" ? req.query.apiKeyId.trim() : "";
+    const keyIdFilter =
+      typeof req.query.keyId === "string" ? req.query.keyId.trim() : "";
     const ownScope = scopedUserId(req);
     const userIdFilter =
       ownScope ??
       (typeof req.query.userId === "string" ? req.query.userId.trim() : "");
     if (traceManager.queryAnalytics) {
-      const report = await traceManager.queryAnalytics("turns", { sinceMs, untilMs, sessionKey, apiKeyId: apiKeyFilter || undefined, userId: userIdFilter || undefined, limit: parseQueryNumber(req.query.limit), offset: parseQueryNumber(req.query.offset) });
+      const report = await traceManager.queryAnalytics("turns", { sinceMs, untilMs, sessionKey, apiKeyId: keyIdFilter || undefined, userId: userIdFilter || undefined, limit: parseQueryNumber(req.query.limit), offset: parseQueryNumber(req.query.offset) });
       if (!report.total) return res.status(404).json({ error: "not found" });
-      return res.json({ ok: true, filters: { sinceMs, untilMs, apiKeyId: apiKeyFilter || undefined, userId: userIdFilter || undefined }, sessionKey, ...report, analytics: traceManager.getPersistenceStatus().analytics });
+      return res.json({ ok: true, filters: { sinceMs, untilMs, apiKeyId: keyIdFilter || undefined, userId: userIdFilter || undefined }, sessionKey, ...report, analytics: traceManager.getPersistenceStatus().analytics });
     }
     const traces = filterVisibleTraces(
       await readStatsHistoryRange(sinceMs, untilMs),
@@ -2435,8 +2438,8 @@ export function createAdminRouter(options: AdminRoutesOptions) {
   router.get("/stats/traces", async (req, res) => {
     const sinceMs = parseQueryNumber(req.query.sinceMs);
     const untilMs = parseQueryNumber(req.query.untilMs);
-    const apiKeyFilter =
-      typeof req.query.apiKeyId === "string" ? req.query.apiKeyId.trim() : "";
+    const keyIdFilter =
+      typeof req.query.keyId === "string" ? req.query.keyId.trim() : "";
     const applicationFilter =
       typeof req.query.application === "string" ? req.query.application.trim() : "";
     const projectIdFilter =
@@ -2448,7 +2451,7 @@ export function createAdminRouter(options: AdminRoutesOptions) {
     const filters = {
       application: applicationFilter || undefined,
       projectId: projectIdFilter || undefined,
-      apiKeyId: apiKeyFilter || undefined,
+      apiKeyId: keyIdFilter || undefined,
       userId: userIdFilter || undefined,
     };
     const [{ totalStored, matched, stats }, moduleAnalytics] = await Promise.all([
@@ -2464,7 +2467,7 @@ export function createAdminRouter(options: AdminRoutesOptions) {
 
     res.json({
       ok: true,
-      filters: { sinceMs, untilMs, application: applicationFilter || undefined, projectId: projectIdFilter || undefined, apiKeyId: apiKeyFilter || undefined, userId: userIdFilter || undefined },
+      filters: { sinceMs, untilMs, application: applicationFilter || undefined, projectId: projectIdFilter || undefined, apiKeyId: keyIdFilter || undefined, userId: userIdFilter || undefined },
       totalStored,
       matched,
       stats,

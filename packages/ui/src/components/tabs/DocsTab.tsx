@@ -25,7 +25,14 @@ type Props = {
   models: ExposedModel[];
   initialEndpointId?: string;
   initialModel?: string;
+  /** Members never see operator-only endpoints they cannot call. */
+  member?: boolean;
+  onOpenApiKeys?: () => void;
 };
+
+/** The first call most people need: a working text generation example. */
+const RECOMMENDED_ENDPOINT_ID = "create-response";
+type CodeLanguage = "curl" | "javascript" | "python";
 
 type IconName =
   | "search"
@@ -107,10 +114,16 @@ function shellQuote(value: string) {
   return "'" + value.split("'").join("'" + '"' + "'" + '"' + "'") + "'";
 }
 
-export function DocsTab({ models, initialEndpointId, initialModel }: Props) {
+export function DocsTab({ models, initialEndpointId, initialModel, member = false, onOpenApiKeys }: Props) {
   const t = useT();
   const {adapter, capabilities, endpoints} = useDashboardRuntime();
-  const ENDPOINTS = endpoints?.length ? endpoints : CORE_ENDPOINTS.filter(endpoint => capabilities.host || !endpoint.path.startsWith('/admin/'));
+  const visibleAt = (list: readonly ApiEndpoint[]) => list.filter(endpoint =>
+    (capabilities.host && !member) || !endpoint.path.startsWith('/admin/'),
+  );
+  const candidates = visibleAt(endpoints?.length ? endpoints : CORE_ENDPOINTS);
+  // Custom endpoint sets can be operator-only; never let the page start empty.
+  const ENDPOINTS = candidates.length ? candidates : visibleAt(CORE_ENDPOINTS);
+  const availableGroups = GROUPS.filter(group => ENDPOINTS.some(endpoint => endpoint.group === group));
   const fetch = adapter.fetch;
   const linkedModel = initialModel?.trim();
   const defaultModel =
@@ -120,9 +133,10 @@ export function DocsTab({ models, initialEndpointId, initialModel }: Props) {
       : models[0]?.id || "gpt-5.3-codex";
   const linkedEndpointId =
     ENDPOINTS.find((endpoint) => endpoint.id === initialEndpointId)?.id ??
+    ENDPOINTS.find((endpoint) => endpoint.id === RECOMMENDED_ENDPOINT_ID)?.id ??
     ENDPOINTS[0].id;
   const [selectedId, setSelectedId] = useState(linkedEndpointId);
-  const [view, setView] = useState<"request" | "reference">("request");
+  const [codeLanguage, setCodeLanguage] = useState<CodeLanguage>("curl");
   const [catalogOpen, setCatalogOpen] = useState(false);
   const catalogToggleRef = useRef<HTMLButtonElement>(null);
   const referenceRef = useRef<HTMLElement>(null);
@@ -213,8 +227,8 @@ export function DocsTab({ models, initialEndpointId, initialModel }: Props) {
     ];
     lines.push(
       selected.path.startsWith("/admin/")
-        ? "  --header 'x-admin-token: $ADMIN_TOKEN'"
-        : "  --header 'Authorization: Bearer $PROXY_API_KEY'",
+        ? "  --header 'x-admin-token: YOUR_ADMIN_TOKEN'"
+        : "  --header 'Authorization: Bearer YOUR_API_KEY'",
     );
     if (body && selected.method !== "GET") {
       lines.push("  --header 'content-type: application/json'");
@@ -222,6 +236,68 @@ export function DocsTab({ models, initialEndpointId, initialModel }: Props) {
     }
     return lines.join(" " + String.fromCharCode(92) + "\n");
   }
+
+  /** The request body as valid JSON, or the raw draft while it is incomplete. */
+  function snippetBody() {
+    const body = requestBody.trim();
+    if (!body || selected.method === "GET") return "";
+    try {
+      return JSON.stringify(JSON.parse(body), null, 2);
+    } catch {
+      return body;
+    }
+  }
+
+  function javascriptSnippet() {
+    const url = origin + resolvedPath();
+    const body = snippetBody();
+    const auth = selected.path.startsWith("/admin/")
+      ? '"x-admin-token": "YOUR_ADMIN_TOKEN",'
+      : 'authorization: "Bearer YOUR_API_KEY",';
+    return [
+      `const response = await fetch(${JSON.stringify(url)}, {`,
+      `  method: ${JSON.stringify(selected.method)},`,
+      "  headers: {",
+      '    accept: "application/json",',
+      ...(body ? ['    "content-type": "application/json",'] : []),
+      `    ${auth}`,
+      "  },",
+      ...(body ? [`  body: JSON.stringify(${body}),`] : []),
+      "});",
+      "",
+      "console.log(await response.json());",
+    ].join("\n");
+  }
+
+  function pythonSnippet() {
+    const body = snippetBody();
+    const auth = selected.path.startsWith("/admin/")
+      ? '"x-admin-token": "YOUR_ADMIN_TOKEN",'
+      : '"Authorization": "Bearer YOUR_API_KEY",';
+    return [
+      "import json",
+      "import requests",
+      "",
+      "response = requests.request(",
+      `    ${JSON.stringify(selected.method)},`,
+      `    ${JSON.stringify(origin + resolvedPath())},`,
+      "    headers={",
+      '        "accept": "application/json",',
+      ...(body ? ['        "content-type": "application/json",'] : []),
+      `        ${auth}`,
+      "    },",
+      ...(body ? [`    json=json.loads('''${body}'''),`] : []),
+      ")",
+      "",
+      "print(response.json())",
+    ].join("\n");
+  }
+
+  const snippets: Record<CodeLanguage, string> = {
+    curl: curlSnippet(),
+    javascript: javascriptSnippet(),
+    python: pythonSnippet(),
+  };
 
   async function copy(value: string, key: string) {
     await copyTextToClipboard(value);
@@ -335,17 +411,12 @@ export function DocsTab({ models, initialEndpointId, initialModel }: Props) {
     }
   }
 
-  const fields = [
-    ...(selected.pathParams ?? []),
-    ...(selected.queryParams ?? []),
-  ];
-
   return (
     <div className="docs-page">
       <section className="docs-hero">
         <div className="docs-hero-copy">
-          <h2>{t("API explorer")}</h2>
-          <p>{t("Choose an endpoint and test a request.")}</p>
+          <h2>{t("Build with the API")}</h2>
+          <p>{t("Send a request below, then copy the same call into your app.")}</p>
         </div>
         <div className="docs-base-url-card">
           <div className="docs-copy-row">
@@ -398,10 +469,10 @@ export function DocsTab({ models, initialEndpointId, initialModel }: Props) {
           </div>
 
           <label className="docs-group-filter">
-            <span className="control-label">{t("Endpoint group")}</span>
+            <span className="control-label">{t("Category")}</span>
             <select value={activeGroup} onChange={(event) => setActiveGroup(event.target.value as EndpointGroup | "All")}>
-              {(["All", ...GROUPS] as const).map((group) => (
-                <option key={group} value={group}>{group === "All" ? t("All endpoints") : groupLabel(group)} ({group === "All" ? ENDPOINTS.length : ENDPOINTS.filter((endpoint) => endpoint.group === group).length})</option>
+              {(["All", ...availableGroups] as const).map((group) => (
+                <option key={group} value={group}>{group === "All" ? t("All") : groupLabel(group)} ({group === "All" ? ENDPOINTS.length : ENDPOINTS.filter((endpoint) => endpoint.group === group).length})</option>
               ))}
             </select>
           </label>
@@ -433,7 +504,12 @@ export function DocsTab({ models, initialEndpointId, initialModel }: Props) {
                         {endpoint.method}
                       </span>
                       <span>
-                        <strong>{t(endpoint.title)}</strong>
+                        <strong>
+                          {t(endpoint.title)}
+                          {endpoint.id === RECOMMENDED_ENDPOINT_ID && (
+                            <em className="docs-recommended">{t("Recommended")}</em>
+                          )}
+                        </strong>
                         <code>{endpoint.path}</code>
                       </span>
                       <Icon name="chevron" />
@@ -462,288 +538,230 @@ export function DocsTab({ models, initialEndpointId, initialModel }: Props) {
             </div>
             <span className="docs-endpoint-group">{groupLabel(selected.group)}</span>
             <h2>{t(selected.title)}</h2>
-            <p>{t(selected.description)}</p>
+            <p>{t(selected.summary)}</p>
           </header>
 
-          <div className="docs-view-switch" aria-label={t("Endpoint view")}>
-            <button aria-pressed={view === "request"} onClick={() => setView("request")}><Icon name="terminal" /> {t("Try a request")}</button>
-            <button aria-pressed={view === "reference"} onClick={() => setView("reference")}>{t("Documentation")}</button>
-          </div>
-          <div className="docs-reference-grid">
-            <section className="docs-reference-content" hidden={view !== "reference"}>
-              <div className="docs-section">
-                <div className="docs-section-heading">
-                  <div>
-                    <span>{t("Overview")}</span>
-                    <h3>{t(selected.summary)}</h3>
-                  </div>
-                </div>
-                <div className="docs-auth-callout">
-                  <Icon name="lock" />
-                  <div>
-                    <strong>
-                      {selected.path.startsWith("/admin/")
-                        ? t("Admin authentication")
-                        : t("Application authentication")}
-                    </strong>
-                    <p>
-                      {selected.path.startsWith("/admin/")
-                        ? t("The interactive console uses your secure dashboard session. External clients should send x-admin-token or a Bearer admin token.")
-                        : t("The interactive console uses your secure dashboard session. External clients should send a proxy API key as Bearer or x-api-key.")}
-                    </p>
-                  </div>
-                </div>
+          <section className="docs-console" aria-label={t("Request builder")}>
+            <div className="docs-console-header">
+              <div>
+                <Icon name="terminal" />
+                <span>
+                  <strong>{t("Try it")}</strong>
+                  <small>{t("Change the values, then send.")}</small>
+                </span>
               </div>
+              <span className="docs-live-pill">
+                <Icon name="lock" /> {t("Dashboard session")}
+              </span>
+            </div>
 
-              {!!fields.length && (
-                <div className="docs-section">
-                  <div className="docs-section-heading">
-                    <div>
-                      <span>{t("Reference")}</span>
-                      <h3>{t("Parameters")}</h3>
-                    </div>
-                  </div>
-                  <div className="docs-parameter-table">
-                    {fields.map((field) => (
-                      <div key={field.name + "-" + field.description}>
+            <div className="docs-auth-line">
+              <span>
+                {selected.path.startsWith("/admin/")
+                  ? t("This console uses your dashboard session. In your app, send x-admin-token.")
+                  : t("This console uses your dashboard session. In your app, send a Bearer API key.")}
+              </span>
+              {!selected.path.startsWith("/admin/") && onOpenApiKeys && (
+                <button type="button" className="docs-text-link" onClick={onOpenApiKeys}>
+                  {t("Create an API key")} →
+                </button>
+              )}
+            </div>
+
+            <div className="docs-request-url">
+              <span className={methodClass(selected.method)}>
+                {selected.method}
+              </span>
+              <code>{resolvedPath()}</code>
+            </div>
+
+            {!!selected.pathParams?.length && (
+              <div className="docs-console-section">
+                <span className="control-label">{t("Path parameters")}</span>
+                <div className="docs-field-grid">
+                  {selected.pathParams.map((field) => (
+                    <label key={field.name}>
+                      <span>
                         <code>{field.name}</code>
-                        <span>{field.type}</span>
-                        <span
-                          className={field.required ? "required" : "optional"}
-                        >
-                          {field.required ? t("Required") : t("Optional")}
-                        </span>
-                        <p>{t(field.description)}</p>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              {selected.note && (
-                <div className="docs-note">
-                  <strong>{t("Good to know")}</strong>
-                  <p>{t(selected.note)}</p>
-                </div>
-              )}
-
-              <div className="docs-section">
-                <div className="docs-section-heading">
-                  <div>
-                    <span>{t("Example")}</span>
-                    <h3>{t("Response")}</h3>
-                  </div>
-                  <button
-                    className="docs-copy-button"
-                    onClick={() =>
-                      void copy(
-                        hydrateExample(
-                          selected.responseExample,
-                          defaultModel,
-                        ),
-                        "response",
-                      )
-                    }
-                  >
-                    <Icon
-                      name={copied === "response" ? "check" : "copy"}
-                    />
-                    {copied === "response" ? t("Copied") : t("Copy")}
-                  </button>
-                </div>
-                <pre className="docs-code">
-                  <code>
-                    {hydrateExample(selected.responseExample, defaultModel)}
-                  </code>
-                </pre>
-              </div>
-            </section>
-
-            <aside className="docs-console" hidden={view !== "request"}>
-              <div className="docs-console-header">
-                <div>
-                  <Icon name="terminal" />
-                  <span>
-                    <strong>{t("Request builder")}</strong>
-                    <small>{t("Edit the example and send when ready")}</small>
-                  </span>
-                </div>
-                <span className="docs-live-pill">
-                  <Icon name="lock" /> {t("Dashboard session")}
-                </span>
-              </div>
-
-              <div className="docs-request-url">
-                <span className={methodClass(selected.method)}>
-                  {selected.method}
-                </span>
-                <code>{resolvedPath()}</code>
-              </div>
-
-              {!!selected.pathParams?.length && (
-                <div className="docs-console-section">
-                  <span className="control-label">{t("Path parameters")}</span>
-                  <div className="docs-field-grid">
-                    {selected.pathParams.map((field) => (
-                      <label key={field.name}>
-                        <span>
-                          <code>{field.name}</code>
-                          {field.required && <b>{t("Required")}</b>}
-                        </span>
-                        <input
-                          title={t(field.description)}
-                          required={field.required}
-                          value={pathValues[field.name] ?? ""}
-                          onChange={(event) =>
-                            setPathValues((current) => ({
-                              ...current,
-                              [field.name]: event.target.value,
-                            }))
-                          }
-                          placeholder={hydrateExample(
-                            field.example,
-                            defaultModel,
-                          )}
-                        />
-                      </label>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              {!!selected.queryParams?.length && (
-                <div className="docs-console-section">
-                  <span className="control-label">{t("Query parameters")}</span>
-                  <div className="docs-field-grid">
-                    {selected.queryParams.map((field) => (
-                      <label key={field.name}>
-                        <span>
-                          <code>{field.name}</code>
-                          {field.required && <b>{t("Required")}</b>}
-                        </span>
-                        <input
-                          title={t(field.description)}
-                          required={field.required}
-                          value={queryValues[field.name] ?? ""}
-                          onChange={(event) =>
-                            setQueryValues((current) => ({
-                              ...current,
-                              [field.name]: event.target.value,
-                            }))
-                          }
-                          placeholder={
-                            hydrateExample(field.example, defaultModel) ||
-                            t("Optional")
-                          }
-                        />
-                      </label>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              {selected.requestBody !== undefined && (
-                <div className="docs-console-section">
-                  <div className="docs-console-label">
-                    <span className="control-label">{t("JSON body")}</span>
-                    <div className="docs-editor-tools">
-                      <button className="docs-copy-button" onClick={() => setRequestBody(tryFormatJson(requestBody))}>{t("Format JSON")}</button>
-                      <button className="docs-copy-button" onClick={() => setRequestBody(hydrateExample(selected.requestBody, defaultModel))}>{t("Reset example")}</button>
-                    </div>
-                  </div>
-                  <textarea
-                    className="docs-json-editor mono"
-                    value={requestBody}
-                    onChange={(event) => setRequestBody(event.target.value)}
-                    rows={12}
-                    spellCheck={false}
-                    aria-label={t("JSON request body")}
-                  />
-                </div>
-              )}
-
-              <div className="docs-console-actions">
-                {running ? (
-                  <button
-                    className="btn danger"
-                    onClick={() => abortRef.current?.abort()}
-                  >
-                    <Icon name="stop" /> {t("Cancel request")}
-                  </button>
-                ) : (
-                  <button
-                    className={selected.destructive ? "btn danger" : "btn"}
-                    onClick={() => void runRequest()}
-                  >
-                    <Icon name="send" /> {t("Send request")}
-                  </button>
-                )}
-                <small>
-                   {selected.destructive ? t("This endpoint changes server state. You’ll confirm before sending.") : t("Sent to this server using your dashboard session.")}
-                </small>
-              </div>
-
-
-              <div
-                className={
-                  "docs-response " + (result?.error ? "is-error" : "")
-                }
-                aria-live="polite"
-              >
-                <div className="docs-response-header">
-                  <div>
-                    <span className="control-label">{t("Response")}</span>
-                    {running && <span className="docs-running-dot" />}
-                  </div>
-                  {result && (
-                    <div className="docs-response-meta">
-                      <span
-                        className={
-                          result.error
-                            ? "error"
-                            : result.status && result.status < 400
-                              ? "success"
-                              : "neutral"
-                        }
-                      >
-                        {result.status
-                          ? result.status + " " + result.statusText
-                          : result.statusText}
+                        {field.required && <b>{t("Required")}</b>}
                       </span>
-                      {result.durationMs !== undefined && (
-                        <span>{result.durationMs} ms</span>
-                      )}
-                    </div>
-                  )}
+                      <input
+                        required={field.required}
+                        value={pathValues[field.name] ?? ""}
+                        onChange={(event) =>
+                          setPathValues((current) => ({
+                            ...current,
+                            [field.name]: event.target.value,
+                          }))
+                        }
+                        placeholder={hydrateExample(
+                          field.example,
+                          defaultModel,
+                        )}
+                      />
+                      <small className="docs-field-help">{t(field.description)}</small>
+                    </label>
+                  ))}
                 </div>
-                <pre>
-                  <code>
-                    {running
-                      ? t("Sending request…")
-                      : (result?.body ??
-                        t("Run the request to inspect its response here."))}
-                  </code>
-                </pre>
-                {result?.contentType && <small>{result.contentType}</small>}
               </div>
-              <details className="docs-curl-block">
-                <summary>{t("Use in your terminal · cURL")}</summary>
-                <div className="docs-console-label">
-                  <span className="control-label">cURL</span>
-                  <button
-                    onClick={() => void copy(curlSnippet(), "curl")}
-                  >
-                    <Icon name={copied === "curl" ? "check" : "copy"} />
-                    {copied === "curl" ? t("Copied") : t("Copy")}
-                  </button>
-                </div>
-                <pre>
-                  <code>{curlSnippet()}</code>
-                </pre>
-              </details>
+            )}
 
-            </aside>
-          </div>
+            {!!selected.queryParams?.length && (
+              <div className="docs-console-section">
+                <span className="control-label">{t("Query parameters")}</span>
+                <div className="docs-field-grid">
+                  {selected.queryParams.map((field) => (
+                    <label key={field.name}>
+                      <span>
+                        <code>{field.name}</code>
+                        {field.required && <b>{t("Required")}</b>}
+                      </span>
+                      <input
+                        required={field.required}
+                        value={queryValues[field.name] ?? ""}
+                        onChange={(event) =>
+                          setQueryValues((current) => ({
+                            ...current,
+                            [field.name]: event.target.value,
+                          }))
+                        }
+                        placeholder={
+                          hydrateExample(field.example, defaultModel) ||
+                          t("Optional")
+                        }
+                      />
+                      <small className="docs-field-help">{t(field.description)}</small>
+                    </label>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {selected.requestBody !== undefined && (
+              <div className="docs-console-section">
+                <div className="docs-console-label">
+                  <span className="control-label">{t("JSON body")}</span>
+                  <div className="docs-editor-tools">
+                    <button className="docs-copy-button" onClick={() => setRequestBody(tryFormatJson(requestBody))}>{t("Format JSON")}</button>
+                    <button className="docs-copy-button" onClick={() => setRequestBody(hydrateExample(selected.requestBody, defaultModel))}>{t("Reset example")}</button>
+                  </div>
+                </div>
+                <textarea
+                  className="docs-json-editor mono"
+                  value={requestBody}
+                  onChange={(event) => setRequestBody(event.target.value)}
+                  rows={12}
+                  spellCheck={false}
+                  aria-label={t("JSON request body")}
+                />
+              </div>
+            )}
+
+            {selected.note && <p className="docs-inline-note">{t(selected.note)}</p>}
+
+            <div className="docs-console-actions">
+              {running ? (
+                <button
+                  className="btn danger"
+                  onClick={() => abortRef.current?.abort()}
+                >
+                  <Icon name="stop" /> {t("Cancel request")}
+                </button>
+              ) : (
+                <button
+                  className={selected.destructive ? "btn danger" : "btn"}
+                  onClick={() => void runRequest()}
+                >
+                  <Icon name="send" /> {t("Send request")}
+                </button>
+              )}
+              {selected.destructive && (
+                <small>{t("This endpoint changes server state. You’ll confirm before sending.")}</small>
+              )}
+            </div>
+
+            <div
+              className={
+                "docs-response " + (result?.error ? "is-error" : "")
+              }
+              aria-live="polite"
+            >
+              <div className="docs-response-header">
+                <div>
+                  <span className="control-label">{t("Response")}</span>
+                  {running && <span className="docs-running-dot" />}
+                </div>
+                {result && (
+                  <div className="docs-response-meta">
+                    <span
+                      className={
+                        result.error
+                          ? "error"
+                          : result.status && result.status < 400
+                            ? "success"
+                            : "neutral"
+                      }
+                    >
+                      {result.status
+                        ? result.status + " " + result.statusText
+                        : result.statusText}
+                    </span>
+                    {result.durationMs !== undefined && (
+                      <span>{result.durationMs} ms</span>
+                    )}
+                  </div>
+                )}
+              </div>
+              <pre>
+                <code>
+                  {running
+                    ? t("Sending request…")
+                    : (result?.body ??
+                      t("Send the request to see the response."))}
+                </code>
+              </pre>
+              {result?.contentType && <small>{result.contentType}</small>}
+            </div>
+
+            <div className="docs-curl-block docs-code-block">
+              <div className="docs-code-toolbar">
+                <div className="docs-code-tabs" role="tablist" aria-label={t("Use it in your app")}>
+                  {(["curl", "javascript", "python"] as const).map((language) => (
+                    <button
+                      key={language}
+                      type="button"
+                      role="tab"
+                      aria-selected={codeLanguage === language}
+                      className={codeLanguage === language ? "active" : ""}
+                      onClick={() => {
+                        setCodeLanguage(language);
+                        setCopied(null);
+                      }}
+                    >
+                      {language === "curl" ? "cURL" : language === "javascript" ? "JavaScript" : "Python"}
+                    </button>
+                  ))}
+                </div>
+                <button
+                  className="docs-copy-button"
+                  onClick={() => void copy(snippets[codeLanguage], "snippet")}
+                >
+                  <Icon name={copied === "snippet" ? "check" : "copy"} />
+                  {copied === "snippet" ? t("Copied") : t("Copy")}
+                </button>
+              </div>
+              <pre>
+                <code>{snippets[codeLanguage]}</code>
+              </pre>
+            </div>
+
+            <details className="docs-curl-block docs-example-response">
+              <summary>{t("Example response")}</summary>
+              <pre>
+                <code>{hydrateExample(selected.responseExample, defaultModel)}</code>
+              </pre>
+            </details>
+          </section>
         </article>
       </section>
     </div>

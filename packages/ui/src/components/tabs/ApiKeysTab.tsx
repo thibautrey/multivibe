@@ -4,6 +4,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { HostHarnessCards } from "../../host/HostHarnessCarousel";
 import { copyTextToClipboard } from "../../lib/clipboard";
 import { buildAgentSetupPrompt } from "../../lib/agentSetupPrompt";
+import { trimTrailingSlashes } from "../../lib/strings";
 import { activeLocale, useT } from "../../i18n";
 import type {
   ApplicationPolicy,
@@ -162,7 +163,7 @@ export function ApiKeysTab({
 
   // The prompt embeds the freshly created secret, so keep it derived from the
   // created key instead of storing another copy of the credential in state.
-  const apiOrigin = (adapter.apiOrigin ?? (typeof window !== "undefined" ? window.location.origin : "")).replace(/\/+$/, "");
+  const apiOrigin = trimTrailingSlashes(adapter.apiOrigin ?? (typeof window !== "undefined" ? window.location.origin : ""));
   const agentPrompt = createdKey
     ? buildAgentSetupPrompt({ apiBaseUrl: `${apiOrigin}/v1`, apiKey: createdKey.key })
     : "";

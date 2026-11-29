@@ -4,9 +4,9 @@ MultiVibe Core can publish an anonymous, daily aggregate of how this machine run
 open models, so the public community benchmarks pages can show real behaviour
 instead of only modeled projections.
 
-Reporting is **off by default**. An operator enables it in the dashboard
-(Activity → *Publish community model benchmarks*), and switching it back off
-deletes any unsent report. The toggle is stored as
+Reporting is **off by default**. An operator enables it from the account menu
+(Privacy → *Share community benchmarks*), and switching it back off deletes any
+unsent report. The toggle is stored as
 `communityBenchmarksSharingEnabled` with the activation time
 `communityBenchmarksSharingEnabledAt`; nothing is sent while it is unset.
 

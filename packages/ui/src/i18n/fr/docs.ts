@@ -1,5 +1,10 @@
 const catalog: Record<string, string> = {
   // Page shell, catalog and filters
+  "Build with the API": "Développer avec l’API",
+  "Send a request below, then copy the same call into your app.":
+    "Envoyez une requête ci-dessous, puis copiez le même appel dans votre application.",
+  "Recommended": "Recommandé",
+  "Category": "Catégorie",
   "API explorer": "Explorateur d’API",
   "Choose an endpoint and test a request.": "Choisissez un point de terminaison et testez une requête.",
   "Base URL": "URL de base",
@@ -50,6 +55,16 @@ const catalog: Record<string, string> = {
 
   // Request builder
   "Request builder": "Constructeur de requête",
+  "Try it": "Essayer",
+  "Change the values, then send.": "Modifiez les valeurs, puis envoyez.",
+  "This console uses your dashboard session. In your app, send x-admin-token.":
+    "Cette console utilise votre session du tableau de bord. Dans votre application, envoyez x-admin-token.",
+  "This console uses your dashboard session. In your app, send a Bearer API key.":
+    "Cette console utilise votre session du tableau de bord. Dans votre application, envoyez une clé d’API Bearer.",
+  "Use it in your app": "À utiliser dans votre application",
+  "Example response": "Exemple de réponse",
+  "Send the request to see the response.":
+    "Envoyez la requête pour voir la réponse.",
   "Edit the example and send when ready": "Modifiez l’exemple et envoyez quand vous êtes prêt",
   "Dashboard session": "Session du tableau de bord",
   "Path parameters": "Paramètres de chemin",
