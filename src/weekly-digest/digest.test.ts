@@ -3,7 +3,9 @@ import test from "node:test";
 import type { NotificationEvent, NotificationResult } from "../notifications/types.js";
 import type { User } from "../types.js";
 import {
+  WEEKLY_DIGEST_CATCH_UP_MS,
   digestStatsFromAnalytics,
+  isWeeklyDigestDue,
   runWeeklyDigest,
   weeklyDigestLinks,
   weeklyDigestPeriodLabel,
@@ -115,6 +117,24 @@ test("the schedule is the most recent Sunday 18:00 and the seven days before it"
     weeklyDigestPeriodLabel(atSunday),
     "Nov 22 – Nov 29",
   );
+});
+
+test("a recap is only shippable during the twelve hours after Sunday 18:00", () => {
+  const schedule = weeklyDigestSchedule(SUNDAY);
+  assert.equal(isWeeklyDigestDue(schedule, SUNDAY), true);
+  assert.equal(isWeeklyDigestDue(schedule, SUNDAY + WEEKLY_DIGEST_CATCH_UP_MS), true);
+  assert.equal(isWeeklyDigestDue(schedule, SUNDAY + WEEKLY_DIGEST_CATCH_UP_MS + 1), false);
+  assert.equal(isWeeklyDigestDue(schedule, SUNDAY - 1), false);
+});
+
+test("starting mid-week does not email a stale week", async () => {
+  const { result, reportCalls, sends } = await run({
+    users: [makeUser({ id: "usr_used" })],
+    now: SUNDAY + WEEKLY_DIGEST_CATCH_UP_MS + 60 * 60 * 1_000,
+  });
+  assert.equal(result.skipped, "not_due");
+  assert.deepEqual(reportCalls, []);
+  assert.equal(sends.length, 0);
 });
 
 test("the analytics report becomes the numbers shown in the email", () => {

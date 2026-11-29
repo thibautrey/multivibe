@@ -156,6 +156,7 @@ import {
   renderOnboardingUnsubscribePage,
 } from "./onboarding/unsubscribe.js";
 import {
+  isWeeklyDigestDue,
   runWeeklyDigest,
   weeklyDigestSchedule,
 } from "./weekly-digest/digest.js";
@@ -1363,6 +1364,11 @@ if (MULTIVIBE_WEEKLY_DIGEST) {
     if (weeklyRun) return weeklyRun;
     const now = Date.now();
     const schedule = weeklyDigestSchedule(now);
+    // Outside the Sunday-evening window nothing is due: never email a stale
+    // week when the feature is first enabled or the server restarts later.
+    if (!isWeeklyDigestDue(schedule, now)) {
+      return Promise.resolve();
+    }
     if (now < retryAt || completedPeriod === schedule.key) {
       return Promise.resolve();
     }
@@ -1397,7 +1403,7 @@ if (MULTIVIBE_WEEKLY_DIGEST) {
         if (result.failed.length) {
           // Back off an hour before retrying the failed members.
           retryAt = now + 60 * 60 * 1_000;
-        } else if (result.skipped !== "not_configured") {
+        } else if (!result.skipped) {
           completedPeriod = schedule.key;
         }
         if (result.sent.length || result.failed.length) {

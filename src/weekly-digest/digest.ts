@@ -16,6 +16,16 @@ import type { User, UserWeeklyDigestEmails } from "../types.js";
 export const WEEKLY_DIGEST_WEEKDAY = 0;
 export const WEEKLY_DIGEST_HOUR = 18;
 
+/**
+ * How long a Sunday 18:00 recap stays shippable, so a short outage is caught up
+ * but an instance that starts later in the week never emails a stale week.
+ *
+ * Twelve hours covers Sunday evening and the small hours of Monday. Enabling
+ * the feature on a Tuesday, or restarting it mid-week, therefore sends nothing
+ * until the next Sunday instead of retroactively emailing the previous week.
+ */
+export const WEEKLY_DIGEST_CATCH_UP_MS = 12 * 60 * 60 * 1000;
+
 const PERIOD_FORMATTER = new Intl.DateTimeFormat("en-US", {
   month: "short",
   day: "numeric",
@@ -67,6 +77,19 @@ export function weeklyDigestSchedule(now: number): WeeklyDigestSchedule {
     untilMs: sendAt.getTime(),
     key: sendAt.toISOString(),
   };
+}
+
+/**
+ * Whether the recap for `schedule` may still be delivered at `now`.
+ *
+ * The send instant is in the past by construction; only a recent one is due.
+ */
+export function isWeeklyDigestDue(
+  schedule: WeeklyDigestSchedule,
+  now: number,
+): boolean {
+  const age = now - schedule.sendAt;
+  return age >= 0 && age <= WEEKLY_DIGEST_CATCH_UP_MS;
 }
 
 export function weeklyDigestPeriodLabel(
@@ -234,8 +257,11 @@ export type WeeklyDigestRunResult = {
   /** Members with no request in the window; they receive nothing. */
   withoutUsage: number;
   failed: Array<{ userId: string; error?: string }>;
-  /** Set when mail delivery is disabled or incomplete for this run. */
-  skipped?: "not_configured";
+  /**
+   * Set when mail delivery is disabled or incomplete for this run, or when the
+   * send instant is outside the catch-up window.
+   */
+  skipped?: "not_configured" | "not_due";
 };
 
 export type RunWeeklyDigestOptions = {
@@ -274,6 +300,10 @@ function isDigestCandidate(user: User): boolean {
  * scheduler tick while members already served are skipped. The unsubscribe
  * token is persisted before the first send, so the footer link works as soon
  * as the message arrives.
+ *
+ * A send instant older than `WEEKLY_DIGEST_CATCH_UP_MS` is not delivered: a
+ * missed Sunday evening is caught up, but starting the feature mid-week never
+ * emails the previous week.
  */
 export async function runWeeklyDigest(
   options: RunWeeklyDigestOptions,
@@ -287,6 +317,9 @@ export async function runWeeklyDigest(
     withoutUsage: 0,
     failed: [],
   };
+  if (!isWeeklyDigestDue(schedule, now)) {
+    return { ...result, skipped: "not_due" };
+  }
   const users = await options.store.listUsers();
   result.scanned = users.length;
   const candidates = users.filter(isDigestCandidate);
