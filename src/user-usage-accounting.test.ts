@@ -76,8 +76,9 @@ test("drained batches apply every user trace once and advance the cursor", async
   assert.equal(result.applied, 4);
   assert.equal(result.cursor, 5);
   assert.equal(source.state.cursor, 5);
-  // Two full batches plus the final partial one.
-  assert.equal(flushes, 3);
+  // One document write per drain pass: usage is accumulated in memory and
+  // flushed once, after the whole pass and before the cursor is committed.
+  assert.equal(flushes, 1);
 });
 
 test("a batch of unattributed traces still advances the cursor", async () => {

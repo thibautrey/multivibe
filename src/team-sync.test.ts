@@ -24,6 +24,9 @@ test("Team analytics are aggregate-only and omit request content",async t=>{
  const root=await fs.mkdtemp(path.join(os.tmpdir(),"multivibe-team-analytics-"));t.after(()=>fs.rm(root,{recursive:true,force:true}));const store=new AccountStore(path.join(root,"accounts.json"));await store.init();const sync=new MultivibeTeamSyncService(store,path.join(root,"identity.json"));await sync.initialize();
  await sync.recordTrace({id:"trace",at:Date.now(),route:"/responses",clientRequestId:"request",traceKind:"upstream-attempt",accountId:"local",provider:"openai-compatible",model:"local/model",executionLocation:"local",status:200,isError:false,stream:false,latencyMs:100,ttftMs:30,tokensInput:2,tokensOutput:3,tokensTotal:5,costUsd:0,usageStatus:"measured",requestBody:{prompt:"private"},requestHeaders:{authorization:"secret"},lifecycleState:"completed"} as any,{type:"member",id:"member"});
  const encoded=JSON.stringify(sync.analyticsBatch());assert.doesNotMatch(encoded,/private|authorization|requestBody|requestHeaders/);assert.match(encoded,/local\/model/);
+ // The outbox write is debounced; a restart must still see every aggregate
+ // accepted before it, so the shutdown flush is awaited explicitly here.
+ await sync.flushPendingWrites();
  const recovered=new MultivibeTeamSyncService(store,path.join(root,"identity.json"));await recovered.initialize();assert.equal(recovered.analyticsBatch().buckets.length,1);
  const envelope=recovered.signRequest({cursor:1});assert.equal(envelope.instanceId,recovered.getIdentity().instanceId);assert.ok(envelope.signature.length>40);
 });
@@ -196,6 +199,9 @@ test('Team analytics count distributed cloud-provider calls, not Cloud proxy cal
  assert.equal(buckets[0].requests,2);assert.equal(buckets[0].succeeded,1);assert.equal(buckets[0].failed,1);
  assert.equal(buckets[0].inputTokens,2);assert.equal(buckets[0].outputTokens,3);assert.equal(buckets[0].estimatedCostUsd,0.01);
  assert.equal(buckets[0].executionLocation,'cloud');assert.doesNotMatch(JSON.stringify(buckets),/fixture-secret|accessToken/);
+ // The outbox write is debounced; a restart must still see every aggregate
+ // accepted before it, so the shutdown flush is awaited explicitly here.
+ await sync.flushPendingWrites();
  const recovered=new MultivibeTeamSyncService(store,path.join(root,'identity.json'));await recovered.initialize();
  assert.equal(JSON.stringify(recovered.analyticsBatch()),JSON.stringify(sync.analyticsBatch()));
 });

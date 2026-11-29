@@ -368,12 +368,17 @@ deltas copies ~800 KiB. Accumulate in a `String` field and materialise the
 ## C1. The trace journal and the analytics table grow without bound — **disk risk**
 
 - `docker-compose.yml:53` sets `TRACE_FILE_PATH=/data/requests-trace.jsonl`.
-- The Rust sink rotates only when `TRACE_JOURNAL_MAX_BYTES > 0`
-  (`lib.rs:368`, default **0** = never).
+- The Rust sink rotates when `TRACE_JOURNAL_MAX_BYTES > 0` (`lib.rs:368`,
+  default **0** in the binary). The shipped launchers set 64 MiB
+  (`scripts/start-multivibe.sh:13`, `scripts/start-native.mjs:12`), so container
+  deployments do rotate; a bare binary run does not.
 - The Node consumer (`src/trace-analytics-store.ts:406`) tracks a durable offset
   and only **acknowledges**; it never truncates the live file.
-- SQLite `entries` is never pruned — there is no `DELETE FROM entries` anywhere;
-  only the `recent` table honours `TRACE_RETENTION_MAX`.
+- SQLite `entries` was never pruned — no `DELETE FROM entries` existed, and only
+  the `recent` table honoured `TRACE_RETENTION_MAX`. **Fixed:** a retention job
+  now prunes `entries`, `entry_revisions`, `usage_buckets`, `buckets_by_key` and
+  `buckets` beyond `TRACE_ANALYTICS_RETENTION_DAYS` (default 90, `off` disables),
+  anchored to the newest stored trace and bounded per sweep.
 
 At ~700 B per record and 2 records per request, 1 M req/h writes ≈ 1.4 GB/h of
 journal **plus** a second copy in `entries` (with indexes), i.e. roughly 60 GB/day

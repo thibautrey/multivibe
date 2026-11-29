@@ -67,16 +67,55 @@ export function createAdminPaymentsRouter({ store, payments, publicBaseUrl }: Op
   const router = express.Router();
   router.use(requireAdmin);
 
-  router.get("/", async (_req, res) => {
+  type Overview = {
+    settings: Awaited<ReturnType<PaymentsService["adminStatus"]>>;
+    earnings: unknown;
+    payments: unknown[];
+  };
+  const OVERVIEW_CACHE_MS = 30_000;
+  let overviewCache: { expiresAt: number; value: Overview } | undefined;
+  let overviewInFlight: Promise<Overview> | undefined;
+  /** A broker-mutating call makes the dashboard snapshot stale. */
+  const invalidateOverview = () => {
+    overviewCache = undefined;
+  };
+
+  const loadOverview = async (): Promise<Overview> => {
     const settings = await payments.adminStatus();
-    let earnings: unknown;
-    let history: unknown[] = [];
-    if (settings.enabled) {
-      earnings = await payments.earnings().catch(() => undefined);
-      history = await payments.listPayments(50).catch(() => []);
-    }
+    if (!settings.enabled) return { settings, earnings: undefined, payments: [] };
+    const [earnings, history] = await Promise.all([
+      payments.earnings().catch(() => undefined),
+      payments.listPayments(50).catch(() => []),
+    ]);
+    return { settings, earnings, payments: history };
+  };
+
+  router.get("/", async (req, res) => {
     res.setHeader("cache-control", "no-store");
-    res.json({ settings, earnings, payments: history });
+    // Only an explicit refresh asks the broker for a new Connect status; a
+    // plain read is answered from the stored settings plus a short snapshot.
+    const refresh = req.query.refresh === "1";
+    if (refresh) {
+      await payments
+        .refreshConnect({ loginLink: req.query.loginLink === "1" })
+        .catch(() => undefined);
+      invalidateOverview();
+    } else if (overviewCache && Date.now() < overviewCache.expiresAt) {
+      return res.json(overviewCache.value);
+    } else if (overviewInFlight) {
+      return res.json(await overviewInFlight);
+    }
+    let run: Promise<Overview> | undefined;
+    run = loadOverview()
+      .then((value) => {
+        overviewCache = { value, expiresAt: Date.now() + OVERVIEW_CACHE_MS };
+        return value;
+      })
+      .finally(() => {
+        if (overviewInFlight === run) overviewInFlight = undefined;
+      });
+    overviewInFlight = run;
+    return res.json(await run);
   });
 
   router.patch("/settings", async (req, res) => {
@@ -117,6 +156,7 @@ export function createAdminPaymentsRouter({ store, payments, publicBaseUrl }: Op
       }
     }
     const settings = await payments.updateSettings(patch);
+    invalidateOverview();
     res.json({ settings });
   });
 
@@ -139,6 +179,7 @@ export function createAdminPaymentsRouter({ store, payments, publicBaseUrl }: Op
           : {}),
       };
       const result = await payments.startEnrollment(profile);
+      invalidateOverview();
       res.status(result.status === "enrolled" ? 200 : 201).json(result);
     } catch (error) {
       return sendPaymentsError(res, error);
@@ -155,6 +196,7 @@ export function createAdminPaymentsRouter({ store, payments, publicBaseUrl }: Op
 
   router.delete("/enrollment", async (_req, res) => {
     await payments.clearEnrollment();
+    invalidateOverview();
     res.json({ ok: true });
   });
 
@@ -164,6 +206,7 @@ export function createAdminPaymentsRouter({ store, payments, publicBaseUrl }: Op
       const user = auth?.userId ? await store.findUser(auth.userId) : undefined;
       const origin = requestOrigin(req, publicBaseUrl);
       res.json(await payments.connectOnboarding({ email: user?.email, origin }));
+      invalidateOverview();
     } catch (error) {
       return sendPaymentsError(res, error);
     }
@@ -175,6 +218,7 @@ export function createAdminPaymentsRouter({ store, payments, publicBaseUrl }: Op
         loginLink: req.query.loginLink === "1",
       });
       res.setHeader("cache-control", "no-store");
+      invalidateOverview();
       res.json({ connect: status });
     } catch (error) {
       return sendPaymentsError(res, error);
@@ -194,6 +238,7 @@ export function createAdminPaymentsRouter({ store, payments, publicBaseUrl }: Op
         ...(amountCents !== undefined ? { amountCents } : {}),
         refundApplicationFee: body.refundApplicationFee === true,
       });
+      invalidateOverview();
       res.json(result);
     } catch (error) {
       return sendPaymentsError(res, error);
@@ -204,6 +249,7 @@ export function createAdminPaymentsRouter({ store, payments, publicBaseUrl }: Op
     try {
       const synced = await payments.syncEvents();
       const reconciled = await payments.reconcile().catch(() => undefined);
+      invalidateOverview();
       res.json({ ...synced, reconciled });
     } catch (error) {
       return sendPaymentsError(res, error);
@@ -212,6 +258,7 @@ export function createAdminPaymentsRouter({ store, payments, publicBaseUrl }: Op
 
   router.post("/disconnect", async (_req, res) => {
     await payments.disconnect();
+    invalidateOverview();
     res.json({ ok: true });
   });
 

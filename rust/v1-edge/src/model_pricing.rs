@@ -1,12 +1,38 @@
 //! Read the control plane's validated models.dev cache. No network requests or
 //! per-request file reads on the inference path; keep the last valid snapshot.
+//!
+//! # Threading and refresh contract
+//!
+//! [`CACHE`] holds an `Arc<RwLock<Arc<Snapshot>>>` of the price table and a
+//! single detached `std::thread` owns every reload:
+//!
+//! * the first [`lookup`] call reads the cache file synchronously once, so a
+//!   cold process prices the first request, then publishes that snapshot and
+//!   starts the refresher;
+//! * the refresher wakes every [`REFRESH_INTERVAL`], reads and parses the file
+//!   with `std::fs` outside every lock and swaps the `Arc` in place; a read,
+//!   parse or version failure keeps the previous snapshot untouched;
+//! * it only reloads when a caller requested prices since the last successful
+//!   load, so an idle process never re-parses the catalog;
+//! * [`lookup`] and [`version`] take the read lock only long enough to clone the
+//!   `Arc`, so no lock, file IO or parse is held while pricing a request;
+//! * [`version`] never triggers a load: it reports a version only once a
+//!   snapshot exists, exactly like before.
 use serde_json::Value;
 use std::{
     collections::HashMap,
     path::PathBuf,
-    sync::{Mutex, OnceLock},
-    time::{Duration, Instant},
+    sync::{
+        Arc, Mutex, OnceLock, RwLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::Duration,
 };
+
+/// Largest catalog accepted from disk; anything bigger is ignored.
+const MAX_CATALOG_BYTES: u64 = 96 * 1024 * 1024;
+/// How often the refresher considers reloading the price table.
+const REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 
 type Rates = (f64, f64, f64, f64);
 const ORIGINS: &[&str] = &[
@@ -113,20 +139,103 @@ fn select(cost: &Value, input: u64) -> Option<Rates> {
     Some(selected)
 }
 
+/// Immutable price table derived from one successful cache read.
 #[derive(Default)]
-struct Cache {
-    checked: Option<Instant>,
+struct Snapshot {
     models: HashMap<String, Value>,
     fetched_at: Option<i64>,
 }
-static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
 
-pub(super) fn version(model: &str) -> Option<String> {
-    let cache = CACHE.get()?.lock().ok()?;
-    if !cache.models.contains_key(model) {
+static CACHE: OnceLock<RwLock<Arc<Snapshot>>> = OnceLock::new();
+/// Requests priced since the last successful load; `0` means the refresher can
+/// skip its tick.
+static USES: AtomicU64 = AtomicU64::new(0);
+/// Set once the refresher thread actually runs, so a failed spawn is retried.
+static REFRESHING: AtomicBool = AtomicBool::new(false);
+static REFRESH_START: Mutex<()> = Mutex::new(());
+
+fn catalog_path() -> PathBuf {
+    std::env::var_os("SDK_MODELS_DEV_CACHE_PATH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("STORE_PATH").unwrap_or_else(|| "/data/accounts.json".into()))
+                .with_file_name("models-dev-catalog.json")
+        })
+}
+
+fn read_snapshot() -> Option<Snapshot> {
+    read_snapshot_at(&catalog_path())
+}
+
+fn read_snapshot_at(path: &std::path::Path) -> Option<Snapshot> {
+    if !std::fs::metadata(path).is_ok_and(|m| m.len() <= MAX_CATALOG_BYTES) {
         return None;
     }
-    let at = chrono::DateTime::from_timestamp_millis(cache.fetched_at?)?;
+    let snapshot: Value = std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())?;
+    Some(Snapshot {
+        models: prices(&snapshot)?,
+        fetched_at: snapshot["fetchedAt"].as_i64(),
+    })
+}
+
+/// Current snapshot; the read lock is released before the caller uses it.
+fn snapshot() -> Arc<Snapshot> {
+    let cache = CACHE.get_or_init(|| {
+        // One synchronous load keeps a cold process from pricing the first
+        // request as unknown; the refresher takes over afterwards.
+        RwLock::new(Arc::new(read_snapshot().unwrap_or_default()))
+    });
+    start_refresher();
+    USES.fetch_add(1, Ordering::Relaxed);
+    let snapshot = cache.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+    Arc::clone(&*snapshot)
+}
+
+fn start_refresher() {
+    if REFRESHING.load(Ordering::Relaxed) {
+        return;
+    }
+    let _guard = REFRESH_START.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if REFRESHING.load(Ordering::Relaxed) {
+        return;
+    }
+    // Detached for the process lifetime: the price table is process-wide.
+    if std::thread::Builder::new()
+        .name("models-pricing-refresh".to_owned())
+        .spawn(refresh_loop)
+        .is_ok()
+    {
+        REFRESHING.store(true, Ordering::Relaxed);
+    }
+}
+
+fn refresh_loop() {
+    loop {
+        std::thread::sleep(REFRESH_INTERVAL);
+        if USES.load(Ordering::Relaxed) == 0 {
+            continue;
+        }
+        let Some(cache) = CACHE.get() else {
+            continue;
+        };
+        // A failed read keeps the previous prices rather than dropping them.
+        let Some(snapshot) = read_snapshot() else {
+            continue;
+        };
+        let mut slot = cache.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+        *slot = Arc::new(snapshot);
+        USES.store(0, Ordering::Relaxed);
+    }
+}
+
+pub(super) fn version(model: &str) -> Option<String> {
+    let snapshot = CACHE.get()?.read().ok()?;
+    if !snapshot.models.contains_key(model) {
+        return None;
+    }
+    let at = chrono::DateTime::from_timestamp_millis(snapshot.fetched_at?)?;
     Some(format!(
         "models.dev:{}",
         at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
@@ -134,35 +243,8 @@ pub(super) fn version(model: &str) -> Option<String> {
 }
 
 pub(super) fn lookup(model: &str, input: u64) -> Option<Rates> {
-    let mut cache = CACHE
-        .get_or_init(|| Mutex::new(Cache::default()))
-        .lock()
-        .ok()?;
-    if cache
-        .checked
-        .is_none_or(|checked| checked.elapsed() >= Duration::from_secs(30))
-    {
-        cache.checked = Some(Instant::now());
-        let path = std::env::var_os("SDK_MODELS_DEV_CACHE_PATH")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                PathBuf::from(
-                    std::env::var_os("STORE_PATH").unwrap_or_else(|| "/data/accounts.json".into()),
-                )
-                .with_file_name("models-dev-catalog.json")
-            });
-        if std::fs::metadata(&path).is_ok_and(|m| m.len() <= 96 * 1024 * 1024) {
-            if let Some((models, fetched_at)) = std::fs::read(&path)
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-                .and_then(|snapshot| Some((prices(&snapshot)?, snapshot["fetchedAt"].as_i64())))
-            {
-                cache.models = models;
-                cache.fetched_at = fetched_at;
-            }
-        }
-    }
-    select(cache.models.get(model)?, input)
+    let snapshot = snapshot();
+    select(snapshot.models.get(model)?, input)
 }
 
 #[cfg(test)]
@@ -191,5 +273,22 @@ mod tests {
             Some((4.0, 0.2, 5.0, 15.0))
         );
         assert!(rates(&json!({"input":2})).is_none());
+    }
+    #[test]
+    fn snapshot_load_derives_prices_and_fetch_time() {
+        let temp = std::env::temp_dir().join(format!("models-dev-pricing-{}-{:?}.json", std::process::id(), std::thread::current().id()));
+        std::fs::write(&temp, r#"{"version":2,"fetchedAt":1700000000000,"providers":{"openai":[{"id":"m","cost":{"input":1,"output":2}}]}}"#).unwrap();
+        let snapshot = read_snapshot_at(&temp).unwrap();
+        let _ = std::fs::remove_file(&temp);
+        assert_eq!(snapshot.fetched_at, Some(1_700_000_000_000));
+        assert_eq!(select(snapshot.models.get("openai/m").unwrap(), 1), Some((1.0, 1.0, 1.0, 2.0)));
+    }
+    #[test]
+    fn snapshot_load_ignores_wrong_version_and_missing_file() {
+        let temp = std::env::temp_dir().join(format!("models-dev-pricing-{}-{:?}-v3.json", std::process::id(), std::thread::current().id()));
+        std::fs::write(&temp, r#"{"version":3,"providers":{"openai":[{"id":"m","cost":{"input":1,"output":2}}]}}"#).unwrap();
+        assert!(read_snapshot_at(&temp).is_none());
+        let _ = std::fs::remove_file(&temp);
+        assert!(read_snapshot_at(&temp).is_none());
     }
 }

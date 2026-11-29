@@ -151,7 +151,8 @@ export function createAdminModelBillingRouter({ store }: CreateModelBillingRoute
   const read = () => ({ ...(store.getCachedSettings().modelBilling ?? {}) });
 
   router.get("/", (_req, res) => {
-    res.setHeader("cache-control", "no-store");
+    // Billed rates and the off-peak schedule; a PUT/DELETE refetches this route.
+    res.setHeader("cache-control", "private, max-age=30");
     res.json({ billing: read(), schedule: store.getCachedSettings().offPeak ?? null });
   });
 

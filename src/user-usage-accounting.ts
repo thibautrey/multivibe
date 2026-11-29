@@ -117,6 +117,11 @@ type UserUsageBatch = {
  * caller records each applied trace id with the usage it produced, which makes
  * a replay after a crash idempotent. The cursor only advances once the usage it
  * accounts for has been flushed.
+ *
+ * Usage accumulates in memory for the whole pass and is written once at the
+ * end: flushing per batch rewrote the whole account document every 200 traces.
+ * A crash before the flush leaves the cursor where it was, so the replayed
+ * batch is recorded again and the trace ids keep it from double-counting.
  */
 export async function drainUserUsage(options: {
   query: UserUsageQuery;
@@ -126,7 +131,10 @@ export async function drainUserUsage(options: {
 }): Promise<{ applied: number; cursor: number }> {
   const { query, record, flush } = options;
   const batchSize = Math.max(1, Math.min(options.batchSize ?? 200, 2000));
-  let cursor = Number(await query("user-usage-cursor", {})) || 0;
+  const startCursor = Number(await query("user-usage-cursor", {})) || 0;
+  let cursor = startCursor;
+  // Highest revision recorded during this pass; committed only after the flush.
+  let pendingCursor = startCursor;
   let applied = 0;
   for (;;) {
     const batch = (await query("user-usage", { after: cursor, limit: batchSize })) as
@@ -142,11 +150,16 @@ export async function drainUserUsage(options: {
     }
     // A batch of only skipped entries still advances the cursor, otherwise the
     // same rows would be re-read forever.
-    await flush();
-    await query("set-user-usage-cursor", { value: next || cursor });
+    pendingCursor = next || cursor;
     if (next <= cursor) break;
     cursor = next;
     if ((batch?.count ?? 0) < batchSize) break;
   }
-  return { applied, cursor };
+  // Flush first, commit the cursor second: a crash in between replays the pass
+  // instead of skipping usage that was never persisted.
+  await flush();
+  if (pendingCursor !== startCursor) {
+    await query("set-user-usage-cursor", { value: pendingCursor });
+  }
+  return { applied, cursor: pendingCursor };
 }

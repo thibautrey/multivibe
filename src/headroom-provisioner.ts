@@ -107,6 +107,10 @@ export type HeadroomProvisionerOptions = {
 
 const READY_TIMEOUT_MS = 90_000;
 const READY_INTERVAL_MS = 1_000;
+// The dashboard polls the status every 1.5 s. A 3 s snapshot keeps the Docker
+// ping, the container inspect, the state read and the /readyz probe off that
+// loop while still reporting a lifecycle change within one poll interval.
+const STATUS_CACHE_MS = 3_000;
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -125,6 +129,9 @@ export class HeadroomProvisioner {
   private resolvedDocker: DockerEngine | null | undefined;
   private operation: HeadroomOperation = { phase: "idle" };
   private pending: Promise<void> | null = null;
+  private statusCache: { value: HeadroomStatus; expiresAt: number; epoch: number } | undefined;
+  private statusInFlight: { promise: Promise<HeadroomStatus>; epoch: number } | undefined;
+  private statusEpoch = 0;
 
   constructor(private readonly options: HeadroomProvisionerOptions) {
     this.env = options.env ?? process.env;
@@ -177,6 +184,15 @@ export class HeadroomProvisioner {
       phase === "pulling" || phase === "creating" || phase === "starting" || phase === "stopping"
         ? { phase, startedAt: this.nowIso(), message }
         : { phase, message, error, startedAt: this.operation.startedAt, finishedAt: this.nowIso() };
+    // Any lifecycle change makes the cached dashboard snapshot wrong, and a
+    // refresh that started before the change must not answer the next read.
+    this.invalidateStatus();
+  }
+
+  private invalidateStatus(): void {
+    this.statusEpoch += 1;
+    this.statusCache = undefined;
+    this.statusInFlight = undefined;
   }
 
   async loadState(): Promise<HeadroomProvisionState | null> {
@@ -366,6 +382,31 @@ export class HeadroomProvisioner {
   }
 
   async status(): Promise<HeadroomStatus> {
+    const now = this.now().getTime();
+    if (this.statusCache && now < this.statusCache.expiresAt) return this.statusCache.value;
+    // While a refresh runs, a poller gets the last snapshot instead of waiting
+    // behind Docker. The very first call has no snapshot and stays authoritative.
+    if (this.statusInFlight) {
+      if (this.statusCache) return this.statusCache.value;
+      return this.statusInFlight.promise;
+    }
+    const epoch = this.statusEpoch;
+    const refresh = this.computeStatus()
+      .then((value) => {
+        if (this.statusEpoch === epoch) {
+          this.statusCache = { value, expiresAt: this.now().getTime() + STATUS_CACHE_MS, epoch };
+        }
+        return value;
+      })
+      .finally(() => {
+        if (this.statusInFlight?.promise === refresh) this.statusInFlight = undefined;
+      });
+    this.statusInFlight = { promise: refresh, epoch };
+    return refresh;
+  }
+
+  /** Unbuffered status: every Docker, state and edge read happens here. */
+  private async computeStatus(): Promise<HeadroomStatus> {
     const settings = this.settings();
     const docker = this.docker();
     const [dockerStatus, state, edge] = await Promise.all([

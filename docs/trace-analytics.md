@@ -21,6 +21,24 @@ Session reports are stored for up to four filter windows. New events mark their 
 
 The worker bounds its query cache and the client shares identical in-flight requests. Dashboard polling runs only for the visible activity view, pauses in hidden browser tabs, prevents overlap, and discards obsolete range responses. Turn details are displayed one page at a time.
 
+## Retention
+
+`entries` and the rollup tables are pruned by a background sweep on the existing
+sync cadence, at most once an hour. `TRACE_ANALYTICS_RETENTION_DAYS` sets the
+horizon (default 90 days; `0`, `off`, `none`, `no`, `false` or `disabled`
+disables it). The horizon is anchored to the newest stored trace rather than to
+the wall clock, so a paused journal or a fixture set is never emptied, and one
+line is logged when a sweep prunes. Deletion runs in bounded batches per table so
+the worker stays responsive, removes the matching `entry_revisions` rows, prunes
+`usage_buckets`, `buckets_by_key` and `buckets` past the horizon, and a sweep that
+hits its batch cap resumes on the next hour. Reports wider than the horizon are
+answered from what remains.
+
+The horizon bounds disk use directly: at one million requests per hour a trace row
+costs roughly 0.7 KB including its indexes, so 90 days is about 1.5 TB. Deployments
+at that volume should lower `TRACE_ANALYTICS_RETENTION_DAYS` to the longest range
+their operators actually open (30 days covers the dashboard presets).
+
 ## Request compression signal
 
 When Headroom request compression is enabled, entries carry an optional

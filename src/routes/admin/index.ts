@@ -113,7 +113,7 @@ import { buildTaskLedger, buildTaskLedgerEntry } from "../../task-ledger.js";
 import { resolveVirtualModels, syncVirtualModelAliases } from "../../virtual-model-registry.js";
 import type { HostUpdateController, HostUpdateStatus } from "../../host/update-controller.js";
 import type { MultivibeCloudService } from "../../multivibe-cloud.js";
-import { fetchCodexQuotaResetForecast } from "../../quota-reset-forecast.js";
+import { fetchCodexQuotaResetForecast, type CodexQuotaResetForecastCache } from "../../quota-reset-forecast.js";
 import type { MultivibeTeamSyncService, TeamSyncManifest } from "../../team-sync.js";
 import type { ManagedTeamEnrollmentService } from "../../managed-team-enrollment.js";
 import type { HostHarnessRuntime } from "../../host/harness-runtime/runtime.js";
@@ -167,6 +167,8 @@ export type AdminRoutesOptions = {
   appVersion?: string;
   liveModelCatalog?: LiveModelCatalogSource;
   modelsDevCatalog?: ModelsDevCatalog;
+  /** Shared with the menu-bar status so both read one cached forecast. */
+  quotaResetForecastCache?: Pick<CodexQuotaResetForecastCache, "get">;
   /** Present only when the operator opted into Cloudflare Access provisioning. */
   cloudflareAccess?: CloudflareAccessProvisioner;
 };
@@ -259,8 +261,7 @@ function parseQueryNumber(v: unknown): number | undefined {
   return undefined;
 }
 
-function redact(account: Account) {
-  const { opencodeHeaders: _opencodeHeaders, opencodeApiKey, ...publicAccount } = account;
+function redact(account: Account) {  const { opencodeHeaders: _opencodeHeaders, opencodeApiKey, ...publicAccount } = account;
   return {
     ...publicAccount,
     opencodeApiKey: opencodeApiKey ? "[redacted]" : undefined,
@@ -294,6 +295,50 @@ function normalizeAliasTargets(value: unknown): string[] {
 const EFFORT_TIERS = ["minimal", "low", "medium", "high", "xhigh"] as const;
 const EFFORT_TARGET_RE = /^(minimal|low|medium|high|xhigh):(.+)$/;
 const MODEL_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]*(\/[a-zA-Z0-9._-]+)*$/;
+
+type CacheKey = string | number;
+
+/**
+ * Memoize a slow read for a short window. The key must change whenever the
+ * answer can change (store revision, Cloud session revision, provider set), so
+ * a cache entry can never be served to another session or across a settings
+ * change. Concurrent callers share one in-flight read, which keeps a burst of
+ * dashboard polls down to a single upstream call.
+ */
+function shortLivedCache<T>(options: {
+  ttlMs: number;
+  key: () => CacheKey;
+  load: () => Promise<T>;
+}): () => Promise<T> {
+  let cached: { value: T; key: CacheKey; expiresAt: number } | undefined;
+  let inFlight: { promise: Promise<T>; key: CacheKey } | undefined;
+  return () => {
+    const key = options.key();
+    if (cached && cached.key === key && Date.now() < cached.expiresAt) {
+      return Promise.resolve(cached.value);
+    }
+    if (inFlight && inFlight.key === key) return inFlight.promise;
+    const pending: { promise: Promise<T>; key: CacheKey } = {
+      key,
+      promise: Promise.resolve(undefined as unknown as T),
+    };
+    pending.promise = options
+      .load()
+      .then((value) => {
+        // A read that started before a revision change must not populate the
+        // cache for the revision that replaced it.
+        if (options.key() === key) {
+          cached = { value, key, expiresAt: Date.now() + options.ttlMs };
+        }
+        return value;
+      })
+      .finally(() => {
+        if (inFlight === pending) inFlight = undefined;
+      });
+    inFlight = pending;
+    return pending.promise;
+  };
+}
 
 function validateAliasTargets(targets: string[]): string | null {
   for (const t of targets) {
@@ -476,6 +521,90 @@ export function createAdminRouter(options: AdminRoutesOptions) {
 
   const router = express.Router();
   router.use(rateLimit(ADMIN_RATE_LIMIT_OPTIONS));
+
+  /** O(1) changes whenever accounts, settings or aliases change. */
+  const storeRevision = (): number => store.getRevision?.() ?? 0;
+  const cloudSessionRevision = (): number => options.multivibeCloud?.sessionRevision ?? 0;
+  const cloudRevision = (): string => `${cloudSessionRevision()}:${storeRevision()}`;
+  /**
+   * Only the fields `getAccessibleModels()` actually reads. Keying on the whole
+   * store revision would invalidate this cache on every usage write.
+   */
+  const cloudAccountKey = (): string => {
+    const account = (store.getCachedAccounts?.() ?? []).find((entry) => entry.multivibeCloud);
+    if (!account) return "none";
+    return [
+      cloudSessionRevision(),
+      account.id,
+      account.enabled === false ? "off" : "on",
+      account.accessToken ? "token" : "no-token",
+      account.expiresAt ?? 0,
+      account.state?.needsTokenRefresh ? "needs-refresh" : "fresh",
+      account.state?.authBlockedUntil ?? 0,
+    ].join("/");
+  };
+
+  const cloud = options.multivibeCloud;
+  // Cloud status costs four upstream calls and may rotate a token on a GET, so
+  // the dashboard polls one cached snapshot per connection generation.
+  const cloudStatus = cloud
+    ? shortLivedCache({ ttlMs: 45_000, key: cloudSessionRevision, load: () => cloud.getStatus() })
+    : undefined;
+  const cloudAccessibleModels = cloud
+    ? shortLivedCache({
+        ttlMs: 45_000,
+        key: cloudAccountKey,
+        load: () => cloud.getAccessibleModels(),
+      })
+    : undefined;
+  const cloudTeamWorkspace = cloud
+    ? shortLivedCache({
+        // The workspace depends on the Cloud connection and the local team flag.
+        ttlMs: 45_000,
+        key: cloudRevision,
+        load: () => cloud.teamWorkspace(),
+      })
+    : undefined;
+
+  // The edge catalog costs one HTTP call and is rebuilt from the same rows for
+  // every dashboard mount; one snapshot per store revision is enough.
+  const edgeCatalog = shortLivedCache<Awaited<ReturnType<typeof discoverModels>>>({
+    ttlMs: 30_000,
+    key: storeRevision,
+    load: () => discoverModels(store, openaiBaseUrl, mistralBaseUrl, zaiBaseUrl),
+  });
+
+  const INVOICE_CACHE_MS = 5 * 60_000;
+  type InvoiceOverview = Awaited<ReturnType<typeof invoiceOverview>>;
+  const invoiceCache = new Map<string, { expiresAt: number; value: InvoiceOverview }>();
+  const invoiceInFlight = new Map<string, Promise<InvoiceOverview>>();
+
+  /**
+   * Invoices change upstream, not locally, so a five-minute snapshot keyed on
+   * the Cloud session and the provider set is safe and keeps the billing tab
+   * off the per-account Cloud fan-out.
+   */
+  const invoicesFor = async (accounts: Account[]): Promise<InvoiceOverview> => {
+    // Provider set plus the Cloud session: a usage write must not drop invoices.
+    const key = `${cloudSessionRevision()}:${accounts
+      .map((account) => `${account.id}/${account.provider}/${account.enabled === false ? "off" : "on"}`)
+      .sort()
+      .join(",")}`;
+    const cached = invoiceCache.get(key);
+    if (cached && Date.now() < cached.expiresAt) return cached.value;
+    const running = invoiceInFlight.get(key);
+    if (running) return running;
+    const promise = invoiceOverview(accounts, options.multivibeCloud).then((value) => {
+      // One entry per provider set; a bounded map never grows with traffic.
+      if (invoiceCache.size >= 8) invoiceCache.clear();
+      invoiceCache.set(key, { value, expiresAt: Date.now() + INVOICE_CACHE_MS });
+      return value;
+    }).finally(() => {
+      invoiceInFlight.delete(key);
+    });
+    invoiceInFlight.set(key, promise);
+    return promise;
+  };
 
   /**
    * Members may only reach their own dashboard surfaces. Everything else
@@ -869,34 +998,43 @@ export function createAdminRouter(options: AdminRoutesOptions) {
   });
 
   router.get("/models/recommendations", async (req, res) => {
-    res.setHeader("cache-control", "no-store");
     const need = req.query.need ?? 'writing';
     if (!modelNeeds.some(item => item.id === need)) return res.status(400).json({ error: 'Unknown model need' });
     try {
       const [models, accounts, cloudAccess] = await Promise.all([
-        discoverModels(store, openaiBaseUrl, mistralBaseUrl, zaiBaseUrl), store.listAccounts(),
-        options.multivibeCloud?.getAccessibleModels(),
+        edgeCatalog(), store.listAccounts(),
+        options.multivibeCloud ? cloudAccessibleModels!() : undefined,
       ]);
       const now = Date.now();
+      // One lookup pass instead of scanning every account for every model.
+      const accountById = new Map(accounts.map(account => [account.id, account]));
+      const routesFor = (model: (typeof models)[number]) =>
+        (model.metadata?.account_ids ?? []).flatMap(accountId => {
+          const account = accountById.get(accountId);
+          if (!account) return [];
+          return [{
+            source: account.multivibeCloud ? 'cloud' as const : account.localRuntime || account.location === 'local' ? 'local' as const : 'provider' as const,
+            label: account.multivibeCloud ? 'MultiVibe Cloud' : account.localRuntime?.adapter ?? account.sdkProvider ?? account.provider ?? 'Service',
+            modelId: model.id, accountId: account.id,
+            ready: account.enabled && !account.state?.needsTokenRefresh && !(Number(account.expiresAt) <= now)
+              && !(Number(account.state?.authBlockedUntil) > now) && !(Number(account.state?.modelBlocks?.[model.id]?.until) > now),
+          }];
+        });
       // Only authoritative model/account associations grant access. No credentials
       // or complete account objects are included in the response.
       const catalog: GuidanceEntry[] = models.filter(model => !model.metadata?.is_alias && !model.metadata?.is_virtual).map(model => ({
         id: model.id, name: model.id,
-        routes: accounts.filter(account => model.metadata?.account_ids?.includes(account.id)).map(account => ({
-          source: account.multivibeCloud ? 'cloud' as const : account.localRuntime || account.location === 'local' ? 'local' as const : 'provider' as const,
-          label: account.multivibeCloud ? 'MultiVibe Cloud' : account.localRuntime?.adapter ?? account.sdkProvider ?? account.provider ?? 'Service',
-          modelId: model.id, accountId: account.id,
-          ready: account.enabled && !account.state?.needsTokenRefresh && !(Number(account.expiresAt) <= now)
-            && !(Number(account.state?.authBlockedUntil) > now) && !(Number(account.state?.modelBlocks?.[model.id]?.until) > now),
-        })),
+        routes: routesFor(model),
       }));
       const choices = relevantChoices(verifiedCloudCatalog(catalog, cloudAccess, cloudAccess?.status === 'available'), need as ModelNeed);
+      res.setHeader("cache-control", "private, max-age=30");
       return res.json({ version: GUIDANCE_VERSION, need, choices, recommended: recommendedChoices(choices), cloudAccess });
     } catch { return res.status(503).json({ error: 'Recommendations could not be verified' }); }
   });
 
   router.get("/modules/models", async (_req, res) => {
-    res.json({ models: withVirtualModels(await discoverModels(store, openaiBaseUrl, mistralBaseUrl, zaiBaseUrl), MULTIVIBE_CONTROL_PLANE ? undefined : moduleManager) });
+    res.setHeader("cache-control", "private, max-age=30");
+    res.json({ models: withVirtualModels(await edgeCatalog(), MULTIVIBE_CONTROL_PLANE ? undefined : moduleManager) });
   });
 
   router.get("/modules", (_req, res) => {
@@ -976,7 +1114,7 @@ export function createAdminRouter(options: AdminRoutesOptions) {
 
 
   const catalogModelIds = async (): Promise<Set<string>> =>
-    new Set((await discoverModels(store, openaiBaseUrl, mistralBaseUrl, zaiBaseUrl)).map((model) => model.id));
+    new Set((await edgeCatalog()).map((model) => model.id));
 
   const codingEconomyModule = () =>
     moduleManager?.list().find((entry) => entry.id === CODING_ECONOMY_PLUGIN);
@@ -1007,7 +1145,9 @@ export function createAdminRouter(options: AdminRoutesOptions) {
   };
 
   router.get("/coding-economy", async (_req, res) => {
-    res.setHeader("cache-control", "no-store");
+    // Module settings and the managed aliases move slowly; the dashboard
+    // refetches right after a sync, so a 30 s window is safe.
+    res.setHeader("cache-control", "private, max-age=30");
     if (!moduleManager) return res.status(503).json({ error: "Module manager is unavailable" });
     try {
       const catalog = await catalogModelIds();
@@ -1139,17 +1279,42 @@ export function createAdminRouter(options: AdminRoutesOptions) {
       : current;
   };
 
-  let staleUsageRefresh: Promise<Account[]> | undefined;
+  // Each dashboard polls this every 50-60 s and the fan-out is one provider
+  // round-trip (plus a token refresh and a store write) per stale account.
+  const STALE_USAGE_REFRESH_TTL_MS = 30_000;
+  const staleUsageRefreshedAt = new Map<string, number>();
+  const staleUsageInFlight = new Map<string, Promise<Account[]>>();
+  const accountsForOwner = (onlyOwnerId?: string): Account[] => {
+    const current = store.getCachedAccounts();
+    return onlyOwnerId
+      ? current.filter((account) => account.ownerId === onlyOwnerId)
+      : current;
+  };
+
   const refreshStaleAccountsUsage = (onlyOwnerId?: string): Promise<Account[]> => {
-    // A member-scoped refresh must never reuse the admin-wide in-flight result.
-    if (onlyOwnerId) return refreshAccountsUsage(false, onlyOwnerId);
-    if (staleUsageRefresh) return staleUsageRefresh;
-    const refresh = refreshAccountsUsage(false);
-    staleUsageRefresh = refresh;
-    void refresh.finally(() => {
-      if (staleUsageRefresh === refresh) staleUsageRefresh = undefined;
-    }).catch(() => undefined);
-    return refresh;
+    // The admin-wide refresh and each member refresh get their own budget: a
+    // member never receives another member's accounts, and a member poll never
+    // cancels or waits on the admin-wide fan-out.
+    const key = onlyOwnerId ?? "*";
+    const last = staleUsageRefreshedAt.get(key);
+    const running = staleUsageInFlight.get(key);
+    if (running || (last !== undefined && Date.now() - last < STALE_USAGE_REFRESH_TTL_MS)) {
+      // Answer from the store instead of waiting on, or duplicating, a refresh.
+      return Promise.resolve(accountsForOwner(onlyOwnerId));
+    }
+    const entry: { promise: Promise<Account[]> } = {
+      promise: Promise.resolve([] as Account[]),
+    };
+    entry.promise = refreshAccountsUsage(false, onlyOwnerId)
+      .then((accounts) => {
+        staleUsageRefreshedAt.set(key, Date.now());
+        return accounts;
+      })
+      .finally(() => {
+        if (staleUsageInFlight.get(key) === entry.promise) staleUsageInFlight.delete(key);
+      });
+    staleUsageInFlight.set(key, entry.promise);
+    return entry.promise;
   };
 
   router.get("/proxy-api-keys", async (req, res) => {
@@ -1466,6 +1631,8 @@ export function createAdminRouter(options: AdminRoutesOptions) {
   });
 
   router.get("/config", (_req, res) => {
+    // Deployment facts only: they change when the operator restarts the server.
+    res.setHeader("cache-control", "private, max-age=60");
     res.json({
       ok: true,
       hostApplication: Boolean(options.hostApplication),
@@ -1521,6 +1688,8 @@ export function createAdminRouter(options: AdminRoutesOptions) {
     if (options.modelsDevCatalog) {
       try { await options.modelsDevCatalog.ensure(); } catch { /* bundled snapshot stays authoritative */ }
     }
+    // Provider metadata changes with the bundled catalog, not per request.
+    res.setHeader("cache-control", "private, max-age=300");
     res.json(sdkProviderCatalog(options.modelsDevCatalog));
   });
 
@@ -1569,13 +1738,19 @@ export function createAdminRouter(options: AdminRoutesOptions) {
   router.get("/invoices", async (_req, res) => {
     res.setHeader("Cache-Control", "no-store");
     // A local admin session alone must not expose a Team's financial documents to members.
-    const settings = await store.getSettings();
-    const context = options.multivibeCloud ? await options.multivibeCloud.teamWorkspace() :
-      { state: settings.multivibeTeam?.enabled ? "team" : "personal", role: null };
+    const [settings, workspace, accounts] = await Promise.all([
+      store.getSettings(),
+      options.multivibeCloud
+        ? (cloudTeamWorkspace ? cloudTeamWorkspace() : options.multivibeCloud.teamWorkspace())
+        : undefined,
+      store.listAccounts(),
+    ]);
+    const context = workspace ??
+      { state: settings.multivibeTeam?.enabled ? "team" as const : "personal" as const, role: null };
     if (context.state !== "personal" && !(context.state === "team" && ["owner", "admin", "billing"].includes(context.role ?? ""))) {
       return res.status(403).json({ error: "Billing access is unavailable for this workspace." });
     }
-    return res.json(await invoiceOverview(await store.listAccounts(), options.multivibeCloud));
+    return res.json(await invoicesFor(accounts));
   });
 
   router.get("/accounts", async (req, res) => {
@@ -1594,7 +1769,7 @@ export function createAdminRouter(options: AdminRoutesOptions) {
       const settings = await store.getSettings();
       return res.json({ state: settings.multivibeTeam?.enabled ? "team" : "personal", role: null });
     }
-    return res.json(await options.multivibeCloud.teamWorkspace());
+    return res.json(await (cloudTeamWorkspace ? cloudTeamWorkspace() : options.multivibeCloud.teamWorkspace()));
   });
   router.get("/team", async (_req,res)=>{
     if(!options.teamSync)return res.status(503).json({error:"Multivibe Team Sync is unavailable"});
@@ -1629,7 +1804,12 @@ export function createAdminRouter(options: AdminRoutesOptions) {
   router.get("/quota-reset-forecast", async (_req, res) => {
     res.setHeader("cache-control", "no-store");
     try {
-      return res.json({ forecast: await fetchCodexQuotaResetForecast() });
+      // The third-party forecast is cached for five minutes server-side; the
+      // dashboard mount must not reach the upstream on every poll.
+      const forecast = options.quotaResetForecastCache
+        ? await options.quotaResetForecastCache.get()
+        : await fetchCodexQuotaResetForecast();
+      return res.json({ forecast });
     } catch {
       return res.status(503).json({ error: "quota_reset_forecast_unavailable" });
     }
@@ -1794,7 +1974,7 @@ export function createAdminRouter(options: AdminRoutesOptions) {
   router.get("/cloud/accessible-models", async (_req, res) => {
     res.setHeader("cache-control", "no-store");
     if (!options.multivibeCloud) return res.status(503).json({ error: "MultiVibe Cloud is unavailable" });
-    try { return res.json(await options.multivibeCloud.getAccessibleModels()); }
+    try { return res.json(await (cloudAccessibleModels ? cloudAccessibleModels() : options.multivibeCloud.getAccessibleModels())); }
     catch { return res.status(502).json({ error: "Cloud access could not be checked" }); }
   });
 
@@ -1810,7 +1990,9 @@ export function createAdminRouter(options: AdminRoutesOptions) {
     if (!options.multivibeCloud) {
       return res.json({ status: "unavailable", topupUrl: "https://app.multivibe.cloud/billing" });
     }
-    return res.json(await options.multivibeCloud.getStatus());
+    // Four Cloud calls, a possible token rotation and API-key provisioning sit
+    // behind this GET; serve one snapshot per connection generation.
+    return res.json(await (cloudStatus ? cloudStatus() : options.multivibeCloud.getStatus()));
   });
 
   router.post("/cloud/disconnect", async (_req, res) => {

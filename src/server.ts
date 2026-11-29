@@ -677,6 +677,7 @@ const adminRouter = createAdminRouter({
   appVersion,
   liveModelCatalog,
   modelsDevCatalog,
+  quotaResetForecastCache,
   cloudflareAccess,
   storagePaths: {
     accountsPath: STORE_PATH,

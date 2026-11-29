@@ -92,6 +92,8 @@ export function audioRoutes({ moduleManager, store, env = process.env, request =
   router.get("/", (_req, res) => {
     if (!moduleManager) return res.status(503).json({ error: "Module manager is unavailable" });
     try {
+      // Catalog and settings only; a settings edit refetches this route.
+      res.setHeader("cache-control", "private, max-age=30");
       return res.json(payload(moduleManager));
     } catch (error) {
       return res.status(503).json({ error: error instanceof Error ? error.message : String(error) });
