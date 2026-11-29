@@ -59,7 +59,7 @@ use std::{
     io::{Cursor, Read, Write},
     path::PathBuf,
     sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering},
-    sync::{Arc, Mutex as StdMutex},
+    sync::{Arc, Mutex as StdMutex, Weak},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::{Notify, Semaphore, broadcast};
@@ -828,7 +828,7 @@ pub struct AccountStore {
 #[derive(Clone)]
 struct CachedStore {
     modified: Option<SystemTime>,
-    data: StoreFile,
+    data: Arc<StoreFile>,
 }
 
 /// Advisory cross-process lock on the account store.
@@ -909,6 +909,10 @@ impl AccountStore {
     }
 
     pub async fn snapshot(&self) -> Result<StoreFile, String> {
+        Ok((*self.snapshot_shared().await?).clone())
+    }
+
+    pub async fn snapshot_shared(&self) -> Result<Arc<StoreFile>, String> {
         let modified = fs::metadata(self.path.as_ref())
             .await
             .ok()
@@ -922,8 +926,8 @@ impl AccountStore {
         let raw = fs::read(self.path.as_ref())
             .await
             .map_err(|error| format!("failed to read account store: {error}"))?;
-        let data = serde_json::from_slice::<StoreFile>(&raw)
-            .map_err(|error| format!("failed to parse account store: {error}"))?;
+        let data = Arc::new(serde_json::from_slice::<StoreFile>(&raw)
+            .map_err(|error| format!("failed to parse account store: {error}"))?);
         *self.cache.write().await = Some(CachedStore {
             modified,
             data: data.clone(),
@@ -950,7 +954,7 @@ impl AccountStore {
             .and_then(|meta| meta.modified().ok());
         *self.cache.write().await = Some(CachedStore {
             modified,
-            data: data.clone(),
+            data: Arc::new(data.clone()),
         });
         Ok(data)
     }
@@ -1019,7 +1023,7 @@ impl AccountStore {
             .await
             .ok()
             .and_then(|meta| meta.modified().ok());
-        *self.cache.write().await = Some(CachedStore { modified, data });
+        *self.cache.write().await = Some(CachedStore { modified, data: Arc::new(data) });
         Ok(())
     }
 
@@ -1056,7 +1060,7 @@ impl AccountStore {
             .await
             .ok()
             .and_then(|meta| meta.modified().ok());
-        *self.cache.write().await = Some(CachedStore { modified, data });
+        *self.cache.write().await = Some(CachedStore { modified, data: Arc::new(data) });
         Ok(())
     }
 }
@@ -5948,6 +5952,12 @@ struct ModelCatalogCache {
     /// Digest of the last successfully written snapshot, so an unchanged
     /// catalog is not rewritten on every refresh window.
     persisted_digest: Option<String>,
+    /// Memoized fully-built exposed catalog for the current signature.
+    exposed: Option<Arc<Vec<Value>>>,
+    /// Store generation this signature belongs to. The weak handle proves the
+    /// pointer still identifies the same allocation, so a memo hit can never
+    /// return a signature computed from a different store document.
+    memo_signature: Option<(Weak<StoreFile>, String)>,
 }
 
 /// Version of the on-disk remote-model catalog. Bump when the shape changes.
@@ -8586,7 +8596,7 @@ async fn proxy_inference(
     let client_request_id = header_value(headers, "x-multivibe-trace-parent")
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| Uuid::new_v4().to_string());
-    let store = state.store.snapshot().await.map_err(|error| {
+    let store = state.store.snapshot_shared().await.map_err(|error| {
         error_response(StatusCode::SERVICE_UNAVAILABLE, error, "store_unavailable")
     })?;
     let requested_model = value_string(body.get("model")).unwrap_or_default();
@@ -8598,14 +8608,14 @@ async fn proxy_inference(
         .first()
         .map(String::as_str)
         .unwrap_or("unknown");
-    let catalog = exposed_models(state, &store, false).await;
+    let catalog = exposed_models_shared(state, &store, false).await;
     let embeddings_route = path.ends_with("/embeddings");
     let image_route = images::is_image_path(path);
     let decisions_route = path.ends_with("/decisions");
     let routing_model = if embeddings_route || image_route || decisions_route {
         routing_model
     } else {
-        image_aware_routing_model(&store, &catalog, body, &routing_model)
+        image_aware_routing_model(&store, catalog.as_slice(), body, &routing_model)
     };
     // Report the operator's billed cost for any request whose model has a
     // configured rate; catalog prices remain a client-side estimate otherwise.
@@ -8642,9 +8652,10 @@ async fn proxy_inference(
         }
     }
     let mut routes = if routing_model.eq_ignore_ascii_case(VOICE_MODEL) {
-        match voice_route_model(&store, body, &catalog, &routing_model) {
+        match voice_route_model(&store, body, catalog.as_slice(), &routing_model) {
             Some(chosen) => {
-                let mut routes = routes_for_model(&store, &chosen, default_model, &catalog);
+                let mut routes =
+                    routes_for_model(&store, &chosen, default_model, catalog.as_slice());
                 for route in routes.iter_mut() {
                     route.requested_model = routing_model.clone();
                 }
@@ -8659,7 +8670,7 @@ async fn proxy_inference(
             }
         }
     } else {
-        routes_for_model_as(&store, &routing_model, default_model, &catalog, user_id)
+        routes_for_model_as(&store, &routing_model, default_model, catalog.as_slice(), user_id)
     };
     // Embedding failover must preserve the indexed vector space.
     if embeddings_route && let Some(first) = routes.first() {
@@ -13558,7 +13569,7 @@ fn add_decision_headers(reply: &mut BufferedReply, priority: Option<&str>, model
 async fn inference_handler(State(state): State<EdgeState>, req: Request<Body>) -> Response {
     let path = req.uri().path().to_owned();
     let request_headers = req.headers().clone();
-    let store = match state.store.snapshot().await {
+    let store = match state.store.snapshot_shared().await {
         Ok(store) => store,
         Err(error) => {
             return error_response(StatusCode::SERVICE_UNAVAILABLE, error, "store_unavailable");
@@ -14344,38 +14355,130 @@ fn static_exposed_models(store: &StoreFile, config: &EdgeConfig) -> Vec<Value> {
     models
 }
 
+/// Deterministic digest of everything the exposed catalog derives from the
+/// store. It is computed on the hot path to decide whether a memo is current,
+/// so it hashes fields incrementally instead of building a `serde_json` tree
+/// and formatting 64 separate hex `String`s per call.
 fn catalog_signature(store: &StoreFile, config: &EdgeConfig) -> String {
-    let account_configuration = store
-        .accounts
-        .iter()
-        .map(|account| {
-            json!({
-                "id": account.id,
-                "provider": account.provider,
-                "sdk_provider": account.sdk_provider,
-                "sdk_models": account.sdk_models,
-                "team_policy": account.multivibe_team,
-                "upstream_mode": account.upstream_mode,
-                "compatibility_mode": account.compatibility_mode,
-                "base_url": account.base_url,
-                "enabled": account.enabled,
-                "location": account.location,
-                "chatgpt_account_id": account.chatgpt_account_id,
-                "access_token": secret_signature(Some(&account.access_token)),
-                "opencode_api_key": secret_signature(account.opencode_api_key.as_deref()),
-                "opencode_headers": account.opencode_headers,
-                "opencode_org_id": account.opencode_org_id,
-                "local_runtime": account.local_runtime,
-            })
-        })
-        .collect::<Vec<_>>();
-    let value = json!({
-        "proxy_models": config.proxy_models,
-        "accounts": account_configuration,
-        "model_aliases": store.model_aliases,
-    });
-    let digest = Sha256::digest(serde_json::to_vec(&value).unwrap_or_default());
-    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+    fn field(hasher: &mut Sha256, name: &str, value: Option<&str>) {
+        hasher.update([0x1f]);
+        hasher.update(name.as_bytes());
+        hasher.update([0x1e]);
+        match value {
+            Some(value) => {
+                hasher.update(value.len().to_le_bytes());
+                hasher.update(value.as_bytes());
+            }
+            None => hasher.update([0xff]),
+        }
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"multivibe-catalog-v2");
+    for model in &config.proxy_models {
+        field(&mut hasher, "proxy_model", Some(model));
+    }
+    for account in &store.accounts {
+        field(&mut hasher, "id", Some(&account.id));
+        field(&mut hasher, "provider", account.provider.as_deref());
+        field(&mut hasher, "sdk_provider", account.sdk_provider.as_deref());
+        for model in account.sdk_models.iter().flatten() {
+            field(&mut hasher, "sdk_model", Some(model));
+        }
+        for model in account
+            .multivibe_team
+            .as_ref()
+            .map(|team| team.models.as_slice())
+            .unwrap_or_default()
+        {
+            field(&mut hasher, "team_model", Some(model));
+        }
+        field(&mut hasher, "upstream_mode", account.upstream_mode.as_deref());
+        field(
+            &mut hasher,
+            "compatibility_mode",
+            account.compatibility_mode.as_deref(),
+        );
+        field(&mut hasher, "base_url", account.base_url.as_deref());
+        field(&mut hasher, "enabled", Some(if account.enabled { "1" } else { "0" }));
+        field(&mut hasher, "location", account.location.as_deref());
+        field(
+            &mut hasher,
+            "chatgpt_account_id",
+            account.chatgpt_account_id.as_deref(),
+        );
+        // Secrets are hashed so an unchanged credential never forces a refresh
+        // while a rotation still invalidates the memo.
+        field(
+            &mut hasher,
+            "access_token",
+            secret_signature(Some(&account.access_token)).as_deref(),
+        );
+        field(
+            &mut hasher,
+            "opencode_api_key",
+            secret_signature(account.opencode_api_key.as_deref()).as_deref(),
+        );
+        // Header maps iterate in hash order; sort so a re-parsed store with a
+        // new RandomState cannot produce a different signature.
+        let mut headers = account.opencode_headers.iter().collect::<Vec<_>>();
+        headers.sort_by(|left, right| left.0.cmp(right.0));
+        for (key, value) in headers {
+            field(&mut hasher, "opencode_header_name", Some(key));
+            field(&mut hasher, "opencode_header_value", Some(value));
+        }
+        field(&mut hasher, "opencode_org_id", account.opencode_org_id.as_deref());
+        if let Some(runtime) = account.local_runtime.as_ref() {
+            field(&mut hasher, "local_source", runtime.source.as_deref());
+            field(&mut hasher, "local_adapter", runtime.adapter.as_deref());
+            field(&mut hasher, "local_endpoint", runtime.endpoint.as_deref());
+            field(
+                &mut hasher,
+                "local_authentication",
+                runtime.authentication.as_deref(),
+            );
+            for model in &runtime.confirmed_model_ids {
+                field(&mut hasher, "local_model", Some(model));
+            }
+        }
+    }
+    for alias in &store.model_aliases {
+        match serde_json::to_vec(alias) {
+            Ok(raw) => {
+                hasher.update([0x1f]);
+                hasher.update(b"alias");
+                hasher.update(raw.len().to_le_bytes());
+                hasher.update(&raw);
+            }
+            Err(_) => hasher.update([0xfe]),
+        }
+    }
+    field(
+        &mut hasher,
+        "voice_local_model",
+        store.settings.voice_local_model.as_deref(),
+    );
+    field(
+        &mut hasher,
+        "voice_advanced_model",
+        store.settings.voice_advanced_model.as_deref(),
+    );
+    field(
+        &mut hasher,
+        "image_request_model_override",
+        store.settings.image_request_model_override.as_deref(),
+    );
+    hex_encode(&hasher.finalize())
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(DIGITS[(byte >> 4) as usize] as char);
+        out.push(DIGITS[(byte & 0x0f) as usize] as char);
+    }
+    out
 }
 
 fn account_model_source_signature(account: &Account, config: &EdgeConfig) -> String {
@@ -14920,7 +15023,57 @@ async fn refresh_model_catalog(
 /// and never sees an empty provider list after a restart. Only when an active
 /// remote account has no usable cached list at all does the caller wait for a
 /// discovery round, which is the first-run behavior.
+async fn exposed_models_shared(
+    state: &EdgeState,
+    store: &Arc<StoreFile>,
+    force: bool,
+) -> Arc<Vec<Value>> {
+    // Hashing every account on every request costs more than the catalog memo
+    // saves. The signature only changes with the store document, so it is
+    // computed once per snapshot generation and reused until the store reloads.
+    let signature = {
+        let cached = {
+            let cache = state.model_catalog.lock().await;
+            match cache.memo_signature.as_ref() {
+                Some((weak, signature))
+                    if weak.upgrade().is_some_and(|current| Arc::ptr_eq(&current, store)) =>
+                {
+                    Some(signature.clone())
+                }
+                _ => None,
+            }
+        };
+        match cached {
+            Some(signature) => signature,
+            None => {
+                let signature = catalog_signature(store.as_ref(), &state.config);
+                state.model_catalog.lock().await.memo_signature =
+                    Some((Arc::downgrade(store), signature.clone()));
+                signature
+            }
+        }
+    };
+    if !force {
+        let cache = state.model_catalog.lock().await;
+        if cache.signature == signature
+            && let Some(exposed) = cache.exposed.clone()
+        {
+            return exposed;
+        }
+    }
+    let models = Arc::new(exposed_models_build(state, store.as_ref(), force).await);
+    let mut cache = state.model_catalog.lock().await;
+    if cache.signature == signature {
+        cache.exposed = Some(models.clone());
+    }
+    models
+}
+
 async fn exposed_models(state: &EdgeState, store: &StoreFile, force: bool) -> Vec<Value> {
+    exposed_models_build(state, store, force).await
+}
+
+async fn exposed_models_build(state: &EdgeState, store: &StoreFile, force: bool) -> Vec<Value> {
     let now = now_ms();
     let signature = catalog_signature(store, &state.config);
     let accounts = active_model_accounts(store);
@@ -15142,7 +15295,7 @@ async fn list_models_handler(
 ) -> Response {
     let headers = req.headers().clone();
     let path = req.uri().path();
-    let store = match state.store.snapshot().await {
+    let store = match state.store.snapshot_shared().await {
         Ok(store) => store,
         Err(error) => {
             return error_response(StatusCode::SERVICE_UNAVAILABLE, error, "store_unavailable");
@@ -15159,27 +15312,31 @@ async fn list_models_handler(
             Err(response) => return response,
         }
     };
-    let models = exposed_models(&state, &store, query.refresh.unwrap_or(false)).await;
+    let models = exposed_models_shared(&state, &store, query.refresh.unwrap_or(false)).await;
+    // The catalog is shared and memoized, so filter by reference and clone only
+    // the entries this client actually receives.
     let models: Vec<Value> = match user_id.as_deref() {
         Some(user_id) => models
-            .into_iter()
+            .iter()
             .filter(|model| {
                 model
                     .get("id")
                     .and_then(Value::as_str)
                     .is_some_and(|id| user_can_see_model(&store, user_id, id))
             })
+            .cloned()
             .collect(),
         // A host key has no member identity: member-owned policies are not
         // models for the host, only for their owner.
         None => models
-            .into_iter()
+            .iter()
             .filter(|model| {
                 model
                     .get("id")
                     .and_then(Value::as_str)
                     .is_some_and(|id| !member_owned_alias(&store, id))
             })
+            .cloned()
             .collect(),
     };
     if is_claude_code_request(&headers) {
@@ -15196,7 +15353,7 @@ async fn get_model_handler(
     req: Request<Body>,
 ) -> Response {
     let headers = req.headers().clone();
-    let store = match state.store.snapshot().await {
+    let store = match state.store.snapshot_shared().await {
         Ok(store) => store,
         Err(error) => {
             return error_response(StatusCode::SERVICE_UNAVAILABLE, error, "store_unavailable");
@@ -15206,8 +15363,8 @@ async fn get_model_handler(
         Ok(auth) => auth.user_id,
         Err(response) => return response,
     };
-    let models = exposed_models(&state, &store, false).await;
-    let model = models.into_iter().find(|model| {
+    let models = exposed_models_shared(&state, &store, false).await;
+    let model = models.iter().find(|model| {
         model
             .get("id")
             .and_then(Value::as_str)
@@ -15240,7 +15397,7 @@ async fn get_model_handler(
 
 async fn ollama_tags_handler(State(state): State<EdgeState>, req: Request<Body>) -> Response {
     let headers = req.headers().clone();
-    let store = match state.store.snapshot().await {
+    let store = match state.store.snapshot_shared().await {
         Ok(store) => store,
         Err(error) => {
             return error_response(StatusCode::SERVICE_UNAVAILABLE, error, "store_unavailable");
@@ -15249,9 +15406,9 @@ async fn ollama_tags_handler(State(state): State<EdgeState>, req: Request<Body>)
     if let Err(response) = authorize(&headers, req.uri().path(), &store, &state.config) {
         return response;
     }
-    let models = exposed_models(&state, &store, false)
+    let models = exposed_models_shared(&state, &store, false)
         .await
-        .into_iter()
+        .iter()
         .filter_map(|model| {
             let id = model.get("id")?.as_str()?.to_owned();
             let provider = model
