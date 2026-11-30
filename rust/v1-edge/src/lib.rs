@@ -8838,6 +8838,30 @@ fn filter_unsupported_tools(payload: &mut Value, provider: &str) {
     }
 }
 
+/// OpenAI GPT models reject the `minimal` reasoning tier: the current GPT
+/// families advertise `none`, `low`, `medium`, `high`, `xhigh` and `max` only.
+/// Raise the request to `low`, the closest tier they accept.
+fn clamp_reasoning_effort_for_model(payload: &mut Map<String, Value>, model: &str) {
+    let id = model.rsplit('/').next().unwrap_or(model);
+    if !id.to_ascii_lowercase().starts_with("gpt-") {
+        return;
+    }
+    if let Some(effort) = payload.get_mut("reasoning_effort") {
+        if effort.as_str() == Some("minimal") {
+            *effort = Value::String("low".to_owned());
+        }
+    }
+    if let Some(effort) = payload
+        .get_mut("reasoning")
+        .and_then(Value::as_object_mut)
+        .and_then(|reasoning| reasoning.get_mut("effort"))
+    {
+        if effort.as_str() == Some("minimal") {
+            *effort = Value::String("low".to_owned());
+        }
+    }
+}
+
 fn prepared_payload(
     body: Value,
     path: &str,
@@ -8917,6 +8941,7 @@ fn prepared_payload(
     }
     if let Some(object) = payload.as_object_mut() {
         object.insert("model".to_owned(), Value::String(route.model.clone()));
+        clamp_reasoning_effort_for_model(object, &route.model);
     }
     // ChatGPT's Codex Responses transport accepts developer instructions,
     // but rejects the public Responses API's system message role.
@@ -24762,6 +24787,45 @@ data: {"object":"chat.completion.chunk","choices":[],"usage":{"prompt_tokens":12
         let value = prepared_payload(json!({"input":"hello","reasoning":{"effort":"none"}}), "/v1/responses", &provider, &route, None, true, false, &EdgeConfig::default());
         assert_eq!(value["reasoning_effort"], "none");
         assert_eq!(value["stream_options"]["include_usage"], true);
+    }
+
+    #[test]
+    fn gpt_models_never_receive_the_unsupported_minimal_effort() {
+        let provider = account("openai");
+        for (path, body) in [
+            (
+                "/v1/responses",
+                json!({"model":"gpt-6.1-terra","input":"hello","reasoning":{"effort":"minimal"}}),
+            ),
+            (
+                "/v1/chat/completions",
+                json!({"model":"gpt-6.1-terra","messages":[{"role":"user","content":"hello"}],"reasoning_effort":"minimal"}),
+            ),
+            (
+                "/v1/responses",
+                json!({"model":"litellm/gpt-5.6-terra","input":"hello","reasoning":{"effort":"minimal"}}),
+            ),
+        ] {
+            let model = body["model"].as_str().unwrap_or_default().to_owned();
+            let route = RouteCandidate {requested_model:model.clone(), model:model.clone(), provider:Some("openai".into()), account_ids:vec!["openai".into()]};
+            let result = prepared_payload(body, path, &provider, &route, None, true, false, &EdgeConfig::default());
+            let effort = result
+                .get("reasoning_effort")
+                .or_else(|| result.get("reasoning").and_then(|reasoning| reasoning.get("effort")));
+            assert_eq!(effort.and_then(Value::as_str), Some("low"), "{path} {model}");
+        }
+    }
+
+    #[test]
+    fn non_gpt_models_keep_the_requested_minimal_effort() {
+        let mut provider = account("spark");
+        provider.provider = Some("openai-compatible".into());
+        let route = RouteCandidate {requested_model:"deepseek-v4.1-flash".into(), model:"deepseek-v4.1-flash".into(), provider:Some("openai-compatible".into()), account_ids:vec!["spark".into()]};
+        let result = prepared_payload(json!({"model":"deepseek-v4.1-flash","input":"hello","reasoning":{"effort":"minimal"}}), "/v1/responses", &provider, &route, None, true, false, &EdgeConfig::default());
+        assert_eq!(
+            result.get("reasoning_effort").or_else(|| result.get("reasoning").and_then(|reasoning| reasoning.get("effort"))).and_then(Value::as_str),
+            Some("minimal")
+        );
     }
 
     #[test]

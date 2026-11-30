@@ -158,3 +158,18 @@ test("compatible cache measurements distinguish absent, invalid and explicit zer
     assert.equal(result.usage.inputTokens.total, 10);
   }
 });
+
+test("compatible chat never sends the unsupported minimal effort to GPT models", async () => {
+  const sent: string[] = [];
+  for (const [modelId, reasoning] of [["gpt-6.1-terra", "minimal"], ["deepseek-chat", "minimal"]] as const) {
+    const model = createOpenAICompatibleModel({
+      provider: "fixture", modelId, baseURL: "https://fixture.invalid/v1", apiKey: "fixture",
+      fetch: async (_input, init) => {
+        sent.push(JSON.parse(String(init?.body)).reasoning_effort);
+        return Response.json({ choices: [{ message: { content: "ok" }, finish_reason: "stop" }] });
+      },
+    });
+    await model.doGenerate({ prompt: [{ role: "user", content: [{ type: "text", text: "Hi" }] }], reasoning });
+  }
+  assert.deepEqual(sent, ["low", "minimal"]);
+});

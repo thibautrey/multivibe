@@ -12,6 +12,7 @@ import {
   type SdkUsage,
 } from "../model.js";
 import { optionalUsageToken, parseToolInput, sseData, throwResponseError } from "../transport-utils.js";
+import { clampReasoningEffort } from "../../responses/helpers.js";
 
 export type OpenAICompatibleConfig = {
   provider: string;
@@ -122,7 +123,9 @@ function requestBody(config: OpenAICompatibleConfig, options: SdkCallOptions, st
   if (options.presencePenalty !== undefined) body.presence_penalty = options.presencePenalty;
   if (options.seed !== undefined) body.seed = options.seed;
   if (options.stopSequences !== undefined) body.stop = options.stopSequences;
-  if (options.reasoning !== undefined && options.reasoning !== "provider-default") body.reasoning_effort = options.reasoning;
+  if (options.reasoning !== undefined && options.reasoning !== "provider-default") {
+    body.reasoning_effort = clampReasoningEffort(config.modelId, options.reasoning);
+  }
   if (options.tools?.length) {
     body.tools = options.tools.map((tool) => ({
       type: "function",
