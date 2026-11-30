@@ -13,8 +13,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let model_catalog_monitor = state.start_model_catalog_monitor();
     let job_runner = state.start_job_runner();
     // Measured capacity: the declared `maxConcurrent` is verified against each
-    // runtime's metrics endpoint rather than trusted forever.
-    let capacity_probe = state.start_capacity_probe()?;
+    // runtime's metrics endpoint rather than trusted forever. The probe runs
+    // for the process lifetime; dropping its handle leaves the task running.
+    state.start_capacity_probe()?;
     let shutdown_state = state.clone();
     let router: Router = build_router(state.clone());
     let listener = TcpListener::bind(&bind_address).await?;

@@ -26,6 +26,8 @@ use http::{HeaderName, HeaderValue};
 use reqwest::redirect::Policy;
 use serde_json::{Map, Value, json};
 
+use bytes::Bytes;
+
 const DEFAULT_TIMEOUT_MS: u64 = 3_000;
 const DEFAULT_MIN_BYTES: usize = 4 * 1024;
 const MAX_RESPONSE_BYTES: usize = 128 * 1024 * 1024;
@@ -454,9 +456,15 @@ impl Client {
     /// half.  The returned body is only safe to forward when it kept the same
     /// wire shape and model; otherwise the caller gets `Skipped`/`Failed` and
     /// must keep its original payload.
+    ///
+    /// `serialized_body` is the caller's own encoding of `body` (the bytes it
+    /// will send upstream).  Reusing them means a skipped request never pays a
+    /// clone or a second serialisation, and `min_bytes` is decided before any
+    /// work is done.
     pub async fn compress(
         &self,
         body: &Value,
+        serialized_body: &Bytes,
         session_id: Option<&str>,
         confidential: bool,
         anthropic_beta: Option<&str>,
@@ -523,10 +531,6 @@ impl Client {
             return skip("circuit_open");
         }
 
-        let mut request = body.clone();
-        let Some(object) = request.as_object_mut() else {
-            return skip("unsupported_shape");
-        };
         let mut compression_config = Map::new();
         compression_config.insert(
             "session_id".to_owned(),
@@ -535,7 +539,6 @@ impl Client {
         if let Some(mode) = self.config.mode.as_deref() {
             compression_config.insert("mode".to_owned(), Value::String(mode.to_owned()));
         }
-        object.insert("config".to_owned(), Value::Object(compression_config));
         let mut gateway = json!({
             "can_redrive": false,
             "can_relay_response": false,
@@ -549,11 +552,13 @@ impl Client {
             let beta = beta.chars().take(4_096).collect::<String>();
             gateway["request_headers"] = json!({"anthropic-beta": beta});
         }
-        object.insert("gateway".to_owned(), gateway);
-
-        let request_bytes = match serde_json::to_vec(&request) {
-            Ok(value) => value,
-            Err(_) => return skip("serialization_failed"),
+        // The two control keys are spliced into the bytes the caller already
+        // encoded, which is cheaper than cloning the tree and encoding it
+        // again, and yields the same document the old clone-and-insert built.
+        let Some(request_bytes) =
+            splice_control_keys(serialized_body, &compression_config, &gateway)
+        else {
+            return skip("serialization_failed");
         };
         if request_bytes.len() < self.config.min_bytes {
             return skip("small_payload");
@@ -906,6 +911,38 @@ fn skip(reason: &str) -> CompressionResult {
     }
 }
 
+/// Insert Headroom's control keys into an already encoded JSON object.
+///
+/// The result parses to the same document as cloning `body`, inserting the two
+/// keys and serialising it again, with the same length, so `min_bytes` keeps
+/// meaning exactly what it did before.
+fn splice_control_keys(
+    serialized_body: &[u8],
+    config: &Map<String, Value>,
+    gateway: &Value,
+) -> Option<Vec<u8>> {
+    let start = serialized_body.iter().position(|byte| !byte.is_ascii_whitespace())?;
+    let end = serialized_body
+        .iter()
+        .rposition(|byte| !byte.is_ascii_whitespace())?;
+    let object = &serialized_body[start..=end];
+    if object.len() < 2 || object[0] != b'{' || object[object.len() - 1] != b'}' {
+        return None;
+    }
+    let inner = &object[1..object.len() - 1];
+    let mut out = Vec::with_capacity(object.len() + 64);
+    out.extend_from_slice(&object[..object.len() - 1]);
+    if inner.iter().any(|byte| !byte.is_ascii_whitespace()) {
+        out.push(b',');
+    }
+    out.extend_from_slice(b"\"config\":");
+    serde_json::to_writer(&mut out, config).ok()?;
+    out.extend_from_slice(b",\"gateway\":");
+    serde_json::to_writer(&mut out, gateway).ok()?;
+    out.push(b'}');
+    Some(out)
+}
+
 fn stream_flag(body: &Value) -> bool {
     body.get("stream").and_then(Value::as_bool).unwrap_or(false)
 }
@@ -1026,6 +1063,15 @@ mod tests {
         }
     }
 
+    /// Encode a fixture the way the proxy does and compress it.
+    impl Client {
+        async fn compress_body(&self, body: &Value, session_id: Option<&str>) -> CompressionResult {
+            let serialized = Bytes::from(serde_json::to_vec(body).expect("fixture serializes"));
+            self.compress(body, &serialized, session_id, false, None)
+                .await
+        }
+    }
+
     fn chat_body() -> Value {
         json!({
             "model": "gpt-5.3-codex",
@@ -1054,7 +1100,7 @@ mod tests {
         assert!(!client.enabled());
         assert!(matches!(
             client
-                .compress(&chat_body(), Some("session"), false, None)
+                .compress_body(&chat_body(), Some("session"))
                 .await,
             CompressionResult::Disabled
         ));
@@ -1064,11 +1110,11 @@ mod tests {
     async fn skips_without_stable_session() {
         let client = Client::new(config("http://127.0.0.1:1/v1/compress".to_owned(), 0));
         assert!(matches!(
-            client.compress(&chat_body(), None, false, None).await,
+            client.compress_body(&chat_body(), None).await,
             CompressionResult::Skipped { reason } if reason == "no_session"
         ));
         assert!(matches!(
-            client.compress(&chat_body(), Some("  "), false, None).await,
+            client.compress_body(&chat_body(), Some("  ")).await,
             CompressionResult::Skipped { reason } if reason == "no_session"
         ));
     }
@@ -1077,7 +1123,7 @@ mod tests {
     async fn skips_small_payloads_before_calling_headroom() {
         let client = Client::new(config("http://127.0.0.1:1/v1/compress".to_owned(), 10_000));
         assert!(matches!(
-            client.compress(&chat_body(), Some("session"), false, None).await,
+            client.compress_body(&chat_body(), Some("session")).await,
             CompressionResult::Skipped { reason } if reason == "small_payload"
         ));
     }
@@ -1088,7 +1134,7 @@ mod tests {
         let mut body = chat_body();
         body["config"] = json!({"mode": "lossless"});
         assert!(matches!(
-            client.compress(&body, Some("session"), false, None).await,
+            client.compress_body(&body, Some("session")).await,
             CompressionResult::Skipped { reason } if reason == "control_key_conflict"
         ));
     }
@@ -1115,7 +1161,7 @@ mod tests {
         let client = Client::new(config(server.url.clone(), 0));
 
         let result = client
-            .compress(&chat_body(), Some("session-1"), false, None)
+            .compress_body(&chat_body(), Some("session-1"))
             .await;
         let CompressionResult::Applied {
             body,
@@ -1158,7 +1204,7 @@ mod tests {
         let client = Client::new(config(server.url.clone(), 0));
 
         let result = client
-            .compress(&responses_body(), Some("session-1"), false, None)
+            .compress_body(&responses_body(), Some("session-1"))
             .await;
         assert!(matches!(
             result,
@@ -1179,7 +1225,7 @@ mod tests {
         let client = Client::new(config(server.url.clone(), 0));
 
         assert!(matches!(
-            client.compress(&responses_body(), Some("session-1"), false, None).await,
+            client.compress_body(&responses_body(), Some("session-1")).await,
             CompressionResult::Skipped { reason } if reason == "wire_shape_missing"
         ));
     }
@@ -1200,7 +1246,7 @@ mod tests {
         let client = Client::new(config(server.url.clone(), 0));
 
         assert!(matches!(
-            client.compress(&chat_body(), Some("session-1"), false, None).await,
+            client.compress_body(&chat_body(), Some("session-1")).await,
             CompressionResult::Skipped { reason } if reason == "model_changed"
         ));
     }
@@ -1221,7 +1267,7 @@ mod tests {
         let client = Client::new(config(server.url.clone(), 0));
 
         assert!(matches!(
-            client.compress(&chat_body(), Some("session-1"), false, None).await,
+            client.compress_body(&chat_body(), Some("session-1")).await,
             CompressionResult::Skipped { reason } if reason == "stream_changed"
         ));
     }
@@ -1242,7 +1288,7 @@ mod tests {
         let client = Client::new(config(server.url.clone(), 0));
 
         assert!(matches!(
-            client.compress(&original, Some("session-1"), false, None).await,
+            client.compress_body(&original, Some("session-1")).await,
             CompressionResult::Skipped { reason } if reason == "cache_key_changed"
         ));
     }
@@ -1261,7 +1307,7 @@ mod tests {
         let client = Client::new(config(server.url.clone(), 0));
 
         assert!(matches!(
-            client.compress(&chat_body(), Some("session-1"), false, None).await,
+            client.compress_body(&chat_body(), Some("session-1")).await,
             CompressionResult::Skipped { reason } if reason == "unredeemed_obligation"
         ));
     }
@@ -1277,7 +1323,7 @@ mod tests {
         let client = Client::new(config(server.url.clone(), 0));
 
         let result = client
-            .compress(&chat_body(), Some("session-1"), false, None)
+            .compress_body(&chat_body(), Some("session-1"))
             .await;
         let CompressionResult::Failed { reason, .. } = result else {
             panic!("expected failure, got {result:?}");
@@ -1292,14 +1338,14 @@ mod tests {
         let client = Client::new(config(server.url.clone(), 0));
 
         let result = client
-            .compress(&chat_body(), Some("session-1"), false, None)
+            .compress_body(&chat_body(), Some("session-1"))
             .await;
         assert!(matches!(
             result,
             CompressionResult::Failed { reason, .. } if reason == "missing_body"
         ));
         assert!(matches!(
-            client.compress(&chat_body(), Some("session-1"), false, None).await,
+            client.compress_body(&chat_body(), Some("session-1")).await,
             CompressionResult::Skipped { reason } if reason == "circuit_open"
         ));
     }
@@ -1313,14 +1359,14 @@ mod tests {
         });
 
         let result = client
-            .compress(&chat_body(), Some("session-1"), false, None)
+            .compress_body(&chat_body(), Some("session-1"))
             .await;
         assert!(matches!(
             result,
             CompressionResult::Failed { reason, .. } if reason == "timeout"
         ));
         assert!(matches!(
-            client.compress(&chat_body(), Some("session-1"), false, None).await,
+            client.compress_body(&chat_body(), Some("session-1")).await,
             CompressionResult::Skipped { reason } if reason == "circuit_open"
         ));
     }
@@ -1371,5 +1417,30 @@ mod tests {
             normalize_endpoint("http://127.0.0.1:8787/v1/compress?token=x"),
             None
         );
+    }
+
+    #[test]
+    fn splicing_control_keys_matches_the_old_clone_and_insert() {
+        let gateway = json!({"can_redrive": false, "can_relay_response": false});
+        let config = Map::from_iter([(
+            "session_id".to_owned(),
+            Value::String("session-1".to_owned()),
+        )]);
+        for body in [chat_body(), json!({})] {
+            let serialized = serde_json::to_vec(&body).unwrap();
+            let spliced = splice_control_keys(&serialized, &config, &gateway).unwrap();
+            let mut expected = body.clone();
+            expected["config"] = Value::Object(config.clone());
+            expected["gateway"] = gateway.clone();
+            let expected = serde_json::to_vec(&expected).unwrap();
+            // Same length keeps `min_bytes` identical to the previous behaviour.
+            assert_eq!(spliced.len(), expected.len());
+            assert_eq!(
+                serde_json::from_slice::<Value>(&spliced).unwrap(),
+                serde_json::from_slice::<Value>(&expected).unwrap()
+            );
+        }
+        // A body that is not a JSON object cannot carry the control keys.
+        assert!(splice_control_keys(b"[1]", &config, &gateway).is_none());
     }
 }

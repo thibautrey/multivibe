@@ -1,7 +1,7 @@
 use axum::http::{HeaderMap, StatusCode};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use bytes::Bytes;
-use serde_json::{Map, Value, json};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
@@ -399,24 +399,31 @@ pub(crate) fn scope(application: &str, route: &str, key: &str) -> String {
     format!("{application}\0{route}\0{key}")
 }
 
-pub(crate) fn request_hash(body: &Value, headers: &HeaderMap) -> String {
-    let semantic_headers = SEMANTIC_REQUEST_HEADERS
-        .iter()
-        .filter_map(|name| {
-            headers
-                .get(*name)
-                .and_then(|value| value.to_str().ok())
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(|value| ((*name).to_owned(), Value::String(value.to_owned())))
-        })
-        .collect::<Map<_, _>>();
-    let serialized = serde_json::to_vec(&json!({
-        "body": body,
-        "headers": semantic_headers,
-    }))
-    .unwrap_or_default();
-    URL_SAFE_NO_PAD.encode(Sha256::digest(serialized))
+/// Digest of the request bytes plus the headers that change their meaning.
+///
+/// The caller already holds the exact body it parsed, so hashing those bytes
+/// avoids a second full serialisation of the request. Every part is
+/// length-prefixed so no body/header concatenation can collide with a
+/// different split of the same bytes.
+pub(crate) fn request_hash(body: &[u8], headers: &HeaderMap) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update((body.len() as u64).to_be_bytes());
+    hasher.update(body);
+    for name in SEMANTIC_REQUEST_HEADERS {
+        let Some(value) = headers
+            .get(*name)
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            continue;
+        };
+        hasher.update((name.len() as u64).to_be_bytes());
+        hasher.update(name.as_bytes());
+        hasher.update((value.len() as u64).to_be_bytes());
+        hasher.update(value.as_bytes());
+    }
+    URL_SAFE_NO_PAD.encode(hasher.finalize())
 }
 
 pub(crate) fn is_eligible_body(body: &Value) -> bool {
@@ -457,12 +464,10 @@ fn contains_unsafe_request_content(value: &Value) -> bool {
     match value {
         Value::Array(values) => values.iter().any(contains_unsafe_request_content),
         Value::Object(object) => {
-            let unsafe_type = object
-                .get("type")
-                .and_then(Value::as_str)
-                .map(str::to_ascii_lowercase)
-                .is_some_and(|kind| {
-                    [
+            let unsafe_type = object.get("type").and_then(Value::as_str).is_some_and(|kind| {
+                contains_unsafe_kind(
+                    kind,
+                    &[
                         "image",
                         "audio",
                         "file",
@@ -473,10 +478,9 @@ fn contains_unsafe_request_content(value: &Value) -> bool {
                         "mcp",
                         "reasoning",
                         "compaction",
-                    ]
-                    .iter()
-                    .any(|unsafe_kind| kind.contains(unsafe_kind))
-                });
+                    ],
+                )
+            });
             if unsafe_type
                 || matches!(
                     object.get("role").and_then(Value::as_str),
@@ -543,12 +547,10 @@ fn contains_unsafe_response_content(value: &Value) -> bool {
     match value {
         Value::Array(values) => values.iter().any(contains_unsafe_response_content),
         Value::Object(object) => {
-            let unsafe_type = object
-                .get("type")
-                .and_then(Value::as_str)
-                .map(str::to_ascii_lowercase)
-                .is_some_and(|kind| {
-                    [
+            let unsafe_type = object.get("type").and_then(Value::as_str).is_some_and(|kind| {
+                contains_unsafe_kind(
+                    kind,
+                    &[
                         "function",
                         "custom_tool",
                         "computer",
@@ -556,10 +558,9 @@ fn contains_unsafe_response_content(value: &Value) -> bool {
                         "mcp",
                         "reasoning",
                         "compaction",
-                    ]
-                    .iter()
-                    .any(|unsafe_kind| kind.contains(unsafe_kind))
-                });
+                    ],
+                )
+            });
             unsafe_type
                 || non_empty_array(object.get("tool_calls"))
                 || value_is_present(object.get("function_call"))
@@ -595,6 +596,24 @@ fn value_is_present(value: Option<&Value>) -> bool {
     value.is_some_and(|value| !value.is_null())
 }
 
+/// Case-insensitive substring test that never allocates: the previous
+/// `to_ascii_lowercase()` allocated a `String` for every object inspected.
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
+}
+
+fn contains_unsafe_kind(kind: &str, unsafe_kinds: &[&str]) -> bool {
+    unsafe_kinds
+        .iter()
+        .any(|unsafe_kind| contains_ignore_ascii_case(kind, unsafe_kind))
+}
+
 fn non_empty_array(value: Option<&Value>) -> bool {
     value
         .and_then(Value::as_array)
@@ -615,6 +634,7 @@ fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn options() -> Options {
         Options {
@@ -642,19 +662,65 @@ mod tests {
     }
 
     #[test]
-    fn scope_does_not_contain_the_payload_hash_and_hash_is_canonical() {
+    fn scope_does_not_contain_the_payload_hash_and_hash_is_unambiguous() {
         let headers = HeaderMap::new();
-        let first = json!({"model": "test", "input": {"b": 2, "a": 1}});
-        let reordered = json!({"input": {"a": 1, "b": 2}, "model": "test"});
+        let first = br#"{"model":"test","input":{"b":2,"a":1}}"#;
+        let other = br#"{"model":"test","input":{"b":2,"a":3}}"#;
+        // The digest covers the bytes the client actually sent. Two spellings of
+        // the same JSON document are two different bodies, which is why an
+        // idempotency retry must resend the same payload.
         assert_eq!(scope("app", "/responses", "key"), "app\0/responses\0key");
-        assert_eq!(
-            request_hash(&first, &headers),
-            request_hash(&reordered, &headers)
-        );
+        assert_eq!(request_hash(first, &headers), request_hash(first, &headers));
+        assert_ne!(request_hash(first, &headers), request_hash(other, &headers));
+        // A body that is a prefix of another one, or a body that matches a
+        // semantic header value, must not collapse onto the same digest.
         assert_ne!(
-            request_hash(&first, &headers),
-            request_hash(&json!({"input": "other"}), &headers)
+            request_hash(b"{}", &headers),
+            request_hash(b"{} ", &headers)
         );
+        let mut with_session = HeaderMap::new();
+        with_session.insert("session-id", "abc".parse().unwrap());
+        assert_ne!(
+            request_hash(first, &headers),
+            request_hash(first, &with_session)
+        );
+        let mut other_session = HeaderMap::new();
+        other_session.insert("session-id", "abd".parse().unwrap());
+        assert_ne!(
+            request_hash(first, &with_session),
+            request_hash(first, &other_session)
+        );
+    }
+
+    #[tokio::test]
+    async fn the_same_key_and_body_replays_while_a_different_body_conflicts() {
+        let cache = Cache::new(options());
+        let headers = HeaderMap::new();
+        let body = br#"{"model":"test","input":"hello"}"#;
+        let scope = scope("app", "/responses", "key");
+        let leader = match cache
+            .claim(scope.clone(), request_hash(body, &headers))
+            .await
+        {
+            Claim::Leader(leader) => leader,
+            _ => panic!("expected leader"),
+        };
+        leader.complete(response("one", 0)).await;
+        assert!(matches!(
+            cache
+                .claim(scope.clone(), request_hash(body, &headers))
+                .await,
+            Claim::Replay(_)
+        ));
+        assert!(matches!(
+            cache
+                .claim(
+                    scope,
+                    request_hash(br#"{"model":"test","input":"goodbye"}"#, &headers)
+                )
+                .await,
+            Claim::Conflict
+        ));
     }
 
     #[tokio::test]
@@ -847,6 +913,16 @@ mod tests {
         assert!(!is_eligible_body(&json!({
             "model": "test",
             "tools": [{"type": "function", "name": "lookup"}]
+        })));
+        // Unsafe kinds are matched without allocating, so the comparison must
+        // still be ASCII case-insensitive.
+        assert!(!is_eligible_body(&json!({
+            "model": "test",
+            "input": [{"type": "INPUT_IMAGE"}]
+        })));
+        assert!(!is_eligible_body(&json!({
+            "model": "test",
+            "input": [{"type": "Web_Search_Call"}]
         })));
     }
 }
