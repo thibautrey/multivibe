@@ -299,3 +299,28 @@ test("Decisions forwards its native contract and errors without the chat codec",
   }
 });
 
+test("Decisions routing is provider-capability driven and forwards the provider's model", async () => {
+  const account: Account = {id: "decisions", provider: "ai-sdk", sdkProvider: "openai", sdkModels: ["custom-decision-model"], accessToken: "provider-secret", enabled: true};
+  const calls: Array<{url: string; body: any}> = [];
+  const answer = {id: "dec_custom", object: "decision", answers: [{type: "predicate", name: "open", probability: 0.99}], usage: {input_tokens: 100, output_tokens: 0}};
+  const app = express(); app.use(express.json());
+  app.use(createSdkAdapterRouter({store: {listAccounts: async () => [account]}, internalToken: "internal-secret", fetch: async (url, init) => {
+    calls.push({url: String(url), body: JSON.parse(String(init?.body))});
+    return Response.json(answer);
+  }}));
+  const listener = app.listen(0, "127.0.0.1");
+  await new Promise<void>(resolve => listener.once("listening", resolve));
+  const url = `http://127.0.0.1:${(listener.address() as AddressInfo).port}/decisions/v1/decisions`;
+  const body = {model: "openai/custom-decision-model", input: "The gate is open", questions: [{type: "predicate", name: "open", instructions: "Is the gate open?"}]};
+  try {
+    const result = await fetch(url, {method: "POST", headers: auth, body: JSON.stringify(body)});
+    assert.equal(result.status, 200);
+    assert.deepEqual(await result.json(), answer);
+    assert.deepEqual(calls, [{url: "https://api.openai.com/v1/decisions", body: {...body, model: "custom-decision-model"}}]);
+    account.sdkProvider = "mistral";
+    assert.equal((await fetch(url, {method: "POST", headers: auth, body: JSON.stringify({...body, model: "mistral/custom-decision-model"})})).status, 400);
+  } finally {
+    listener.closeAllConnections();
+    await new Promise<void>(resolve => listener.close(() => resolve()));
+  }
+});

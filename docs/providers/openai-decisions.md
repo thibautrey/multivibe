@@ -1,6 +1,6 @@
 # OpenAI Decisions
 
-MultiVibe exposes `POST /v1/decisions` (also `/decisions`). Configure an OpenAI API account and enable `gpt-6-luna`; SDK account model IDs use `openai/gpt-6-luna`. Custom OpenAI-compatible endpoints can also forward Decisions with `gpt-6-luna`. ChatGPT subscription, Cloud and confidential accounts are not eligible for this endpoint.
+MultiVibe exposes `POST /v1/decisions` (also `/decisions`). Decisions is a typed OpenAI-compatible contract, so routing is driven by provider capability rather than by a fixed model name. The first-party OpenAI API provider opts in (`gpt-6-luna` is its current Decisions model), and an `openai-compatible` account can serve its own Decisions model. SDK account model IDs keep the provider prefix, for example `openai/gpt-6-luna`. ChatGPT subscription, Cloud and confidential accounts are not eligible for this endpoint.
 
 ```bash
 curl http://localhost:3000/v1/decisions \

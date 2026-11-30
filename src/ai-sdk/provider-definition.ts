@@ -28,6 +28,8 @@ export type SdkProviderDefinition = {
   modelsHeaders?: Record<string, string>;
   /** Runtime models.dev provider id when it differs from this provider id. */
   modelsDevId?: string;
+  /** Whether this provider implements the typed `POST /decisions` contract. */
+  decisions?: boolean;
 };
 
 /** Optional reviewed discovery metadata shared by provider-group definitions. */
