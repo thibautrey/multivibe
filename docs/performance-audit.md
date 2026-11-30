@@ -89,7 +89,7 @@ follows them. "Open" items are still in the backlog below.
 | C8 job store fsync/purge scans | Fixed |
 | C9 plugin storage | Fixed |
 | C10 trace cache maintenance | Fixed |
-| D dashboard polling | Fixed, including `/admin/traces` (filters, ordering, `COUNT(*)` and the page slice in SQLite; header stats from the hourly rollups) and `/admin/proxy-api-keys` (`key-last-used` grouped query instead of the whole usage report) |
+| D dashboard polling | Fixed, including `/admin/traces` (filters, ordering, `COUNT(*)` and the page slice in SQLite; header stats from the hourly rollups) and `/admin/proxy-api-keys` (`key-last-used` reads a per-key column maintained at append time, 1.5 s → 2 ms, instead of the whole usage report) |
 | E build/deploy configuration | Thin LTO, one codegen unit and mimalloc landed. `panic = "abort"` is deliberately not set: the napi-rs bridge in `proxy-core` unwinds Rust panics into JavaScript errors. Client timeouts remain as they were (the stream idle timeout landed with B9) |
 
 ## Endpoint inventory
