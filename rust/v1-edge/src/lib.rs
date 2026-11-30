@@ -60,7 +60,7 @@ use sha2::{Digest, Sha256};
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::{
-    borrow::Borrow,
+    borrow::{Borrow, Cow},
     cmp::Ordering,
     collections::{HashMap, HashSet},
     convert::Infallible,
@@ -1970,19 +1970,27 @@ fn json_processing_failed_response(anthropic: bool) -> Response {
 /// pool once it is large enough that `serde_json` would pin a tokio worker for
 /// milliseconds (a multi-megabyte context). Small payloads stay inline because
 /// the hand-off costs more than the encode.
+///
+/// The payload is handed back with the bytes: the compression client inspects
+/// the same value, and the caller reuses the encoding for the upstream send.
 async fn serialize_prepared_payload(
     payload: Value,
     blocking_json_threshold: usize,
-) -> Result<Vec<u8>, String> {
+) -> Result<(Vec<u8>, Value), String> {
     if !json_value_exceeds(&payload, blocking_json_threshold.max(1)) {
-        return serde_json::to_vec(&payload).map_err(|error| error.to_string());
+        let bytes = serde_json::to_vec(&payload).map_err(|error| error.to_string())?;
+        return Ok((bytes, payload));
     }
-    // The closure owns `payload`; a cancelled request simply drops the result
-    // once the task finishes instead of keeping a worker busy for the caller.
-    tokio::task::spawn_blocking(move || serde_json::to_vec(&payload))
-        .await
-        .map_err(|_| "Payload serialisation failed".to_owned())?
-        .map_err(|error| error.to_string())
+    // The closure owns `payload` and returns it with the bytes, so a cancelled
+    // request simply drops the result once the task finishes and no caller has
+    // to clone the payload to keep it.
+    tokio::task::spawn_blocking(move || {
+        serde_json::to_vec(&payload)
+            .map(|bytes| (bytes, payload))
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|_| "Payload serialisation failed".to_owned())?
 }
 
 /// Cheap approximation of the serialised size of `value`, used only to decide
@@ -8863,7 +8871,7 @@ fn clamp_reasoning_effort_for_model(payload: &mut Map<String, Value>, model: &st
 }
 
 fn prepared_payload(
-    body: Value,
+    body: Cow<'_, Value>,
     path: &str,
     account: &Account,
     route: &RouteCandidate,
@@ -8873,33 +8881,37 @@ fn prepared_payload(
     config: &EdgeConfig,
 ) -> Value {
     if path.ends_with("/embeddings") || path.ends_with("/decisions") || images::is_image_path(path) {
-        let mut payload = body;
+        let mut payload = body.into_owned();
         payload["model"] = Value::String(route.model.clone());
         return payload;
     }
     let chat_route = path.contains("chat/completions");
     let messages_route = path.ends_with("/messages");
     // Each step below either consumes the body or replaces it with the value it
-    // built, so the provider-ready payload never deep-clones the request.
+    // built, so the provider-ready payload never deep-clones the request unless
+    // a step actually mutates it.
     let body = if messages_route {
-        anthropic_to_responses(&body, claude_code, config)
+        Cow::Owned(anthropic_to_responses(&body, claude_code, config))
     } else {
         body
     };
     let compact = path.ends_with("/responses/compact");
     let body = if !chat_route && !messages_route && !compact
         && account.multivibe_cloud != Some(true) {
-        codex_prefix::optimize(&body).unwrap_or(body)
+        match codex_prefix::optimize(&body) {
+            Some(optimized) => Cow::Owned(optimized),
+            None => body,
+        }
     } else { body };
     let sends_chat = resolve_upstream_mode(account, &route.model, chat_route, compact);
     let mut payload = if account.multivibe_cloud == Some(true) && !sends_chat && !chat_route {
         // Cloud owns and validates its Responses contract. Codex parity
         // defaults (store, include, text, forced streaming) are upstream
         // provider fields and must not cross the managed inference boundary.
-        body
+        body.into_owned()
     } else if sends_chat {
         if chat_route {
-            let mut value = body;
+            let mut value = body.into_owned();
             if let Some(object) = value.as_object_mut() {
                 object.insert("stream".to_owned(), Value::Bool(client_stream));
             }
@@ -8919,7 +8931,7 @@ fn prepared_payload(
         chat_completions_to_responses(&body, session_id)
     } else {
         normalize_responses_map(
-            match body {
+            match body.into_owned() {
                 Value::Object(map) => map,
                 _ => Map::new(),
             },
@@ -9869,7 +9881,7 @@ async fn proxy_inference(
                         path.contains("chat/completions"),
                         path.ends_with("/responses/compact"),
                     );
-                let (chat_body, chat_tools) = if sends_chat && path.ends_with("/responses") {
+                let (adapted_body, chat_tools) = if sends_chat && path.ends_with("/responses") {
                     chat_tools::ChatTools::prepare(body).map_err(|message| {
                         error_response(
                             StatusCode::BAD_REQUEST,
@@ -9878,7 +9890,13 @@ async fn proxy_inference(
                         )
                     })?
                 } else {
-                    (body.clone(), chat_tools::ChatTools::default())
+                    (None, chat_tools::ChatTools::default())
+                };
+                // `None` means the tool adapter changed nothing, so the
+                // provider-ready payload borrows the request body.
+                let chat_body = match adapted_body {
+                    Some(value) => Cow::Owned(value),
+                    None => Cow::Borrowed(body),
                 };
                 if sends_chat {
                     if let Err(message) = validate_chat_tool_contract(&chat_body) {
@@ -9904,26 +9922,57 @@ async fn proxy_inference(
                 }
                 // Headroom rewrites only the provider-ready body. Routing,
                 // auth and quota remain MultiVibe's, and every failure keeps
-                // `payload` untouched.  The client is cloned so a concurrent
-                // extension update never holds the lock across the call.
-                let headroom = state.headroom.read().await.clone();
-                let compression = if image_route
+                // `payload` untouched. The enabled flag is read under a short
+                // guard so a deployment with compression off never clones the
+                // client, and the guard is released before the client call.
+                let compression_eligible = !(image_route
                     || embeddings_route
                     || decisions_route
                     || image_upload.is_some()
                     || path.ends_with("/responses/compact")
-                    || account.multivibe_cloud == Some(true)
-                {
-                    headroom::CompressionResult::Disabled
+                    || account.multivibe_cloud == Some(true));
+                let headroom = if compression_eligible {
+                    let client = state.headroom.read().await;
+                    client.enabled().then(|| client.clone())
                 } else {
-                    headroom
-                        .compress(
-                            &payload,
-                            prompt_cache_session_id.as_deref(),
-                            require_confidential || account_is_confidential(&account),
-                            header_value(headers, "anthropic-beta").as_deref(),
+                    None
+                };
+                // The payload is encoded once, before the compression decision,
+                // so the sidecar receives the bytes it would otherwise have to
+                // build itself and the upstream send reuses them unchanged.
+                let mut prepared_bytes = None;
+                let compression = match headroom {
+                    Some(headroom) => {
+                        let (bytes, kept) = match serialize_prepared_payload(
+                            payload,
+                            state.config.blocking_json_threshold_bytes,
                         )
                         .await
+                        {
+                            Ok(value) => value,
+                            Err(error) => {
+                                return Err(error_response(
+                                    StatusCode::BAD_REQUEST,
+                                    error,
+                                    "invalid_request_error",
+                                ));
+                            }
+                        };
+                        payload = kept;
+                        let bytes = Bytes::from(bytes);
+                        let result = headroom
+                            .compress(
+                                &payload,
+                                &bytes,
+                                prompt_cache_session_id.as_deref(),
+                                require_confidential || account_is_confidential(&account),
+                                header_value(headers, "anthropic-beta").as_deref(),
+                            )
+                            .await;
+                        prepared_bytes = Some(bytes);
+                        result
+                    }
+                    None => headroom::CompressionResult::Disabled,
                 };
                 trace_context.compression = compression.trace_value();
                 let mut compression_headers = Vec::new();
@@ -9936,6 +9985,8 @@ async fn proxy_inference(
                 {
                     payload = body;
                     compression_headers = headers;
+                    // A different document needs its own encoding.
+                    prepared_bytes = None;
                 }
                 let url = if image_route {
                     format!("{}/images/{}", model_discovery_url(&account, &state.config).trim_end_matches("/models"),
@@ -9965,6 +10016,8 @@ async fn proxy_inference(
                 };
                 let serialized = if let Some(upload) = image_upload {
                     Bytes::from(upload.to_vec())
+                } else if let Some(bytes) = prepared_bytes {
+                    bytes
                 } else {
                     match serialize_prepared_payload(
                         payload,
@@ -9972,7 +10025,7 @@ async fn proxy_inference(
                     )
                     .await
                     {
-                        Ok(value) => Bytes::from(value),
+                        Ok((bytes, _)) => Bytes::from(bytes),
                         Err(error) => {
                             return Err(error_response(
                                 StatusCode::BAD_REQUEST,
@@ -14668,9 +14721,9 @@ async fn inference_handler(State(state): State<EdgeState>, req: Request<Body>) -
         Ok(auth) => auth,
         Err(response) => return response,
     };
-    let (mut headers, body, image_upload) = if images::is_image_path(&path) {
+    let (mut headers, body, raw_body, image_upload) = if images::is_image_path(&path) {
         match images::read_body(req, state.config.request_body_limit).await {
-            Ok(value) => value,
+            Ok((headers, body, upload)) => (headers, body, None, upload),
             Err(response) => return response,
         }
     } else {
@@ -14687,7 +14740,9 @@ async fn inference_handler(State(state): State<EdgeState>, req: Request<Body>) -
         )
         .await
         {
-            Ok((headers, body, _)) => (headers, body, None),
+            // The raw bytes are kept: the idempotency digest hashes them instead
+            // of re-serialising the parsed value.
+            Ok((headers, body, raw)) => (headers, body, Some(raw), None),
             Err(response) => return response,
         }
     };
@@ -14803,7 +14858,8 @@ async fn inference_handler(State(state): State<EdgeState>, req: Request<Body>) -
             idempotency_status = Some("bypass");
         } else {
             let scope = idempotency::scope(&auth.application, route, key);
-            let request_hash = idempotency::request_hash(&body, &headers);
+            let request_hash =
+                idempotency::request_hash(raw_body.as_deref().unwrap_or_default(), &headers);
             loop {
                 match state
                     .idempotency
@@ -15205,17 +15261,42 @@ fn model_catalog_merge_key(entry: &Value) -> Option<String> {
     })
 }
 
-fn upsert_model(models: &mut Vec<Value>, next: Value) {
-    let Some(key) = model_catalog_merge_key(&next) else {
-        return;
-    };
-    if let Some(existing) = models
-        .iter_mut()
-        .find(|entry| model_catalog_merge_key(entry).as_deref() == Some(key.as_str()))
-    {
-        merge_model_entry(existing, next);
-    } else {
-        models.push(next);
+/// Key → position map for the catalog being rebuilt.
+///
+/// Inserting used to scan the growing vector and recompute the normalized merge
+/// key of every entry on each comparison, so merging one account's list made a
+/// rebuild O(n²). The map is built once per rebuild and kept current by the
+/// merge itself: entries are only appended or merged in place, so a recorded
+/// position never moves.
+#[derive(Default)]
+struct ModelIndex {
+    positions: HashMap<String, usize>,
+}
+
+impl ModelIndex {
+    fn for_models(models: &[Value]) -> Self {
+        let mut positions = HashMap::with_capacity(models.len());
+        for (position, entry) in models.iter().enumerate() {
+            if let Some(key) = model_catalog_merge_key(entry) {
+                // The first entry carrying a key wins, exactly like the linear
+                // `find` that this map replaces.
+                positions.entry(key).or_insert(position);
+            }
+        }
+        Self { positions }
+    }
+
+    fn upsert(&mut self, models: &mut Vec<Value>, next: Value) {
+        let Some(key) = model_catalog_merge_key(&next) else {
+            return;
+        };
+        match self.positions.get(&key) {
+            Some(&position) => merge_model_entry(&mut models[position], next),
+            None => {
+                self.positions.insert(key, models.len());
+                models.push(next);
+            }
+        }
     }
 }
 
@@ -15378,7 +15459,7 @@ fn apply_alias_capabilities(entry: &mut Value, defaults: Option<&Value>) {
     }
 }
 
-fn push_alias_models(store: &StoreFile, models: &mut Vec<Value>) {
+fn push_alias_models(store: &StoreFile, models: &mut Vec<Value>, index: &mut ModelIndex) {
     for alias in store.model_aliases.iter().filter(|alias| alias.enabled) {
         let targets = alias
             .rules
@@ -15401,12 +15482,13 @@ fn push_alias_models(store: &StoreFile, models: &mut Vec<Value>) {
             inherit_alias_metadata(&mut entry, target_entry);
         }
         apply_alias_capabilities(&mut entry, alias.defaults.as_ref());
-        upsert_model(models, entry);
+        index.upsert(models, entry);
     }
 }
 
 fn static_exposed_models(store: &StoreFile, config: &EdgeConfig) -> Vec<Value> {
     let mut models = Vec::new();
+    let mut index = ModelIndex::default();
     if config.realtime_voice.operational() {
         let mut realtime = model_entry(
             &config.realtime_voice.public_model,
@@ -15422,11 +15504,11 @@ fn static_exposed_models(store: &StoreFile, config: &EdgeConfig) -> Vec<Value> {
         realtime["metadata"]["output_modalities"] = json!(["audio", "text"]);
         realtime["metadata"]["supports_tools"] = Value::Bool(true);
         realtime["metadata"]["supported_tool_types"] = json!(["function"]);
-        upsert_model(&mut models, realtime);
+        index.upsert(&mut models, realtime);
     }
     for model in &config.proxy_models {
         if let Some(provider) = infer_provider(model) {
-            upsert_model(
+            index.upsert(
                 &mut models,
                 model_entry(model, provider, Vec::new(), false, Vec::new()),
             );
@@ -15451,7 +15533,7 @@ fn static_exposed_models(store: &StoreFile, config: &EdgeConfig) -> Vec<Value> {
         voice["metadata"]["output_modalities"] = json!(["text"]);
         voice["metadata"]["supports_tools"] = Value::Bool(true);
         voice["metadata"]["supported_tool_types"] = json!(["function"]);
-        upsert_model(&mut models, voice);
+        index.upsert(&mut models, voice);
     }
     models
 }
@@ -15952,12 +16034,17 @@ fn model_catalog_missing_accounts(
 
 /// Merge one account's discovered entries under the team policy the routing
 /// layer applies, so the exposed catalog and the routing catalog agree.
-fn merge_account_models(models: &mut Vec<Value>, account: &Account, entries: &[Value]) {
+fn merge_account_models(
+    models: &mut Vec<Value>,
+    index: &mut ModelIndex,
+    account: &Account,
+    entries: &[Value],
+) {
     for entry in entries {
         if !catalog_entry_upstream_id(entry).is_some_and(|id| team_model_allowed(account, id)) {
             continue;
         }
-        upsert_model(models, entry.clone());
+        index.upsert(models, entry.clone());
     }
 }
 
@@ -15970,15 +16057,16 @@ fn cached_exposed_models(
     accounts: &[Account],
 ) -> Vec<Value> {
     let mut models = static_exposed_models(store, config);
+    let mut index = ModelIndex::for_models(&models);
     for account in accounts {
         if let Some(entry) = cache.accounts.get(&account.id) {
-            merge_account_models(&mut models, account, &entry.models);
+            merge_account_models(&mut models, &mut index, account, &entry.models);
         }
     }
     model_metadata::enrich(&mut models);
     // Aliases resolve against the merged catalog, so an alias over an
     // account-discovered model is published like one over a static model.
-    push_alias_models(store, &mut models);
+    push_alias_models(store, &mut models, &mut index);
     models
 }
 
@@ -20485,6 +20573,30 @@ mod tests {
     use tokio::task::JoinHandle;
     use tokio_tungstenite::{connect_async, tungstenite::client::IntoClientRequest};
 
+    /// Tests build their fixtures by value; the production path passes a
+    /// borrowed body so an unchanged payload is never copied.
+    fn prepared_payload(
+        body: Value,
+        path: &str,
+        account: &Account,
+        route: &RouteCandidate,
+        session_id: Option<&str>,
+        client_stream: bool,
+        claude_code: bool,
+        config: &EdgeConfig,
+    ) -> Value {
+        super::prepared_payload(
+            Cow::Owned(body),
+            path,
+            account,
+            route,
+            session_id,
+            client_stream,
+            claude_code,
+            config,
+        )
+    }
+
     fn temporary_path(label: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
             "multivibe-v1-edge-{label}-{}",
@@ -20632,6 +20744,72 @@ mod tests {
         // model: another member's alias is not a model for them.
         assert!(user_can_see_model(&store, "usr_1", "my-fast"));
         assert!(!user_can_see_model(&store, "usr_2", "my-fast"));
+    }
+
+    #[test]
+    fn indexed_catalog_upsert_matches_the_scan_based_merge() {
+        // The reference implementation: what `upsert_model` did before the
+        // key → position map was introduced.
+        fn scan_upsert(models: &mut Vec<Value>, next: Value) {
+            let Some(key) = model_catalog_merge_key(&next) else {
+                return;
+            };
+            if let Some(existing) = models
+                .iter_mut()
+                .find(|entry| model_catalog_merge_key(entry).as_deref() == Some(key.as_str()))
+            {
+                merge_model_entry(existing, next);
+            } else {
+                models.push(next);
+            }
+        }
+        let fixture = vec![
+            json!({"id":"openai/gpt-5","metadata":{"provider":"openai","account_ids":["a"]}}),
+            json!({"id":"gpt-5","metadata":{"provider":"openai","account_ids":["b"],"context_window":400000}}),
+            json!({"id":"local-runtime/qwen","metadata":{"provider":"openai-compatible","runtime":"vllm"}}),
+            json!({"id":"Qwen","metadata":{"provider":"openai-compatible","runtime":"VLLM"}}),
+            model_entry(
+                "my-alias",
+                "openai",
+                vec!["a".to_owned()],
+                true,
+                vec!["gpt-5".to_owned()],
+            ),
+            model_entry(
+                "my-alias",
+                "openai",
+                vec!["b".to_owned()],
+                true,
+                vec!["gpt-5".to_owned()],
+            ),
+            json!({"id":"no-metadata"}),
+            json!({"id":"no-metadata","name":"later"}),
+            json!({"id":"openai/gpt-5","name":"later duplicate"}),
+        ];
+        let mut expected = Vec::new();
+        for entry in fixture.iter().cloned() {
+            scan_upsert(&mut expected, entry);
+        }
+
+        let mut models = Vec::new();
+        let mut index = ModelIndex::default();
+        for entry in fixture.iter().cloned() {
+            index.upsert(&mut models, entry);
+        }
+        assert_eq!(models, expected);
+
+        // A rebuild resumes from the static catalog exactly like
+        // `cached_exposed_models` does before merging account lists.
+        let mut models = Vec::new();
+        let mut index = ModelIndex::default();
+        for entry in fixture.iter().take(3).cloned() {
+            index.upsert(&mut models, entry);
+        }
+        let mut resumed = ModelIndex::for_models(&models);
+        for entry in fixture.iter().skip(3).cloned() {
+            resumed.upsert(&mut models, entry);
+        }
+        assert_eq!(models, expected);
     }
 
     #[test]
@@ -30249,7 +30427,8 @@ mod team_provider_policy_tests {
             assert!(!account_usable(&account, denied, &HashMap::new()));
         }
         let mut catalog = Vec::new();
-        merge_account_models(&mut catalog, &account, &[json!({"id":"anthropic/selected"}),json!({"id":"anthropic/other"})]);
+        let mut index = ModelIndex::default();
+        merge_account_models(&mut catalog, &mut index, &account, &[json!({"id":"anthropic/selected"}),json!({"id":"anthropic/other"})]);
         assert_eq!(catalog.len(), 1);
     }
     #[test]

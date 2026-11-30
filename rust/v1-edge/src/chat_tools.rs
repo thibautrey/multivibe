@@ -1,6 +1,7 @@
 //! Request-scoped adaptation of client tools for function-only providers.
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 
 /// Identity-only aliases survive tool reordering and changes to unrelated tools.
 pub(crate) fn stable_alias(namespace: Option<&str>, name: &str, custom: bool) -> String {
@@ -17,11 +18,15 @@ pub(crate) struct ChatTools {
 }
 
 impl ChatTools {
-    pub(crate) fn prepare(body: &Value) -> Result<(Value, Self), String> {
+    /// Adapt a request body for a function-only upstream.
+    ///
+    /// The body is only copied when a tool actually needs rewriting: `None`
+    /// means the caller should keep using the body it already owns.
+    pub(crate) fn prepare(body: &Value) -> Result<(Option<Value>, Self), String> {
         let mut adapter = Self::default();
-        let mut body = body.clone();
+        let mut body = Cow::Borrowed(body);
         let Some(tools) = body.get("tools") else {
-            return Ok((body, adapter));
+            return Ok((None, adapter));
         };
         let tools = tools.as_array().ok_or("tools must be an array")?;
         let mut flattened = Vec::new();
@@ -83,18 +88,6 @@ impl ChatTools {
                 return Err("tool name conflicts with a bridge alias".into());
             }
         }
-        if !adapter.unavailable_tools.is_empty() {
-            if body["tool_choice"] == "required" && flattened.is_empty() {
-                return Err("tool_choice required cannot be satisfied: this upstream has no native Responses web search support".into());
-            }
-            let instructions = body
-                .get("instructions")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            body["instructions"] = json!(format!(
-                "{instructions}\n\nProvider capability notice: the native Responses web_search tool is unavailable on this upstream. All advertised client function tools remain available. If web research is needed, use an available client search/browser tool; if none is available, explain that limitation. Do not claim to have searched or fabricate search results."
-            ));
-        }
         // Only declaration order changes; message order and every tool schema stay intact.
         // Sort by the emitted identity, so requests with the same tools serialize equally.
         flattened.sort_by(|a, b| {
@@ -106,47 +99,74 @@ impl ChatTools {
             };
             name(a).cmp(&name(b))
         });
-        body["tools"] = Value::Array(flattened);
-        if let Some(choice) = body.get_mut("tool_choice") {
-            let name = choice["name"].as_str().unwrap_or("");
-            let namespace = choice["namespace"].as_str();
-            if let Some((alias, _, _, _)) = adapter
-                .entries
-                .iter()
-                .find(|(_, n, ns, _)| n == name && ns.as_deref() == namespace)
-            {
-                *choice = json!({"type": "function", "name": alias});
+        // Last use of the client's list: a set that already sorts into the
+        // emitted order is forwarded without touching the body.
+        let tools_changed = flattened != *tools;
+        if !adapter.unavailable_tools.is_empty() {
+            if body["tool_choice"] == "required" && flattened.is_empty() {
+                return Err("tool_choice required cannot be satisfied: this upstream has no native Responses web search support".into());
             }
+            let instructions = body
+                .get("instructions")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let notice = format!(
+                "{instructions}\n\nProvider capability notice: the native Responses web_search tool is unavailable on this upstream. All advertised client function tools remain available. If web research is needed, use an available client search/browser tool; if none is available, explain that limitation. Do not claim to have searched or fabricate search results."
+            );
+            body.to_mut()["instructions"] = Value::String(notice);
         }
-        if let Some(items) = body.get_mut("input").and_then(Value::as_array_mut) {
-            for item in items {
-                if !matches!(
-                    item["type"].as_str(),
-                    Some("function_call" | "custom_tool_call")
-                ) {
-                    continue;
-                }
-                let name = item["name"].as_str().unwrap_or("");
-                let namespace = item["namespace"].as_str();
-                if let Some((alias, _, _, custom)) = adapter
+        if tools_changed {
+            body.to_mut()["tools"] = Value::Array(flattened);
+        }
+        if !adapter.entries.is_empty() {
+            // Only a rewritten tool needs its choice or call sites renamed, so
+            // an untouched tool set never forces a copy of the body.
+            let body = body.to_mut();
+            if let Some(choice) = body.get_mut("tool_choice") {
+                let name = choice["name"].as_str().unwrap_or("");
+                let namespace = choice["namespace"].as_str();
+                if let Some((alias, _, _, _)) = adapter
                     .entries
                     .iter()
                     .find(|(_, n, ns, _)| n == name && ns.as_deref() == namespace)
                 {
-                    if *custom {
-                        let input = item["input"]
-                            .as_str()
-                            .ok_or("custom tool call requires string input")?;
-                        item["arguments"] = Value::String(json!({"input": input}).to_string());
-                        item.as_object_mut().unwrap().remove("input");
+                    *choice = json!({"type": "function", "name": alias});
+                }
+            }
+            if let Some(items) = body.get_mut("input").and_then(Value::as_array_mut) {
+                for item in items {
+                    if !matches!(
+                        item["type"].as_str(),
+                        Some("function_call" | "custom_tool_call")
+                    ) {
+                        continue;
                     }
-                    item["type"] = json!("function_call");
-                    item["name"] = json!(alias);
-                    item.as_object_mut().unwrap().remove("namespace");
+                    let name = item["name"].as_str().unwrap_or("");
+                    let namespace = item["namespace"].as_str();
+                    if let Some((alias, _, _, custom)) = adapter
+                        .entries
+                        .iter()
+                        .find(|(_, n, ns, _)| n == name && ns.as_deref() == namespace)
+                    {
+                        if *custom {
+                            let input = item["input"]
+                                .as_str()
+                                .ok_or("custom tool call requires string input")?;
+                            item["arguments"] = Value::String(json!({"input": input}).to_string());
+                            item.as_object_mut().unwrap().remove("input");
+                        }
+                        item["type"] = json!("function_call");
+                        item["name"] = json!(alias);
+                        item.as_object_mut().unwrap().remove("namespace");
+                    }
                 }
             }
         }
-        Ok((body, adapter))
+        let adapted = match body {
+            Cow::Borrowed(_) => None,
+            Cow::Owned(value) => Some(value),
+        };
+        Ok((adapted, adapter))
     }
 
     fn add(
@@ -272,6 +292,8 @@ mod tests {
             .reverse();
         let (x, ax) = ChatTools::prepare(&first).unwrap();
         let (y, ay) = ChatTools::prepare(&second).unwrap();
+        let x = x.expect("renamed tools rewrite the body");
+        let y = y.expect("renamed tools rewrite the body");
         assert_eq!(x, y);
         assert_ne!(
             stable_alias(Some("a"), "lookup", false),
@@ -283,6 +305,7 @@ mod tests {
             .unwrap()
             .insert(0, json!({"type":"custom","name":"new_tool"}));
         let (z, _) = ChatTools::prepare(&extended).unwrap();
+        let z = z.expect("renamed tools rewrite the body");
         assert_eq!(x["input"], z["input"]);
         assert_eq!(x["tool_choice"], z["tool_choice"]);
         for tool in x["tools"].as_array().unwrap() {
@@ -311,6 +334,7 @@ mod tests {
             {"type": "custom_tool_call_output", "call_id": "call_1", "output": "ok"}
         ]});
         let (adapted, adapter) = ChatTools::prepare(&body).unwrap();
+        let adapted = adapted.expect("renamed tools rewrite the body");
         assert_eq!(adapted["tools"].as_array().unwrap().len(), 3);
         assert!(
             adapted["tools"]
@@ -352,6 +376,7 @@ mod tests {
                     body["tool_choice"] = choice.clone();
                 }
                 let (adapted, adapter) = ChatTools::prepare(&body).unwrap();
+                let adapted = adapted.expect("dropped web search rewrites the body");
                 assert_eq!(adapted["tools"].as_array().unwrap().len(), 3);
                 assert!(
                     adapted["tools"]
@@ -398,6 +423,33 @@ mod tests {
         .unwrap();
         assert!(error.contains("tools[1]"));
         assert!(error.contains("'file_search'"));
+    }
+
+    #[test]
+    fn unchanged_tool_sets_are_not_copied() {
+        // Already-sorted ordinary function tools need no rewrite, so the caller
+        // keeps using the body it owns.
+        let body = json!({
+            "tools": [
+                {"type": "function", "name": "read"},
+                {"type": "function", "name": "write"}
+            ],
+            "input": "hello"
+        });
+        let (adapted, adapter) = ChatTools::prepare(&body).unwrap();
+        assert!(adapted.is_none());
+        assert!(adapter.entries.is_empty());
+        assert!(ChatTools::prepare(&json!({"input": "no tools"})).unwrap().0.is_none());
+        // Sorting alone changes the emitted declaration order, so it is a rewrite.
+        let unsorted = json!({"tools": [
+            {"type": "function", "name": "write"},
+            {"type": "function", "name": "read"}
+        ]});
+        let (adapted, _) = ChatTools::prepare(&unsorted).unwrap();
+        assert_eq!(
+            adapted.expect("unsorted tools rewrite the body")["tools"][0]["name"],
+            "read"
+        );
     }
 
     #[test]
