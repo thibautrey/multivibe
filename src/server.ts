@@ -865,11 +865,41 @@ app.get("/admin/host/menu-bar/activity", adminGuard, (_req, res) => {
   res.json({ activity: getHostMenuProviderActivity(Date.now(), eligibleIds) ?? null, ...(MULTIVIBE_HOST_APPLICATION ? { deviceSignIn: takeDeviceSignIn() ?? null } : {}) });
 });
 
+/**
+ * The menu-bar app polls this endpoint every 15 s, and an unbounded trace-stats
+ * report costs seconds on a large analytics index. Generated token totals move
+ * slowly, so one report per minute is plenty; concurrent polls share the read.
+ */
+const MENU_BAR_STATS_TTL_MS = 60_000;
+let menuBarStatsCache:
+  | { value: Awaited<ReturnType<typeof traceManager.getTraceStats>>; expiresAt: number }
+  | undefined;
+let menuBarStatsInFlight:
+  | ReturnType<typeof traceManager.getTraceStats>
+  | undefined;
+
+function menuBarTraceStats(): ReturnType<typeof traceManager.getTraceStats> {
+  if (menuBarStatsCache && Date.now() < menuBarStatsCache.expiresAt) {
+    return Promise.resolve(menuBarStatsCache.value);
+  }
+  if (menuBarStatsInFlight) return menuBarStatsInFlight;
+  menuBarStatsInFlight = traceManager
+    .getTraceStats()
+    .then((value) => {
+      menuBarStatsCache = { value, expiresAt: Date.now() + MENU_BAR_STATS_TTL_MS };
+      return value;
+    })
+    .finally(() => {
+      menuBarStatsInFlight = undefined;
+    });
+  return menuBarStatsInFlight;
+}
+
 app.get("/admin/host/menu-bar", adminGuard, async (req, res) => {
   res.setHeader("cache-control", "no-store");
   const [accounts, traceStats, forecast, cloud] = await Promise.all([
     store.listAccounts(),
-    traceManager.getTraceStats(),
+    menuBarTraceStats(),
     quotaResetForecastCache.get().catch(() => undefined),
     hostCloudStatus().catch(() => undefined),
   ]);
