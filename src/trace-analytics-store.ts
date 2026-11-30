@@ -179,6 +179,7 @@ export class TraceAnalyticsStore {
       CREATE TABLE IF NOT EXISTS buckets_by_key (at INTEGER NOT NULL, key TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(at, key));
       CREATE TABLE IF NOT EXISTS usage_buckets (at INTEGER NOT NULL, key TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(at, key));
       CREATE TABLE IF NOT EXISTS recent (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE, payload TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS api_key_last_used (api_key TEXT PRIMARY KEY, at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS cursors (identity TEXT PRIMARY KEY, offset INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS pricing_backfill_hours (at INTEGER PRIMARY KEY);
@@ -619,6 +620,7 @@ export class TraceAnalyticsStore {
       putKeyBucket: db.prepare("INSERT OR REPLACE INTO buckets_by_key VALUES (?,?,?)"),
       getRollup: db.prepare("SELECT payload FROM usage_buckets WHERE at=? AND key=?"),
       putRollup: db.prepare("INSERT OR REPLACE INTO usage_buckets VALUES (?,?,?)"),
+      touchKey: db.prepare("INSERT INTO api_key_last_used(api_key, at) VALUES (?,?) ON CONFLICT(api_key) DO UPDATE SET at = max(at, excluded.at)"),
       markRevision: db.prepare("INSERT INTO entry_revisions VALUES (?,?)"),
       markSessionDirty: db.prepare("INSERT OR REPLACE INTO session_dirty VALUES (?,?)"),
       trimRecent: db.prepare("DELETE FROM recent WHERE seq < COALESCE((SELECT seq FROM recent ORDER BY seq DESC LIMIT 1 OFFSET ?),0)"),
@@ -895,7 +897,7 @@ export class TraceAnalyticsStore {
     const rollups = new Map<string, { at: number; key: string; value: Rollup }>();
     const plan = this.appendPlan ??= TraceAnalyticsStore.appendPlan(this.db);
     const { insert, getEntry, deleteRecent, insertRecent, getBucket, putBucket, getKeyBucket, putKeyBucket,
-      getRollup, putRollup, markRevision, markSessionDirty, trimRecent, putCursor, putMeta, hasCounters } = plan;
+      getRollup, putRollup, touchKey, markRevision, markSessionDirty, trimRecent, putCursor, putMeta, hasCounters } = plan;
     /**
      * An hour is columnar once the migration has rebuilt it (or the whole gate
      * completed); otherwise it keeps the legacy JSON blob so a report never
@@ -941,6 +943,9 @@ export class TraceAnalyticsStore {
           const t = toStatsHistoryEntry(normalized);
           if (!insert.run(t.id, t.at, t.completedAt ?? t.at, sessionKeyOf(t) ?? null, t.application ?? null, t.projectId ?? null, t.clientRequestId ?? t.id, t.traceKind ?? null, JSON.stringify(t), t.apiKeyId ?? null, t.userId ?? null).changes) continue;
           inserted++;
+          // One upsert per attempt keeps the API-key "last used" column an O(1)
+          // read instead of a grouped scan over every entry.
+          if (t.apiKeyId && attempt(t)) touchKey.run(t.apiKeyId, t.at);
           markRevision.run(t.id,this.status.indexed+inserted);
           const sessionKey = attempt(t) ? sessionKeyOf(t) : undefined;
           if (sessionKey) markSessionDirty.run(sessionKey, this.status.indexed + inserted);
@@ -1108,6 +1113,7 @@ export class TraceAnalyticsStore {
         if (await this.consume(previous, true) === true) await unlink(previous).catch((e) => { if (e.code !== "ENOENT") throw e; });
         await this.consume(this.config.filePath, true);
       }
+      this.backfillApiKeyLastUsed();
       await this.backfillKeyBuckets();
       if (this.stopped) return;
       await this.backfillBucketColumns();
@@ -1433,6 +1439,15 @@ export class TraceAnalyticsStore {
    */
   private keyLastUsed(): Record<string, number> {
     const result: Record<string, number> = {};
+    const direct = this.db
+      .prepare("SELECT api_key AS apiKey, at FROM api_key_last_used")
+      .all() as Array<{ apiKey: string; at: number }>;
+    if (direct.length) {
+      for (const row of direct) result[row.apiKey] = Number(row.at);
+      return result;
+    }
+    // A database that has not run the one-time backfill yet still answers, at
+    // the cost of one grouped scan.
     const rows = this.db
       .prepare(
         "SELECT api_key AS apiKey, max(at) AS at FROM entries WHERE api_key IS NOT NULL AND (kind IS NULL OR kind = 'upstream-attempt') GROUP BY api_key",
@@ -1440,6 +1455,26 @@ export class TraceAnalyticsStore {
       .all() as Array<{ apiKey: string; at: number }>;
     for (const row of rows) result[row.apiKey] = Number(row.at);
     return result;
+  }
+
+  /**
+   * Seed the per-key last-used rows once. Appends keep them current, so this
+   * runs at most once per database even when the history is large.
+   */
+  private backfillApiKeyLastUsed() {
+    if (this.db.prepare("SELECT 1 AS present FROM metadata WHERE key='api_key_last_used_v1'").get()) return;
+    const rows = this.db
+      .prepare(
+        "SELECT api_key AS apiKey, max(at) AS at FROM entries WHERE api_key IS NOT NULL AND (kind IS NULL OR kind = 'upstream-attempt') GROUP BY api_key",
+      )
+      .all() as Array<{ apiKey: string; at: number }>;
+    this.db.transaction(() => {
+      const put = this.db.prepare(
+        "INSERT INTO api_key_last_used(api_key, at) VALUES (?,?) ON CONFLICT(api_key) DO UPDATE SET at = max(at, excluded.at)",
+      );
+      for (const row of rows) put.run(row.apiKey, row.at);
+      this.db.prepare("INSERT OR REPLACE INTO metadata VALUES ('api_key_last_used_v1','1')").run();
+    })();
   }
 
   /**
