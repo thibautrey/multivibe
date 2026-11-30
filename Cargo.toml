@@ -1,3 +1,12 @@
 [workspace]
 members = ["rust/proxy-core", "rust/v1-edge"]
 resolver = "2"
+
+# The inference and proxy crates are allocation- and branch-heavy, so cross-crate
+# inlining pays off. Thin LTO keeps the build under a few minutes; a single codegen
+# unit lets the optimiser see every function in a crate. `panic = "abort"` is
+# deliberately not set: the napi-rs bridge in proxy-core relies on unwinding to
+# turn a Rust panic into a JavaScript error instead of killing the Node process.
+[profile.release]
+lto = "thin"
+codegen-units = 1

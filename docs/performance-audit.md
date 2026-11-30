@@ -63,7 +63,7 @@ follows them. "Open" items are still in the backlog below.
 | A4 payload deep clones | Fixed for the Responses path (`prepared_payload` consumes the body); `chat_tools::ChatTools::prepare` still clones |
 | A5 account selection clones | Fixed (`Borrow<Account>`, index-based selection, maps read under the lock) |
 | A6 linear authorization scan | Fixed (SHA-256 digest index) |
-| A7 blocking JSON/zstd on workers | **Open** (no `spawn_blocking`, 100 MiB default body limit) |
+| A7 blocking JSON/zstd on workers | Fixed for decompress, parse and outbound serialise above a 64 KiB threshold (`EDGE_BLOCKING_JSON_THRESHOLD_BYTES`, capped at 16 MiB). A 16 MiB body now stalls a worker 13.1 → 3.8 ms inbound and 25.1 → 3.9 ms outbound. The 100 MiB default body limit is unchanged by design |
 | A8 per-request allocations | Fixed for `header_value`/`normalize_provider`/`cookie_value`/alias keys; the admission metrics mutex is unchanged |
 | A9 trace journal lock + open per record | Fixed (single writer task, persistent handle, acknowledged) |
 | A10 idempotency re-serialisation | **Open** |
@@ -90,7 +90,7 @@ follows them. "Open" items are still in the backlog below.
 | C9 plugin storage | Fixed |
 | C10 trace cache maintenance | Fixed |
 | D dashboard polling | Top offenders cached; `/admin/traces` pagination and `/admin/proxy-api-keys` last-used **open** |
-| E build/deploy configuration | **Open** (no release profile tuning, no mimalloc) |
+| E build/deploy configuration | Thin LTO, one codegen unit and mimalloc landed. `panic = "abort"` is deliberately not set: the napi-rs bridge in `proxy-core` unwinds Rust panics into JavaScript errors. Client timeouts remain as they were (the stream idle timeout landed with B9) |
 
 ## Endpoint inventory
 
@@ -563,11 +563,13 @@ Additional control-plane costs:
 
 | Item | Current | Recommendation |
 | --- | --- | --- |
-| Release profile | No `[profile.release]` in `Cargo.toml` (default `lto = false`, `codegen-units = 16`) | Add `lto = "thin"`, `codegen-units = 1`, `panic = "abort"` |
-| Allocator | System allocator (glibc malloc) in a JSON-heavy, allocation-heavy proxy | Link `mimalloc` (or `jemalloc`); typically 10–30 % on this workload shape |
+| Release profile | `lto = "thin"`, `codegen-units = 1` | Done. `panic = "abort"` stays off because napi-rs unwinds panics across the FFI boundary |
+| Allocator | `mimalloc` as the global allocator | Done |
+| Blocking JSON | `spawn_blocking` above 64 KiB (`EDGE_BLOCKING_JSON_THRESHOLD_BYTES`, ceiling `EDGE_BLOCKING_JSON_MAX_THRESHOLD_BYTES`, 16 MiB) | Done |
 | Request body limit | 100 MiB default (`lib.rs:238`, `:13588`) | 8–16 MiB default, per-route overrides |
 | Upstream client | No `.timeout()` (`lib.rs:7428`) | Add connect/read timeouts plus the streaming idle timeout from B9 |
-| Journal rotation | `TRACE_JOURNAL_MAX_BYTES=0` (never) | Set a default (e.g. 256 MiB) |
+| Journal rotation | 64 MiB in the shipped launchers, 0 in a bare binary | Set `TRACE_JOURNAL_MAX_BYTES` explicitly when running the binary directly |
+| Stream idle timeout | `STREAM_IDLE_TIMEOUT_MS`, 120 s default | Landed with B9 |
 | Analytics retention | None on `entries` | Retention job aligned with the reporting horizon |
 | SQLite | WAL mostly, but `synchronous=FULL` in jobs/plugin storage and latched in analytics | `NORMAL` everywhere except the journal acknowledgement |
 
