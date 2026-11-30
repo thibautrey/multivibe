@@ -70,13 +70,16 @@ export function isVisibleAssistantContentPart(part: any): boolean {
   return part?.type === "output_text" || part?.type === "refusal";
 }
 
+// OpenAI GPT models reject the "minimal" reasoning tier: the current GPT
+// families advertise none/low/medium/high/xhigh/max only. Raise the request to
+// "low", the closest tier they accept.
+function isOpenAIGptModel(id: string): boolean {
+  return /^gpt-/i.test(id);
+}
+
 export function clampReasoningEffort(modelId: string, effort: string): string {
   const id = modelId.includes("/") ? modelId.split("/").pop() || modelId : modelId;
-  if (
-    (id.startsWith("gpt-5.2") || id.startsWith("gpt-5.3")) &&
-    effort === "minimal"
-  )
-    return "low";
+  if (isOpenAIGptModel(id) && effort === "minimal") return "low";
   if (id === "gpt-5.1" && effort === "xhigh") return "high";
   if (id === "gpt-5.1-codex-mini")
     return effort === "high" || effort === "xhigh" ? "high" : "medium";
