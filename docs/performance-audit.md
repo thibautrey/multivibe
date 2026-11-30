@@ -50,6 +50,48 @@ traffic scales linearly. At 10 M req/h the same code needs ≈ 27 cores before a
 provider call, and p50 latency stays around 37 ms even though the provider answers
 instantly. After the fix the same volume needs ≈ 0.24 core, and p50 is 3.4 ms.
 
+## Implementation status
+
+Landed in `107a14af`, `b26ff397`, `42b01077` and the streaming commit that
+follows them. "Open" items are still in the backlog below.
+
+| Finding | Status |
+| --- | --- |
+| A1 store clones per request | Fixed (`Arc<StoreFile>` + `snapshot_shared`) |
+| A2 catalog rebuilt per request | Fixed (memoized per store signature; metadata/pricing published by a background refresher behind `Arc<RwLock<Arc<..>>>`) |
+| A3 catalog signature per request | Fixed (incremental hash, memoized per store generation) |
+| A4 payload deep clones | Fixed for the Responses path (`prepared_payload` consumes the body); `chat_tools::ChatTools::prepare` still clones |
+| A5 account selection clones | Fixed (`Borrow<Account>`, index-based selection, maps read under the lock) |
+| A6 linear authorization scan | Fixed (SHA-256 digest index) |
+| A7 blocking JSON/zstd on workers | **Open** (no `spawn_blocking`, 100 MiB default body limit) |
+| A8 per-request allocations | Fixed for `header_value`/`normalize_provider`/`cookie_value`/alias keys; the admission metrics mutex is unchanged |
+| A9 trace journal lock + open per record | Fixed (single writer task, persistent handle, acknowledged) |
+| A10 idempotency re-serialisation | **Open** |
+| A11 headroom clone before the size check | **Open** |
+| A12 body copied per upstream attempt | Fixed (`Bytes`) |
+| B1 three SSE decoders per event | Fixed (one decode, parsed payload fanned out) |
+| B2 observer without a sink | Fixed (constructed only for a sink or session crediting) |
+| B3 decoder allocations | Fixed (ranges into the buffer, one payload copy) |
+| B4 usage rewriter per event | Fixed (byte guard, refcounted passthrough, one drain per chunk) |
+| B5 quadratic rescans | Fixed (persistent scan cursors) |
+| B6/B7 chunk and frame buffers | Fixed (reused buffer, direct writers, byte-identical tests) |
+| B8 unconditional keepalive | Fixed (built once, idle-only, resettable) |
+| B9 missing upstream idle timeout | Fixed (`STREAM_IDLE_TIMEOUT_MS`, 120 s default) |
+| B10 quadratic tool arguments | Fixed |
+| B11 realtime voice | Mostly fixed; a protocol conversion still frames and reads back |
+| C1 unbounded trace storage | Fixed (rotation confirmed in the container; `entries` and rollups pruned) |
+| C2 analytics write amplification | Partly: prepared statements, `synchronous` scoped, batched appends; counters-as-columns **open** |
+| C3 outbox rewritten per trace | Fixed (debounced and serialized) |
+| C4 accounts.json flush loop | Fixed (one write per interval, compact JSON, `Set` ids, indexed users) |
+| C5 report windows materialised | Fixed (streaming aggregation) |
+| C6 cache cleared on every insert | Fixed (per-action TTLs) |
+| C7 session aggregates | Partly (`turns` is one query per page); `json_extract` aggregates and `temp_store = FILE` remain |
+| C8 job store fsync/purge scans | Fixed |
+| C9 plugin storage | Fixed |
+| C10 trace cache maintenance | Fixed |
+| D dashboard polling | Top offenders cached; `/admin/traces` pagination and `/admin/proxy-api-keys` last-used **open** |
+| E build/deploy configuration | **Open** (no release profile tuning, no mimalloc) |
+
 ## Endpoint inventory
 
 Route registrations found in the tree (production code, tests excluded):
@@ -548,6 +590,16 @@ Additional control-plane costs:
 4. `exposed_models` keeps building fresh for non-hot callers; the hot path and
    model listing use the memoized shared catalog and clone only the entries they
    emit.
+5. Streaming decodes each upstream chunk once into `SseEvent { payload: Option<Value> }`
+   and fans the batch out to the trace observer, the passthrough state and the
+   transformer; the usage rewriter returns the same `Bytes` when a chunk cannot
+   carry usage; keepalive frames are built once and only sent while idle; an
+   upstream silent longer than `STREAM_IDLE_TIMEOUT_MS` (120 s default) fails the
+   stream and releases its leases.
+6. `authorize` indexes keys by SHA-256 digest, account selection borrows instead
+   of cloning, the trace journal is written by one task with a persistent handle,
+   and `jobs`/plugin SQLite use WAL with `synchronous = NORMAL` and the indexes
+   their hot queries need.
 
 Verification:
 
@@ -578,6 +630,16 @@ Per-operation measurements used to size the rest of the backlog:
 | `chat_completions_to_responses` (80 KiB body) | 39 µs |
 | `AdmissionMetrics::record` | 0.03 µs |
 
+Streaming, measured with a temporary probe against the streaming commit:
+
+| Path | Before | After |
+| --- | --- | --- |
+| Decode + parse, 20 events in one chunk (3 decoders, 5 parses per event) | 1 578 allocations | 226 |
+| Same, 40 000 events | 174.6 ms | 25.1 ms |
+| Usage-free 20-event chunk through the cost rewriter | 28 allocations, 3 copies | 1 allocation, 0 copies (same `Bytes` handle) |
+| `response.output_text.delta` frame | 0.64 µs/token | 0.15 µs/token |
+| Chat `content` chunk | 1.27 µs/token | 0.155 µs/token |
+
 Reproduction: the measurement harness was a temporary `#[cfg(test)]` module that
 started `build_router(EdgeState)` against a mock upstream and drove 4 000
 concurrent `POST /v1/chat/completions` (concurrency 32, 8 worker threads). It is
@@ -590,8 +652,8 @@ with the code above.
 
 ## Phase 1 — remove the remaining per-request ceilings (days)
 
-1. Cache the merged+enriched catalog per signature (done) and make the rebuild
-   O(n) with a key→index map (open).
+1. ~~Cache the merged+enriched catalog per signature~~ (done) and make the
+   rebuild O(n) with a key→index map (open).
 2. Move `model_metadata::enrich` and `model_pricing::lookup` off the request path
    into background tasks publishing `Arc` snapshots.
 3. Trace journal through a channel + one writer task; gate trace construction on
