@@ -568,3 +568,203 @@ test("recent-page pages and filters the live tail in SQLite", async t => {
   assert.equal(beyond.total, 30);
   assert.deepEqual(beyond.items, []);
 });
+
+test("session report aggregates keep the exact pre-column output, including the incremental path", async t => {
+  const f = await fixture(t);
+  const alpha: Array<[number, number, number, number, number]> = [
+    [1_200, 0, 0, 100, 0.01], [3_000, 500, 400, 200, 0.02], [6_000, 2_000, 0, 300, 0.03], [1_000, 0, 0, 50, 0.04],
+  ];
+  const beta: Array<[number, number, number, number, number, string]> = [
+    [500, 100, 0, 10, 0.05, "openai"], [90_000, 0, 700, 20, 0.06, "anthropic"], [40_000, 80_000, 0, 30, 0.07, "anthropic"],
+  ];
+  const records: TraceEntry[] = [
+    ...alpha.map((v, i) => ({
+      ...trace(`alpha-${i}`, BASE + i * 1_000), codexSessionId: "session-alpha", clientRequestId: `alpha-turn-${i}`,
+      tokensInput: v[0], tokensInputCached: v[1], tokensInputCacheWrite: v[2], tokensOutput: v[3], tokensTotal: v[0] + v[3], costUsd: v[4],
+      isError: i === 3, status: i === 3 ? 500 : 200, model: i === 2 ? "gpt-5" : "gpt-4o-mini",
+    })),
+    ...beta.map((v, i) => ({
+      ...trace(`beta-${i}`, BASE + 10_000 + i * 1_000), codexSessionId: "session-beta", clientRequestId: `beta-turn-${i}`, projectId: "project-two",
+      tokensInput: v[0], tokensInputCached: v[1], tokensInputCacheWrite: v[2], tokensOutput: v[3], tokensTotal: v[0] + v[3], costUsd: v[4], provider: v[5] as TraceEntry["provider"],
+    })),
+    { ...trace("gamma-0", BASE + 20_000), codexSessionId: "session-gamma", clientRequestId: "gamma-turn-0", projectId: "project-three",
+      usageStatus: "missing", tokensInput: undefined, tokensInputCached: undefined, tokensInputCacheWrite: undefined, tokensOutput: undefined, tokensTotal: undefined, costUsd: 0.08 },
+    { ...trace("gamma-1", BASE + 21_000), codexSessionId: "session-gamma", clientRequestId: "gamma-turn-1", projectId: "project-three",
+      tokensInput: 40_000, tokensInputCached: 10_000, tokensOutput: 400, tokensTotal: 40_400, costUsd: 0.09 },
+    { ...trace("delta-0", BASE + 30_000), codexSessionId: "session-delta", clientRequestId: "delta-turn-0", projectId: "project-one",
+      tokensInput: 800, tokensInputCached: 0, tokensOutput: 80, tokensTotal: 880, costUsd: 0.005 },
+  ];
+  // Captured from the same fixture before the aggregate columns existed.
+  const expectedFirst = {
+    summary: {
+      sessions: 4, turns: 10, attempts: 10, totalAttempts: 10, coverage: 1,
+      initialInputTokensMedian: 1000,
+      initialInputTokenBuckets: { lt1k: 2, "1k-8k": 1, "8k-32k": 0, "32k-64k": 1, "64k-128k": 0, "128k-plus": 0, unknown: 0 },
+      turnsPerSessionMedian: 2.5, cachedInputRatio: 0.5073972602739726, cacheHitTurns: 5, cacheHitRatio: 0.5,
+      inputTokens: 182500, cachedInputTokens: 92600, cacheWriteTokens: 1100, outputTokens: 1190,
+      costUsd: 0.45499999999999996, cacheSavingsUsd: 0,
+    },
+    total: 4,
+    sessions: [
+      { sessionKey: "a0e6c2e0af521cd7f71ebcdf", application: "codex", projectId: "project-two", models: ["gpt-4o-mini"], turns: 3,
+        firstAt: 1790000010000, lastAt: 1790000012000, durationMs: 2000, initialInputTokens: 500, initialInputTokenBucket: "lt1k",
+        inputTokens: 130500, cachedInputTokens: 80100, cacheWriteTokens: 700, outputTokens: 60, totalTokens: 130560,
+        medianInputTokens: 40000, maxInputTokens: 90000, medianOutputTokens: 20, cachedInputRatio: 0.6137931034482759,
+        cacheHitTurns: 2, cacheMissTurns: 1, cacheWriteTurns: 1, contextGrowthTokens: 39500, medianTurnGrowthTokens: 19750,
+        errorTurns: 0, costUsd: 0.18, costUsdWithoutCache: 0.06609899999999999, cacheSavingsUsd: 0 },
+      { sessionKey: "c2b84c947fb8f8e51a28873e", application: "codex", projectId: "project-three", provider: "openai", models: ["gpt-4o-mini"],
+        turns: 2, firstAt: 1790000020000, lastAt: 1790000021000, durationMs: 1000, initialInputTokens: 40000,
+        initialInputTokenBucket: "32k-64k", inputTokens: 40000, cachedInputTokens: 10000, cacheWriteTokens: 0, outputTokens: 400,
+        totalTokens: 40400, medianInputTokens: 40000, maxInputTokens: 40000, medianOutputTokens: 400, cachedInputRatio: 0.25,
+        cacheHitTurns: 1, cacheMissTurns: 0, cacheWriteTurns: 0, contextGrowthTokens: 0, errorTurns: 0,
+        costUsd: 0.16999999999999998, costUsdWithoutCache: 0.08624, cacheSavingsUsd: 0 },
+      { sessionKey: "630d62b91c187831a97e8aea", application: "codex", projectId: "project-one", provider: "openai", models: ["gpt-4o-mini", "gpt-5"],
+        turns: 4, firstAt: 1790000000000, lastAt: 1790000003000, durationMs: 3000, initialInputTokens: 1200,
+        initialInputTokenBucket: "1k-8k", inputTokens: 11200, cachedInputTokens: 2500, cacheWriteTokens: 400, outputTokens: 650,
+        totalTokens: 11850, medianInputTokens: 2100, maxInputTokens: 6000, medianOutputTokens: 150, cachedInputRatio: 0.22321428571428573,
+        cacheHitTurns: 2, cacheMissTurns: 2, cacheWriteTurns: 1, contextGrowthTokens: -200, medianTurnGrowthTokens: 1800,
+        errorTurns: 1, costUsd: 0.1, costUsdWithoutCache: 0.08507, cacheSavingsUsd: 0 },
+      { sessionKey: "c624576ede1880020975d939", application: "codex", projectId: "project-one", provider: "openai", models: ["gpt-4o-mini"],
+        turns: 1, firstAt: 1790000030000, lastAt: 1790000030000, durationMs: 0, initialInputTokens: 800,
+        initialInputTokenBucket: "lt1k", inputTokens: 800, cachedInputTokens: 0, cacheWriteTokens: 0, outputTokens: 80,
+        totalTokens: 880, medianInputTokens: 800, maxInputTokens: 800, medianOutputTokens: 80, cachedInputRatio: 0,
+        cacheHitTurns: 0, cacheMissTurns: 1, cacheWriteTurns: 0, contextGrowthTokens: 0, errorTurns: 0,
+        costUsd: 0.005, costUsdWithoutCache: 0.005, cacheSavingsUsd: 0 },
+    ],
+  };
+  const expectedIncremental = {
+    summary: {
+      sessions: 4, turns: 11, attempts: 11, totalAttempts: 11, coverage: 1,
+      initialInputTokensMedian: 1000,
+      initialInputTokenBuckets: { lt1k: 2, "1k-8k": 1, "8k-32k": 0, "32k-64k": 1, "64k-128k": 0, "128k-plus": 0, unknown: 0 },
+      turnsPerSessionMedian: 3, cachedInputRatio: 0.48123393316195373, cacheHitTurns: 6, cacheHitRatio: 0.5454545454545454,
+      inputTokens: 194500, cachedInputTokens: 93600, cacheWriteTokens: 1100, outputTokens: 1310, costUsd: 0.565, cacheSavingsUsd: 0,
+    },
+    total: 4,
+    sessions: [
+      { sessionKey: "a0e6c2e0af521cd7f71ebcdf", application: "codex", projectId: "project-two", provider: "openai", models: ["gpt-4o-mini"],
+        turns: 4, firstAt: 1790000010000, lastAt: 1790000031000, durationMs: 21000, initialInputTokens: 500,
+        initialInputTokenBucket: "lt1k", inputTokens: 142500, cachedInputTokens: 81100, cacheWriteTokens: 700, outputTokens: 180,
+        totalTokens: 142680, medianInputTokens: 26000, maxInputTokens: 90000, medianOutputTokens: 25, cachedInputRatio: 0.5691228070175438,
+        cacheHitTurns: 3, cacheMissTurns: 1, cacheWriteTurns: 1, contextGrowthTokens: 11500, medianTurnGrowthTokens: -28000,
+        errorTurns: 0, costUsd: 0.29, costUsdWithoutCache: 0.06797099999999999, cacheSavingsUsd: 0 },
+      { sessionKey: "c2b84c947fb8f8e51a28873e", application: "codex", projectId: "project-three", provider: "openai", models: ["gpt-4o-mini"],
+        turns: 2, firstAt: 1790000020000, lastAt: 1790000021000, durationMs: 1000, initialInputTokens: 40000,
+        initialInputTokenBucket: "32k-64k", inputTokens: 40000, cachedInputTokens: 10000, cacheWriteTokens: 0, outputTokens: 400,
+        totalTokens: 40400, medianInputTokens: 40000, maxInputTokens: 40000, medianOutputTokens: 400, cachedInputRatio: 0.25,
+        cacheHitTurns: 1, cacheMissTurns: 0, cacheWriteTurns: 0, contextGrowthTokens: 0, errorTurns: 0,
+        costUsd: 0.16999999999999998, costUsdWithoutCache: 0.08624, cacheSavingsUsd: 0 },
+      { sessionKey: "630d62b91c187831a97e8aea", application: "codex", projectId: "project-one", provider: "openai", models: ["gpt-4o-mini", "gpt-5"],
+        turns: 4, firstAt: 1790000000000, lastAt: 1790000003000, durationMs: 3000, initialInputTokens: 1200,
+        initialInputTokenBucket: "1k-8k", inputTokens: 11200, cachedInputTokens: 2500, cacheWriteTokens: 400, outputTokens: 650,
+        totalTokens: 11850, medianInputTokens: 2100, maxInputTokens: 6000, medianOutputTokens: 150, cachedInputRatio: 0.22321428571428573,
+        cacheHitTurns: 2, cacheMissTurns: 2, cacheWriteTurns: 1, contextGrowthTokens: -200, medianTurnGrowthTokens: 1800,
+        errorTurns: 1, costUsd: 0.1, costUsdWithoutCache: 0.08507, cacheSavingsUsd: 0 },
+      { sessionKey: "c624576ede1880020975d939", application: "codex", projectId: "project-one", provider: "openai", models: ["gpt-4o-mini"],
+        turns: 1, firstAt: 1790000030000, lastAt: 1790000030000, durationMs: 0, initialInputTokens: 800,
+        initialInputTokenBucket: "lt1k", inputTokens: 800, cachedInputTokens: 0, cacheWriteTokens: 0, outputTokens: 80,
+        totalTokens: 880, medianInputTokens: 800, maxInputTokens: 800, medianOutputTokens: 80, cachedInputRatio: 0,
+        cacheHitTurns: 0, cacheMissTurns: 1, cacheWriteTurns: 0, contextGrowthTokens: 0, errorTurns: 0,
+        costUsd: 0.005, costUsdWithoutCache: 0.005, cacheSavingsUsd: 0 },
+    ],
+  };
+  f.store.append(records);
+  const until = BASE + 60_000;
+  assert.deepEqual(f.store.sessions({ untilMs: until }), expectedFirst);
+  f.store.append([{ ...trace("beta-late", BASE + 31_000), codexSessionId: "session-beta", clientRequestId: "beta-turn-3", projectId: "project-two",
+    tokensInput: 12_000, tokensInputCached: 1_000, tokensOutput: 120, tokensTotal: 12_120, costUsd: 0.11 }]);
+  assert.deepEqual(f.store.sessions({ untilMs: until + 1_000 }), expectedIncremental);
+  // Every report row carries the columns its aggregates read, including the
+  // incrementally rewritten one.
+  const db = (f.store as any).db;
+  const rows = db.prepare("SELECT * FROM session_reports").all() as any[];
+  assert.equal(rows.length, 4);
+  for (const row of rows) {
+    const payload = JSON.parse(row.payload);
+    assert.equal(row.turns, payload.turns);
+    assert.equal(row.cost, payload.costUsd);
+    assert.equal(row.input_tokens, payload.inputTokens);
+    assert.equal(row.cached_input_tokens, payload.cachedInputTokens);
+    assert.equal(row.output_tokens, payload.outputTokens);
+    assert.equal(row.cache_hit_turns, payload.cacheHitTurns);
+    assert.equal(row.cache_write_tokens, payload.cacheWriteTokens);
+    assert.equal(row.cache_savings_usd, payload.cacheSavingsUsd);
+    assert.equal(row.initial_input_tokens, payload.initialInputTokens ?? null);
+    assert.equal(row.initial_input_token_bucket, payload.initialInputTokenBucket);
+  }
+  assert.equal(db.pragma("temp_store", { simple: true }), 2, "MEMORY is 2");
+});
+
+test("existing session reports gain aggregate columns and are rebuilt on the next report", async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "multivibe-legacy-reports-"));
+  const config = { dbPath: path.join(dir, "stats.sqlite"), historyFilePath: path.join(dir, "history.jsonl"), filePath: path.join(dir, "journal.jsonl"), externalWriter: false, retentionMax: 3 };
+  const Database = (await import("better-sqlite3")).default;
+  const legacy = new Database(config.dbPath);
+  legacy.exec("CREATE TABLE session_reports (scope TEXT, key TEXT, payload TEXT, cost REAL, turns INTEGER, last_at INTEGER, PRIMARY KEY(scope,key))");
+  legacy.prepare("INSERT INTO session_reports VALUES (?,?,?,?,?,?)").run("old", "old", JSON.stringify({ turns: 1 }), 0, 1, BASE);
+  legacy.close();
+  const store = await TraceAnalyticsStore.open(config);
+  t.after(async () => { await store.close(); await fs.rm(dir, { recursive: true, force: true }); });
+  const columns = new Set(((store as any).db.prepare("PRAGMA table_info(session_reports)").all() as any[]).map(row => String(row.name)));
+  for (const name of ["input_tokens", "cached_input_tokens", "output_tokens", "cache_hit_turns", "cache_write_tokens", "cache_savings_usd", "initial_input_tokens", "initial_input_token_bucket"]) {
+    assert.ok(columns.has(name), `legacy database gains ${name}`);
+  }
+  assert.equal((store as any).db.prepare("SELECT count(*) AS n FROM session_scopes").get().n, 0, "cached report scopes are invalidated so the columns are repopulated");
+  store.append([{ ...trace("legacy-report", BASE), codexSessionId: "session-legacy" }]);
+  (store as any).db.exec("DELETE FROM session_reports");
+  const report = store.sessions({});
+  assert.equal(report.total, 1);
+  const row = (store as any).db.prepare("SELECT * FROM session_reports").get() as any;
+  assert.equal(row.input_tokens, 20, "the rebuilt report populates the new column");
+});
+
+test("user-scoped stats read per-user hourly rollups and match the raw scan", async t => {
+  const f = await fixture(t);
+  f.config.retentionMax = 100;
+  const hour = Math.floor(BASE / HOUR_MS) * HOUR_MS;
+  const records: TraceEntry[] = [];
+  for (let i = 0; i < 40; i += 1) {
+    records.push({ ...trace(`usr-a-${i}`, hour + i * 1_000), userId: "usr_a",
+      tokensInput: 100 + i * 10, tokensInputCached: i % 4, tokensInputCacheWrite: i % 9 === 0 ? 5 : 0,
+      tokensOutput: 10 + i, tokensTotal: 110 + i * 11, costUsd: 0.001 * i, model: i % 2 ? "gpt-4o-mini" : "gpt-5" });
+  }
+  for (let i = 0; i < 15; i += 1) {
+    records.push({ ...trace(`usr-b-${i}`, hour + HOUR_MS + i * 2_000), userId: "usr_b", projectId: "project-b" });
+  }
+  records.push({ ...trace("usr-a-client", hour + HOUR_MS + 30_000), userId: "usr_a", traceKind: "client-request" as const, providerAttempts: 2 });
+  // Equal-count models in first-seen order: the count sort keeps insertion
+  // order for ties, so the rollup must preserve it too.
+  records.push({ ...trace("usr-c-a", hour + 40_000), userId: "usr_c", model: "gpt-5" });
+  records.push({ ...trace("usr-c-b", hour + 41_000), userId: "usr_c", model: "gpt-4o-mini" });
+  for (let i = 0; i < 8; i += 1) records.push({ ...trace(`usr-a-h2-${i}`, hour + 2 * HOUR_MS + i * 1_000), userId: "usr_a" });
+  records.push({ ...trace("anonymous-hour", hour + 5_000) });
+  f.store.append(records);
+  const windows = [
+    { userId: "usr_a", sinceMs: hour, untilMs: hour + 3 * HOUR_MS - 1 },
+    { userId: "usr_a", sinceMs: hour + 1_500, untilMs: hour + HOUR_MS + 2_500 },
+    { userId: "usr_b", sinceMs: hour, untilMs: hour + 3 * HOUR_MS - 1 },
+    { userId: "usr_c", sinceMs: hour, untilMs: hour + 3 * HOUR_MS - 1 },
+    { userId: "usr_a" },
+  ];
+  assert.equal((f.store as any).userBucketsComplete, false);
+  // Before the gate runs, the report is the raw entries scan.
+  const raw = windows.map(args => f.store.stats(args));
+  await f.store.sync();
+  assert.equal((f.store as any).userBucketsComplete, true);
+  assert.deepEqual(windows.map(args => f.store.stats(args)), raw, "the rollup report equals the pre-gate raw scan");
+  const db = (f.store as any).db;
+  assert.ok(Number(db.prepare("SELECT count(*) AS n FROM bucket_user_counters").get().n) > 0);
+  assert.ok(Number(db.prepare("SELECT count(*) AS n FROM bucket_user_samples").get().n) > 0);
+  // A late row inside an hour that was already rebuilt goes through append and
+  // stays exact, including the report's `matched` count.
+  f.store.append([{ ...trace("usr-a-late", hour + 2 * HOUR_MS + 45_000), userId: "usr_a", tokensInput: 777 }]);
+  const late = windows.map(args => f.store.stats(args));
+  (f.store as any).userBucketsComplete = false;
+  const lateRaw = windows.map(args => f.store.stats(args));
+  (f.store as any).userBucketsComplete = true;
+  assert.deepEqual(late, lateRaw, "an incremental append stays exact");
+  // A restart reads the completed gate from metadata.
+  await f.reopen();
+  assert.equal((f.store as any).userBucketsComplete, true);
+  assert.deepEqual(windows.map(args => f.store.stats(args)), late);
+});
