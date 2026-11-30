@@ -1721,6 +1721,13 @@ export class TraceAnalyticsStore {
    * Hidden routes never reach the index (the tracing middleware drops them), so
    * no route filter is needed here.
    */
+  private outputTotal(): number {
+    const row = this.db
+      .prepare("SELECT COALESCE(SUM(tokens_output), 0) AS total FROM bucket_counters")
+      .get() as { total: number } | undefined;
+    return Number(row?.total ?? 0);
+  }
+
   private keyLastUsed(): Record<string, number> {
     const result: Record<string, number> = {};
     const direct = this.db
@@ -1789,6 +1796,10 @@ export class TraceAnalyticsStore {
     if (action === "recent") return (this.db.prepare("SELECT payload FROM recent ORDER BY seq").all() as any[]).map(r=>JSON.parse(r.payload));
     if (action === "recent-page") return this.recentPage(args);
     if (action === "key-last-used") return this.keyLastUsed();
+    // Lifetime generated output tokens. The menu-bar app needs this one number
+    // and used to pay for a full unbounded report (1.7 s on the production
+    // index) every minute; this is a single scan of the hourly counter rows.
+    if (action === "output-total") return this.outputTotal();
     if (action === "trace") { const row=this.db.prepare("SELECT payload FROM recent WHERE id=?").get(args.id) as any; return row ? JSON.parse(row.payload) : null; }
     // Per-user quota accounting reads the index because the Rust edge owns the
     // journal: the in-process completion callback never sees those traces.

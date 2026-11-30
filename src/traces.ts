@@ -2658,6 +2658,18 @@ export function createTraceManager(config: TraceManagerConfig) {
     };
   }
 
+  /**
+   * Lifetime generated output tokens, for the menu-bar badge. The full stats
+   * report costs seconds on a large index; this reads one aggregate.
+   */
+  async function getOutputTokensTotal(): Promise<number> {
+    if (analytics) return Number(await readAnalytics<number>("output-total", {})) || 0;
+    await syncExternalTraces();
+    let total = 0;
+    for (const bucket of statsBuckets.values()) total += bucket.tokensOutput ?? 0;
+    return total;
+  }
+
   async function readTracesLegacy(limit = 200): Promise<TraceEntry[]> {
     if (analytics && config.externalWriter) return (await readTraceWindow()).slice(-Math.max(1, Math.min(limit, legacyLimitMax)));
     await syncExternalTraces();
@@ -2689,6 +2701,7 @@ export function createTraceManager(config: TraceManagerConfig) {
     seedStatsHistoryIfMissing,
     compactTraceStorageIfNeeded,
     getTraceStats,
+    getOutputTokensTotal,
     queryModuleAnalytics,
     appendTrace,
     recordTrace,
