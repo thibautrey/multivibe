@@ -7,7 +7,7 @@ import { sdkAccountModels, sdkModelId, isOpenAIImageModel } from "./catalog.js";
 import { LiveModelCatalog } from "./live-model-catalog.js";
 import type { LiveModelCatalogSource } from "./live-model-catalog.js";
 import type { ModelMetadataCatalog as ModelsDevCatalog } from "../model-metadata/catalog.js";
-import { sdkAccountBaseUrl } from "./providers.js";
+import { sdkAccountBaseUrl, sdkProvider } from "./providers.js";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createSdkModel } from "./models.js";
@@ -246,17 +246,16 @@ export function createSdkAdapterRouter(options: {
     const timeout = setTimeout(abort, 180_000);
     try {
       const account = res.locals.sdkAccount as Account;
-      if (account.sdkProvider !== "openai") {
-        throw new SdkInputError("Decisions require an OpenAI API account");
+      // Decisions is a typed OpenAI-compatible contract, not a model-specific
+      // API. A provider opts in through its reviewed definition and remains
+      // authoritative for the models it implements.
+      if (!sdkProvider(account.sdkProvider)?.decisions) {
+        throw new SdkInputError("Decisions require a provider that supports them");
       }
       let model: string;
       try { model = sdkModelId(account, req.body?.model ?? ""); } catch {
         res.status(404).json({error: {message: "Model is not enabled for this provider account", type: "invalid_request_error", code: "model_not_found"}});
         return;
-      }
-      // OpenAI Decisions exposes a single typed model for the endpoint.
-      if (model !== "gpt-6-luna") {
-        throw new SdkInputError("OpenAI Decisions currently support gpt-6-luna only");
       }
       const {input, questions, stream} = req.body;
       if (!(typeof input === "string" ? input.trim().length : Array.isArray(input) && input.length)

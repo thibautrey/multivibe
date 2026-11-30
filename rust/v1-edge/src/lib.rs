@@ -2343,6 +2343,21 @@ fn account_usable(account: &Account, model: &str, blocked: &HashMap<String, u64>
         .is_none_or(|until| *until <= now)
 }
 
+/// Whether this account may receive the typed `POST /decisions` contract.
+///
+/// Decisions belongs to the OpenAI-compatible surface: the first-party OpenAI
+/// API and operator-configured compatible endpoints are eligible. ChatGPT
+/// subscription, confidential and Cloud accounts stay excluded because they do
+/// not expose this endpoint. The endpoint remains authoritative for the model
+/// identifiers it implements, so no model name is hardcoded here.
+fn account_supports_decisions(account: &Account) -> bool {
+    !account_is_confidential(account)
+        && account.multivibe_cloud != Some(true)
+        && ((normalize_provider(account) == "ai-sdk"
+            && account.sdk_provider.as_deref() == Some("openai"))
+            || normalize_provider(account) == "openai-compatible")
+}
+
 fn usage_percent(window: Option<&UsageWindow>) -> Option<f64> {
     window
         .and_then(|value| value.used_percent)
@@ -9648,15 +9663,7 @@ async fn proxy_inference(
                 });
             }
             if decisions_route {
-                accounts.retain(|account| {
-                    let upstream_model = route.model.split_once('/').map(|(_, model)| model).unwrap_or(&route.model);
-                    let decision_model_ok = upstream_model == "gpt-6-luna";
-                    let decision_provider_ok = (normalize_provider(account) == "ai-sdk"
-                        && account.sdk_provider.as_deref() == Some("openai"))
-                        || normalize_provider(account) == "openai-compatible";
-                    !account_is_confidential(account) && account.multivibe_cloud != Some(true)
-                        && decision_provider_ok && decision_model_ok
-                });
+                accounts.retain(|account| account_supports_decisions(account));
             }
             if image_route {
                 accounts.retain(|account| {
@@ -20396,6 +20403,48 @@ mod tests {
             assert_eq!(client.post(format!("{url}/v1/decisions")).bearer_auth("secret").json(&invalid).send().await.unwrap().status(), StatusCode::BAD_REQUEST);
         }
         assert_eq!(client.post(format!("{url}/v1/decisions")).bearer_auth("secret").header("x-multivibe-execution","defer").json(&payload).send().await.unwrap().status(), StatusCode::BAD_REQUEST);
+        runtime_task.abort(); edge_task.abort();
+        let _ = fs::remove_file(store_path).await; let _ = fs::remove_file(jobs_path).await;
+    }
+
+    #[tokio::test]
+    async fn decisions_route_accepts_a_compatible_endpoint_for_any_model() {
+        let payload = json!({"model":"custom-decision-model", "input":"The gate is open",
+            "questions":[{"type":"predicate","name":"open","instructions":"Is the gate open?"}]});
+        let answer = json!({"id":"dec_custom","object":"decision","model":"custom-decision-model",
+            "answers":[{"type":"predicate","name":"open","probability":0.99}],
+            "usage":{"input_tokens":100,"output_tokens":0}});
+        let expected_body = payload.clone();
+        let expected_answer = answer.clone();
+        let runtime = Router::new()
+            .route("/v1/models", get(|| async { Json(json!({"data":[{"id":"custom-decision-model"}]})) }))
+            .route("/v1/decisions", post(move |headers: HeaderMap, Json(body): Json<Value>| {
+                let answer = answer.clone();
+                let expected_body = expected_body.clone();
+                async move {
+                    assert_eq!(headers["authorization"], "Bearer upstream-token");
+                    assert_eq!(body, expected_body);
+                    Json(answer)
+                }
+            }));
+        let (runtime_url, runtime_task) = start_server(runtime).await;
+        let mut api = account("compatible");
+        api.provider = Some("openai-compatible".to_owned());
+        api.base_url = Some(format!("{runtime_url}/v1"));
+        let store_path = temporary_path("decisions-compatible-store");
+        let jobs_path = temporary_path("decisions-compatible-jobs");
+        fs::write(&store_path, serde_json::to_vec(&store_with_accounts(vec![api])).unwrap()).await.unwrap();
+        let mut config = EdgeConfig::default();
+        config.store_path = store_path.clone();
+        config.jobs_path = jobs_path.clone();
+        config.configured_api_keys = vec![("test".to_owned(), "secret".to_owned())];
+        let (url, edge_task) = start_server(build_router(EdgeState::new(config).await.unwrap())).await;
+        let client = reqwest::Client::new();
+        let result = client.post(format!("{url}/v1/decisions")).bearer_auth("secret").json(&payload).send().await.unwrap();
+        let status = result.status();
+        let body = result.text().await.unwrap();
+        assert_eq!(status, StatusCode::OK, "unexpected body: {body}");
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), expected_answer);
         runtime_task.abort(); edge_task.abort();
         let _ = fs::remove_file(store_path).await; let _ = fs::remove_file(jobs_path).await;
     }
