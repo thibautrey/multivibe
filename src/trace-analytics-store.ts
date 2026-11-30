@@ -4,8 +4,8 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { setImmediate as yieldToQueries } from "node:timers/promises";
 import {
-  normalizeTrace, toStatsHistoryEntry, isHiddenTraceRoute,
-  createEmptyBucket, addTraceToBucket, buildBucketTraceStats,
+  normalizeTrace, toStatsHistoryEntry, isHiddenTraceRoute, stripConversationBody,
+  createEmptyBucket, addTraceToBucket, buildBucketTraceStats, MAX_BUCKET_SAMPLES,
   createUsageAggregate, addTraceToAggregate, finalizeAggregate,
   type TraceEntry, type TraceBucketAggregate, type UsageAggregate, ttftInputTokenBucket,
 } from "./traces.js";
@@ -20,8 +20,92 @@ import { MODEL_PRICING_VERSION, estimateCostUsd } from "./model-pricing.js";
 export const MODELS_DEV_COST_BACKFILL = "models-dev-missing-costs-2026-10-25-v1";
 /** One release migration; entering a new key dimension needs its own buckets. */
 export const KEY_BUCKET_BACKFILL = "api-key-buckets-2026-11-16-v1";
+/**
+ * Additive hourly counters and bounded samples. The legacy `buckets` JSON blob
+ * stays readable: while this gate is running, hours without a counters row are
+ * still reported from the blob, so a large database never blocks on a rewrite.
+ */
+export const BUCKET_COLUMNS_BACKFILL = "bucket_columns_v1";
 type PricingBackfill = { state: "running" | "complete"; cursor: number; upper: number; updated: number; unpriced: number };
 type KeyBucketBackfill = { state: "running" | "complete"; cursor: number; upper: number; scanned: number };
+type BucketColumnsBackfill = { state: "running" | "complete"; cursor: number; upper: number; scanned: number; rebuilt: number };
+
+/** Columnar counters mirror {@link TraceBucketAggregate} sums, without any sample array. */
+type ColumnBucket = {
+  at: number;
+  /** Empty string is the global bucket; otherwise the API-key identity. */
+  key: string;
+  bucket: TraceBucketAggregate;
+  baseRequests: number;
+  baseGroups: Map<string, { samples: number }>;
+};
+type BucketTarget = ColumnBucket & { mode: "columns" | "legacy" };
+
+/**
+ * Hourly counter columns in insertion order. `max` keeps the account-selection
+ * peak, `set` stores bookkeeping counts that are absolute rather than summed.
+ */
+const COUNTER_FIELDS: ReadonlyArray<readonly [string, "sum" | "max" | "set"]> = [
+  ["requests", "sum"],
+  ["upstream_attempts", "sum"],
+  ["retried_requests", "sum"],
+  ["recovered_requests", "sum"],
+  ["requests_with_usage", "sum"],
+  ["requests_with_cost", "sum"],
+  ["unpriced_requests", "sum"],
+  ["errors", "sum"],
+  ["tokens_input", "sum"],
+  ["tokens_input_cached", "sum"],
+  ["tokens_cache_write", "sum"],
+  ["tokens_output", "sum"],
+  ["tokens_total", "sum"],
+  ["cost_usd", "sum"],
+  ["cost_usd_without_cache", "sum"],
+  ["latency_ms_total", "sum"],
+  ["inference_speed_total", "sum"],
+  ["inference_speed_count", "sum"],
+  ["latency_samples", "set"],
+  ["account_attempts", "sum"],
+  ["account_rotations", "sum"],
+  ["account_max_near_limit", "max"],
+  ["account_headroom_total", "sum"],
+  ["account_headroom_samples", "sum"],
+  ["account_reason_sticky", "sum"],
+  ["account_reason_policy_preferred", "sum"],
+  ["account_reason_quota_headroom", "sum"],
+];
+const MODEL_COUNTER_FIELDS = ["requests", "ok_count", "tokens_input", "tokens_input_cached", "tokens_output", "tokens_total", "cost_usd"] as const;
+const TTFT_COUNTER_FIELDS: ReadonlyArray<readonly [string, "sum" | "set"]> = [
+  ["samples", "sum"],
+  ["ttft_samples", "set"],
+  ["input_token_samples", "set"],
+  ["cached_input_tokens", "sum"],
+  ["total_input_tokens", "sum"],
+];
+
+function upsertStatement(table: string, columns: string[], conflict: string, updates: string[]): string {
+  return `INSERT INTO ${table}(${columns.join(",")}) VALUES (${columns.map(() => "?").join(",")})`
+    + ` ON CONFLICT(${conflict}) DO UPDATE SET ${updates.join(", ")}`;
+}
+function counterUpsert(table: string, keyed: boolean): string {
+  const columns = [...(keyed ? ["key"] : []), "at", ...COUNTER_FIELDS.map(([name]) => name)];
+  const updates = COUNTER_FIELDS.map(([name, mode]) =>
+    mode === "max" ? `${name} = max(${name}, excluded.${name})`
+      : mode === "set" ? `${name} = excluded.${name}`
+        : `${name} = ${name} + excluded.${name}`);
+  return upsertStatement(table, columns, keyed ? "key,at" : "at", updates);
+}
+function modelUpsert(table: string, keyed: boolean): string {
+  const columns = [...(keyed ? ["key"] : []), "at", "model", "provider", ...MODEL_COUNTER_FIELDS];
+  return upsertStatement(table, columns, keyed ? "key,at,model,provider" : "at,model,provider",
+    MODEL_COUNTER_FIELDS.map((name) => `${name} = ${name} + excluded.${name}`));
+}
+function ttftUpsert(table: string, keyed: boolean): string {
+  const columns = [...(keyed ? ["key"] : []), "at", "provider", "model", "bucket", ...TTFT_COUNTER_FIELDS.map(([name]) => name)];
+  const updates = TTFT_COUNTER_FIELDS.map(([name, mode]) =>
+    mode === "set" ? `${name} = excluded.${name}` : `${name} = ${name} + excluded.${name}`);
+  return upsertStatement(table, columns, keyed ? "key,at,provider,model,bucket" : "at,provider,model,bucket", updates);
+}
 
 const HOUR = 3_600_000;
 const MIN = -Number.MAX_SAFE_INTEGER;
@@ -67,10 +151,13 @@ export class TraceAnalyticsStore {
   private repricing = false;
   private retyping = false;
   private keyBucketBackfill?: KeyBucketBackfill;
+  private bucketColumnsBackfill?: BucketColumnsBackfill;
+  private bucketColumnsComplete = false;
   private generation = 0;
   private cache = new Map<string, { generation: number; expires: number; value: any }>();
   private lastPruneAt = 0;
   private appendPlan?: ReturnType<typeof TraceAnalyticsStore.appendPlan>;
+  private columnPlan?: ReturnType<typeof TraceAnalyticsStore.columnPlan>;
   status: AnalyticsStatus = { ready: false, indexed: 0, pendingBytes: 0, invalidLines: 0 };
   constructor(private config: { dbPath: string; filePath: string; historyFilePath: string; externalWriter?: boolean; retentionMax: number }, private publish: (status: AnalyticsStatus) => void = () => {}) {
     this.db = new Database(config.dbPath);
@@ -108,6 +195,112 @@ export class TraceAnalyticsStore {
       CREATE TABLE IF NOT EXISTS session_scopes (scope TEXT PRIMARY KEY, revision INTEGER, until_ms INTEGER, accessed INTEGER);
       CREATE TABLE IF NOT EXISTS session_reports (scope TEXT, key TEXT, payload TEXT, cost REAL, turns INTEGER, last_at INTEGER, PRIMARY KEY(scope,key));
       CREATE INDEX IF NOT EXISTS session_reports_page ON session_reports(scope,cost DESC,turns DESC,last_at DESC,key);
+      CREATE TABLE IF NOT EXISTS bucket_counters (
+        at INTEGER PRIMARY KEY,
+        requests INTEGER NOT NULL DEFAULT 0,
+        upstream_attempts INTEGER NOT NULL DEFAULT 0,
+        retried_requests INTEGER NOT NULL DEFAULT 0,
+        recovered_requests INTEGER NOT NULL DEFAULT 0,
+        requests_with_usage INTEGER NOT NULL DEFAULT 0,
+        requests_with_cost INTEGER NOT NULL DEFAULT 0,
+        unpriced_requests INTEGER NOT NULL DEFAULT 0,
+        errors INTEGER NOT NULL DEFAULT 0,
+        tokens_input REAL NOT NULL DEFAULT 0,
+        tokens_input_cached REAL NOT NULL DEFAULT 0,
+        tokens_cache_write REAL NOT NULL DEFAULT 0,
+        tokens_output REAL NOT NULL DEFAULT 0,
+        tokens_total REAL NOT NULL DEFAULT 0,
+        cost_usd REAL NOT NULL DEFAULT 0,
+        cost_usd_without_cache REAL NOT NULL DEFAULT 0,
+        latency_ms_total REAL NOT NULL DEFAULT 0,
+        inference_speed_total REAL NOT NULL DEFAULT 0,
+        inference_speed_count INTEGER NOT NULL DEFAULT 0,
+        latency_samples INTEGER NOT NULL DEFAULT 0,
+        account_attempts INTEGER NOT NULL DEFAULT 0,
+        account_rotations INTEGER NOT NULL DEFAULT 0,
+        account_max_near_limit INTEGER NOT NULL DEFAULT 0,
+        account_headroom_total REAL NOT NULL DEFAULT 0,
+        account_headroom_samples INTEGER NOT NULL DEFAULT 0,
+        account_reason_sticky INTEGER NOT NULL DEFAULT 0,
+        account_reason_policy_preferred INTEGER NOT NULL DEFAULT 0,
+        account_reason_quota_headroom INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE TABLE IF NOT EXISTS bucket_model_counters (
+        at INTEGER NOT NULL, model TEXT NOT NULL, provider TEXT NOT NULL,
+        requests INTEGER NOT NULL DEFAULT 0, ok_count INTEGER NOT NULL DEFAULT 0,
+        tokens_input REAL NOT NULL DEFAULT 0, tokens_input_cached REAL NOT NULL DEFAULT 0,
+        tokens_output REAL NOT NULL DEFAULT 0, tokens_total REAL NOT NULL DEFAULT 0,
+        cost_usd REAL NOT NULL DEFAULT 0,
+        PRIMARY KEY(at, model, provider)
+      );
+      CREATE TABLE IF NOT EXISTS bucket_ttft_counters (
+        at INTEGER NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, bucket TEXT NOT NULL,
+        samples INTEGER NOT NULL DEFAULT 0, ttft_samples INTEGER NOT NULL DEFAULT 0,
+        input_token_samples INTEGER NOT NULL DEFAULT 0,
+        cached_input_tokens REAL NOT NULL DEFAULT 0, total_input_tokens REAL NOT NULL DEFAULT 0,
+        PRIMARY KEY(at, provider, model, bucket)
+      );
+      CREATE TABLE IF NOT EXISTS bucket_samples (
+        at INTEGER NOT NULL, kind TEXT NOT NULL, model TEXT NOT NULL, provider TEXT NOT NULL,
+        bucket TEXT NOT NULL, seq INTEGER NOT NULL, value REAL NOT NULL,
+        PRIMARY KEY(at, kind, model, provider, bucket, seq)
+      );
+      CREATE TABLE IF NOT EXISTS bucket_key_counters (
+        key TEXT NOT NULL, at INTEGER NOT NULL,
+        requests INTEGER NOT NULL DEFAULT 0,
+        upstream_attempts INTEGER NOT NULL DEFAULT 0,
+        retried_requests INTEGER NOT NULL DEFAULT 0,
+        recovered_requests INTEGER NOT NULL DEFAULT 0,
+        requests_with_usage INTEGER NOT NULL DEFAULT 0,
+        requests_with_cost INTEGER NOT NULL DEFAULT 0,
+        unpriced_requests INTEGER NOT NULL DEFAULT 0,
+        errors INTEGER NOT NULL DEFAULT 0,
+        tokens_input REAL NOT NULL DEFAULT 0,
+        tokens_input_cached REAL NOT NULL DEFAULT 0,
+        tokens_cache_write REAL NOT NULL DEFAULT 0,
+        tokens_output REAL NOT NULL DEFAULT 0,
+        tokens_total REAL NOT NULL DEFAULT 0,
+        cost_usd REAL NOT NULL DEFAULT 0,
+        cost_usd_without_cache REAL NOT NULL DEFAULT 0,
+        latency_ms_total REAL NOT NULL DEFAULT 0,
+        inference_speed_total REAL NOT NULL DEFAULT 0,
+        inference_speed_count INTEGER NOT NULL DEFAULT 0,
+        latency_samples INTEGER NOT NULL DEFAULT 0,
+        account_attempts INTEGER NOT NULL DEFAULT 0,
+        account_rotations INTEGER NOT NULL DEFAULT 0,
+        account_max_near_limit INTEGER NOT NULL DEFAULT 0,
+        account_headroom_total REAL NOT NULL DEFAULT 0,
+        account_headroom_samples INTEGER NOT NULL DEFAULT 0,
+        account_reason_sticky INTEGER NOT NULL DEFAULT 0,
+        account_reason_policy_preferred INTEGER NOT NULL DEFAULT 0,
+        account_reason_quota_headroom INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY(key, at)
+      );
+      CREATE TABLE IF NOT EXISTS bucket_key_model_counters (
+        key TEXT NOT NULL, at INTEGER NOT NULL, model TEXT NOT NULL, provider TEXT NOT NULL,
+        requests INTEGER NOT NULL DEFAULT 0, ok_count INTEGER NOT NULL DEFAULT 0,
+        tokens_input REAL NOT NULL DEFAULT 0, tokens_input_cached REAL NOT NULL DEFAULT 0,
+        tokens_output REAL NOT NULL DEFAULT 0, tokens_total REAL NOT NULL DEFAULT 0,
+        cost_usd REAL NOT NULL DEFAULT 0,
+        PRIMARY KEY(key, at, model, provider)
+      );
+      CREATE TABLE IF NOT EXISTS bucket_key_ttft_counters (
+        key TEXT NOT NULL, at INTEGER NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, bucket TEXT NOT NULL,
+        samples INTEGER NOT NULL DEFAULT 0, ttft_samples INTEGER NOT NULL DEFAULT 0,
+        input_token_samples INTEGER NOT NULL DEFAULT 0,
+        cached_input_tokens REAL NOT NULL DEFAULT 0, total_input_tokens REAL NOT NULL DEFAULT 0,
+        PRIMARY KEY(key, at, provider, model, bucket)
+      );
+      CREATE TABLE IF NOT EXISTS bucket_key_samples (
+        key TEXT NOT NULL, at INTEGER NOT NULL, kind TEXT NOT NULL, model TEXT NOT NULL,
+        provider TEXT NOT NULL, bucket TEXT NOT NULL, seq INTEGER NOT NULL, value REAL NOT NULL,
+        PRIMARY KEY(key, at, kind, model, provider, bucket, seq)
+      );
+      CREATE INDEX IF NOT EXISTS bucket_key_counters_at ON bucket_key_counters(at);
+      CREATE INDEX IF NOT EXISTS bucket_key_model_counters_at ON bucket_key_model_counters(at);
+      CREATE INDEX IF NOT EXISTS bucket_key_ttft_counters_at ON bucket_key_ttft_counters(at);
+      CREATE INDEX IF NOT EXISTS bucket_key_samples_at ON bucket_key_samples(at);
+      CREATE TABLE IF NOT EXISTS bucket_backfill_hours (at INTEGER PRIMARY KEY);
     `);
     // Additive migration: existing databases gain the API-key column and index.
     const entryColumns = new Set((this.db.prepare("PRAGMA table_info(entries)").all() as any[]).map(row => String(row.name)));
@@ -125,6 +318,15 @@ export class TraceAnalyticsStore {
       ? (JSON.parse(keyBackfillRow.value) as KeyBucketBackfill)
       : { state: "running", cursor: 0, upper: Number((this.db.prepare("SELECT MAX(rowid) AS id FROM entries").get() as any).id ?? 0), scanned: 0 };
     this.status.keyBucketBackfill = { version: KEY_BUCKET_BACKFILL, ...this.keyBucketBackfill };
+    const columnsBackfillRow = this.db.prepare("SELECT value FROM metadata WHERE key=?").get(BUCKET_COLUMNS_BACKFILL) as { value: string } | undefined;
+    this.bucketColumnsBackfill = columnsBackfillRow
+      ? (JSON.parse(columnsBackfillRow.value) as BucketColumnsBackfill)
+      : { state: "running", cursor: 0, upper: Number((this.db.prepare("SELECT MAX(rowid) AS id FROM entries").get() as any).id ?? 0), scanned: 0, rebuilt: 0 };
+    this.bucketColumnsComplete = this.bucketColumnsBackfill.state === "complete";
+    this.status.bucketColumnsBackfill = { version: BUCKET_COLUMNS_BACKFILL, ...this.bucketColumnsBackfill };
+    // The paged trace list must mirror the hidden-route filter applied by callers.
+    this.db.function("mv_hidden_route", { deterministic: true }, (route: unknown) =>
+      isHiddenTraceRoute(typeof route === "string" ? route : String(route ?? "")) ? 1 : 0);
   }
 
   static async open(config: ConstructorParameters<typeof TraceAnalyticsStore>[0], publish?: (status: AnalyticsStatus) => void) {
@@ -188,6 +390,8 @@ export class TraceAnalyticsStore {
     for (const [key, value] of perKey) insertKey.run(at, key, encode(value));
     const insert = this.db.prepare("INSERT INTO usage_buckets VALUES (?,?,?)");
     for (const [key, rollup] of rollups) insert.run(at, key, JSON.stringify(rollup));
+    // Pricing changes monetary sums, so the columnar counters must be rebuilt too.
+    this.rebuildHourColumns(at);
   }
 
   private async backfillMissingCosts() {
@@ -325,6 +529,81 @@ export class TraceAnalyticsStore {
   }
 
   /**
+   * Rebuild hourly counters and bounded samples from `entries` once, so the
+   * legacy JSON blob is never rewritten at runtime. Work is queued and resumed
+   * through `metadata` + `bucket_backfill_hours`; hours already rebuilt are
+   * removed from the queue, and reads keep using the blob for the rest.
+   */
+  private async backfillBucketColumns() {
+    const progress = this.bucketColumnsBackfill;
+    if (!progress) return;
+    if (progress.state === "complete") { this.bucketColumnsComplete = true; return; }
+    this.bucketColumnsComplete = false;
+    this.status.bucketColumnsBackfill = { version: BUCKET_COLUMNS_BACKFILL, ...progress };
+    this.emit();
+    this.saveMeta(BUCKET_COLUMNS_BACKFILL, JSON.stringify(progress));
+    const scan = this.db.prepare("SELECT rowid AS cursor, at FROM entries WHERE rowid>? AND rowid<=? ORDER BY rowid LIMIT ?");
+    const queue = this.db.prepare("INSERT OR IGNORE INTO bucket_backfill_hours(at) VALUES (?)");
+    while (!this.stopped) {
+      const rows = scan.all(progress.cursor, progress.upper, BATCH) as Array<{ cursor: number; at: number }>;
+      if (!rows.length) break;
+      const next = { ...progress };
+      this.db.transaction(() => {
+        for (const row of rows) { queue.run(Math.floor(row.at / HOUR) * HOUR); next.cursor = row.cursor; next.scanned++; }
+        this.saveMeta(BUCKET_COLUMNS_BACKFILL, JSON.stringify(next));
+      })();
+      Object.assign(progress, next);
+      this.status.bucketColumnsBackfill = { version: BUCKET_COLUMNS_BACKFILL, ...progress };
+      this.emit();
+      await yieldToQueries();
+    }
+    if (this.stopped) return;
+    const peek = this.db.prepare("SELECT at FROM bucket_backfill_hours ORDER BY at LIMIT 8");
+    const drop = this.db.prepare("DELETE FROM bucket_backfill_hours WHERE at=?");
+    while (!this.stopped) {
+      const hours = peek.all() as Array<{ at: number }>;
+      if (!hours.length) break;
+      const next = { ...progress };
+      // Rebuilding one hour reads that hour's entries once and replaces its
+      // counters atomically, so a crash leaves either the old or the new hour.
+      this.db.transaction(() => {
+        for (const row of hours) { this.rebuildHourColumns(row.at); drop.run(row.at); next.rebuilt++; }
+        this.saveMeta(BUCKET_COLUMNS_BACKFILL, JSON.stringify(next));
+      })();
+      Object.assign(progress, next);
+      this.status.bucketColumnsBackfill = { version: BUCKET_COLUMNS_BACKFILL, ...progress };
+      this.emit();
+      await yieldToQueries();
+    }
+    if (this.stopped) return;
+    // Appends made while the gate was running only wrote the legacy blob for
+    // hours the scan had not reached; rebuild those before completing.
+    const missing = this.db.prepare("SELECT DISTINCT (e.at / 3600000) * 3600000 AS at FROM entries e WHERE e.rowid > ? AND NOT EXISTS (SELECT 1 FROM bucket_counters c WHERE c.at = (e.at / 3600000) * 3600000) LIMIT 8");
+    while (!this.stopped) {
+      const hours = missing.all(progress.upper) as Array<{ at: number }>;
+      if (!hours.length) break;
+      const next = { ...progress };
+      this.db.transaction(() => {
+        for (const row of hours) { this.rebuildHourColumns(row.at); next.rebuilt++; }
+        this.saveMeta(BUCKET_COLUMNS_BACKFILL, JSON.stringify(next));
+      })();
+      Object.assign(progress, next);
+      this.status.bucketColumnsBackfill = { version: BUCKET_COLUMNS_BACKFILL, ...progress };
+      this.emit();
+      await yieldToQueries();
+    }
+    if (this.stopped) return;
+    // No yield between this final check and the gate write: no append interleaves.
+    for (const row of missing.all(progress.upper) as Array<{ at: number }>) this.db.transaction(() => this.rebuildHourColumns(row.at))();
+    progress.state = "complete";
+    this.saveMeta(BUCKET_COLUMNS_BACKFILL, JSON.stringify(progress));
+    this.bucketColumnsComplete = true;
+    this.status.bucketColumnsBackfill = { version: BUCKET_COLUMNS_BACKFILL, ...progress };
+    this.generation++; this.cache.clear();
+    this.emit();
+  }
+
+  /**
    * Every statement an append batch needs, prepared once per store instance:
    * the old code re-prepared most of them and one of them per trace.
    */
@@ -345,18 +624,298 @@ export class TraceAnalyticsStore {
       trimRecent: db.prepare("DELETE FROM recent WHERE seq < COALESCE((SELECT seq FROM recent ORDER BY seq DESC LIMIT 1 OFFSET ?),0)"),
       putCursor: db.prepare("INSERT OR REPLACE INTO cursors VALUES (?,?)"),
       putMeta: db.prepare("INSERT OR REPLACE INTO metadata VALUES (?,?)"),
+      hasCounters: db.prepare("SELECT 1 AS present FROM bucket_counters WHERE at=?"),
     };
+  }
+
+  /** Statements shared by the live columnar writes and the hourly rebuild. */
+  private static columnPlan(db: Database.Database) {
+    return {
+      globalCounters: db.prepare("SELECT requests, latency_samples FROM bucket_counters WHERE at=?"),
+      keyCounters: db.prepare("SELECT requests, latency_samples FROM bucket_key_counters WHERE key=? AND at=?"),
+      globalGroups: db.prepare("SELECT provider, model, bucket, samples, ttft_samples, input_token_samples FROM bucket_ttft_counters WHERE at=?"),
+      keyGroups: db.prepare("SELECT provider, model, bucket, samples, ttft_samples, input_token_samples FROM bucket_key_ttft_counters WHERE key=? AND at=?"),
+      globalCounterRow: db.prepare("SELECT * FROM bucket_counters WHERE at=?"),
+      keyCounterRow: db.prepare("SELECT * FROM bucket_key_counters WHERE key=? AND at=?"),
+      globalModelRows: db.prepare("SELECT model, sum(requests) AS requests, sum(ok_count) AS ok_count, sum(tokens_input) AS tokens_input, sum(tokens_input_cached) AS tokens_input_cached, sum(tokens_output) AS tokens_output, sum(tokens_total) AS tokens_total, sum(cost_usd) AS cost_usd FROM bucket_model_counters WHERE at=? GROUP BY model"),
+      keyModelRows: db.prepare("SELECT model, sum(requests) AS requests, sum(ok_count) AS ok_count, sum(tokens_input) AS tokens_input, sum(tokens_input_cached) AS tokens_input_cached, sum(tokens_output) AS tokens_output, sum(tokens_total) AS tokens_total, sum(cost_usd) AS cost_usd FROM bucket_key_model_counters WHERE key=? AND at=? GROUP BY model"),
+      globalGroupRows: db.prepare("SELECT * FROM bucket_ttft_counters WHERE at=?"),
+      keyGroupRows: db.prepare("SELECT * FROM bucket_key_ttft_counters WHERE key=? AND at=?"),
+      globalSampleRows: db.prepare("SELECT kind, model, provider, bucket, seq, value FROM bucket_samples WHERE at=? ORDER BY kind, provider, model, bucket, seq"),
+      keySampleRows: db.prepare("SELECT kind, model, provider, bucket, seq, value FROM bucket_key_samples WHERE key=? AND at=? ORDER BY kind, provider, model, bucket, seq"),
+      globalHours: db.prepare("SELECT at FROM bucket_counters WHERE at>=? AND at<? UNION SELECT at FROM buckets WHERE at>=? AND at<? ORDER BY at"),
+      keyHours: db.prepare("SELECT at FROM bucket_key_counters WHERE key=? AND at>=? AND at<? UNION SELECT at FROM buckets_by_key WHERE key=? AND at>=? AND at<? ORDER BY at"),
+      globalLegacyRow: db.prepare("SELECT payload FROM buckets WHERE at=?"),
+      keyLegacyRow: db.prepare("SELECT payload FROM buckets_by_key WHERE key=? AND at=?"),
+      putGlobalCounters: db.prepare(counterUpsert("bucket_counters", false)),
+      putKeyCounters: db.prepare(counterUpsert("bucket_key_counters", true)),
+      putGlobalModel: db.prepare(modelUpsert("bucket_model_counters", false)),
+      putKeyModel: db.prepare(modelUpsert("bucket_key_model_counters", true)),
+      putGlobalTtft: db.prepare(ttftUpsert("bucket_ttft_counters", false)),
+      putKeyTtft: db.prepare(ttftUpsert("bucket_key_ttft_counters", true)),
+      sampleStatements: new Map<string, Database.Statement>(),
+      clearGlobal: [
+        db.prepare("DELETE FROM bucket_counters WHERE at=?"),
+        db.prepare("DELETE FROM bucket_model_counters WHERE at=?"),
+        db.prepare("DELETE FROM bucket_ttft_counters WHERE at=?"),
+        db.prepare("DELETE FROM bucket_samples WHERE at=?"),
+      ],
+      clearKeys: [
+        db.prepare("DELETE FROM bucket_key_counters WHERE at=?"),
+        db.prepare("DELETE FROM bucket_key_model_counters WHERE at=?"),
+        db.prepare("DELETE FROM bucket_key_ttft_counters WHERE at=?"),
+        db.prepare("DELETE FROM bucket_key_samples WHERE at=?"),
+      ],
+    };
+  }
+
+  /**
+   * Seed a batch bucket from the stored counters so the in-memory reservoir
+   * assigns the exact same sample slots it would have used while appending.
+   * Prior sample values are not loaded: only the new or replaced slots are
+   * written back, and every other stored row keeps its value.
+   */
+  private loadColumnBucket(at: number, key: string | null): ColumnBucket {
+    const plan = this.columnPlan ??= TraceAnalyticsStore.columnPlan(this.db);
+    const keyed = key !== null;
+    const row = (keyed ? plan.keyCounters.get(key, at) : plan.globalCounters.get(at)) as
+      { requests?: number; latency_samples?: number } | undefined;
+    const bucket = createEmptyBucket(at);
+    bucket.requests = Number(row?.requests ?? 0);
+    bucket.latencies = new Array(Math.max(0, Math.min(MAX_BUCKET_SAMPLES, Number(row?.latency_samples ?? 0))));
+    const baseGroups = new Map<string, { samples: number }>();
+    const groups = (keyed ? plan.keyGroups.all(key, at) : plan.globalGroups.all(at)) as Array<{
+      provider: string; model: string; bucket: string; samples: number; ttft_samples: number; input_token_samples: number;
+    }>;
+    for (const group of groups) {
+      const groupKey = JSON.stringify([group.provider, group.model, group.bucket]);
+      const samples = Number(group.samples) || 0;
+      bucket.ttftGroups.set(groupKey, {
+        provider: group.provider as any, model: group.model, inputTokenBucket: group.bucket as any, samples,
+        ttftSamples: new Array(Math.max(0, Math.min(MAX_BUCKET_SAMPLES, Number(group.ttft_samples) || 0))),
+        inputTokenSamples: new Array(Math.max(0, Math.min(MAX_BUCKET_SAMPLES, Number(group.input_token_samples) || 0))),
+        cachedInputTokens: 0, totalInputTokens: 0,
+      });
+      baseGroups.set(groupKey, { samples });
+    }
+    return { at, key: key ?? "", bucket, baseRequests: bucket.requests, baseGroups };
+  }
+
+  /** Incremental counters and samples for one hour, global or per API key. */
+  private writeColumnBucket(target: ColumnBucket) {
+    const plan = this.columnPlan ??= TraceAnalyticsStore.columnPlan(this.db);
+    const keyed = target.key !== "";
+    const bucket = target.bucket;
+    const selection = bucket.accountSelection;
+    const counters = [
+      bucket.requests - target.baseRequests,
+      bucket.upstreamAttempts, bucket.retriedRequests, bucket.recoveredRequests,
+      bucket.requestsWithUsage, bucket.requestsWithCost, bucket.unpricedRequests, bucket.errors,
+      bucket.tokensInput, bucket.tokensInputCached, bucket.tokensCacheWrite ?? 0,
+      bucket.tokensOutput, bucket.tokensTotal,
+      bucket.costUsd, bucket.costUsdWithoutCache, bucket.latencyMsTotal,
+      bucket.inferenceSpeedTotal, bucket.inferenceSpeedCount,
+      bucket.latencies.length,
+      selection.attempts, selection.rotations, selection.maxNearLimit,
+      selection.headroomTotal, selection.headroomSamples,
+      selection.reasonCounts.sticky, selection.reasonCounts["policy-preferred"], selection.reasonCounts["quota-headroom"],
+    ];
+    if (keyed) plan.putKeyCounters.run(target.key, target.at, ...counters);
+    else plan.putGlobalCounters.run(target.at, ...counters);
+    const sampleRows: unknown[][] = [];
+    const pushSample = (kind: string, model: string, provider: string, bucket: string, seq: number, value: number) => {
+      sampleRows.push(keyed
+        ? [target.key, target.at, kind, model, provider, bucket, seq, value]
+        : [target.at, kind, model, provider, bucket, seq, value]);
+    };
+    for (const model of bucket.models.values()) {
+      const values = [target.at, model.model, "", model.count, model.okCount,
+        model.tokensInput, model.tokensInputCached, model.tokensOutput, model.tokensTotal, model.costUsd];
+      if (keyed) plan.putKeyModel.run(target.key, ...values);
+      else plan.putGlobalModel.run(...values);
+    }
+    for (const [groupKey, group] of bucket.ttftGroups) {
+      const base = target.baseGroups.get(groupKey)?.samples ?? 0;
+      const delta = group.samples - base;
+      // An untouched seeded group has no new or replaced sample slots.
+      if (delta <= 0) continue;
+      const values = [target.at, group.provider, group.model, group.inputTokenBucket, delta,
+        group.ttftSamples.length, group.inputTokenSamples.length, group.cachedInputTokens, group.totalInputTokens];
+      if (keyed) plan.putKeyTtft.run(target.key, ...values);
+      else plan.putGlobalTtft.run(...values);
+      for (let seq = 0; seq < group.ttftSamples.length; seq += 1) {
+        const value = group.ttftSamples[seq];
+        if (typeof value === "number") pushSample("ttft", group.model, group.provider, group.inputTokenBucket, seq, value);
+      }
+      for (let seq = 0; seq < group.inputTokenSamples.length; seq += 1) {
+        const value = group.inputTokenSamples[seq];
+        if (typeof value === "number") pushSample("input-token", group.model, group.provider, group.inputTokenBucket, seq, value);
+      }
+    }
+    for (let seq = 0; seq < bucket.latencies.length; seq += 1) {
+      const value = bucket.latencies[seq];
+      if (typeof value === "number") pushSample("latency", "", "", "", seq, value);
+    }
+    this.flushSamples(keyed, sampleRows);
+  }
+
+  /**
+   * Row-by-row sample inserts dominated small batches; a chunked multi-row
+   * statement keeps one prepared statement per size and binds a whole chunk.
+   */
+  private flushSamples(keyed: boolean, rows: unknown[][]) {
+    if (!rows.length) return;
+    const plan = this.columnPlan!;
+    const table = keyed ? "bucket_key_samples" : "bucket_samples";
+    const columns = keyed ? 8 : 7;
+    const chunkSize = 120;
+    for (let start = 0; start < rows.length; start += chunkSize) {
+      const chunk = rows.slice(start, start + chunkSize);
+      const id = `${table}:${columns}:${chunk.length}`;
+      let statement = plan.sampleStatements.get(id);
+      if (!statement) {
+        const tuple = `(${Array(columns).fill("?").join(",")})`;
+        const names = keyed
+          ? "key,at,kind,model,provider,bucket,seq,value"
+          : "at,kind,model,provider,bucket,seq,value";
+        statement = this.db.prepare(`INSERT OR REPLACE INTO ${table}(${names}) VALUES ${Array(chunk.length).fill(tuple).join(",")}`);
+        plan.sampleStatements.set(id, statement);
+      }
+      statement.run(...(chunk.flat() as any[]));
+    }
+  }
+
+  /** Full idempotent rebuild of one hour, used by the migration and by cost repricing. */
+  private rebuildHourColumns(at: number) {
+    const plan = this.columnPlan ??= TraceAnalyticsStore.columnPlan(this.db);
+    const global = createEmptyBucket(at);
+    const perKey = new Map<string, TraceBucketAggregate>();
+    for (const row of this.db.prepare("SELECT payload FROM entries WHERE at>=? AND at<?").iterate(at, at + HOUR) as Iterable<{ payload: string }>) {
+      const t = JSON.parse(row.payload) as TraceEntry;
+      addTraceToBucket(global, t);
+      const key = t.apiKeyId ?? "unattributed";
+      let bucket = perKey.get(key);
+      if (!bucket) { bucket = createEmptyBucket(at); perKey.set(key, bucket); }
+      addTraceToBucket(bucket, t);
+    }
+    for (const statement of plan.clearGlobal) statement.run(at);
+    for (const statement of plan.clearKeys) statement.run(at);
+    this.writeColumnBucket({ at, key: "", bucket: global, baseRequests: 0, baseGroups: new Map() });
+    for (const [key, bucket] of perKey) this.writeColumnBucket({ at, key, bucket, baseRequests: 0, baseGroups: new Map() });
+  }
+
+  /** Hydrate one hour from the counter tables; undefined when it is not migrated yet. */
+  private hydrateColumnBucket(at: number, key?: string): TraceBucketAggregate | undefined {
+    const plan = this.columnPlan ??= TraceAnalyticsStore.columnPlan(this.db);
+    const keyed = typeof key === "string";
+    const row = (keyed ? plan.keyCounterRow.get(key, at) : plan.globalCounterRow.get(at)) as any;
+    if (!row) return undefined;
+    const bucket = createEmptyBucket(Number(row.at));
+    bucket.requests = Number(row.requests) || 0;
+    bucket.upstreamAttempts = Number(row.upstream_attempts) || 0;
+    bucket.retriedRequests = Number(row.retried_requests) || 0;
+    bucket.recoveredRequests = Number(row.recovered_requests) || 0;
+    bucket.requestsWithUsage = Number(row.requests_with_usage) || 0;
+    bucket.requestsWithCost = Number(row.requests_with_cost) || 0;
+    bucket.unpricedRequests = Number(row.unpriced_requests) || 0;
+    bucket.errors = Number(row.errors) || 0;
+    bucket.tokensInput = Number(row.tokens_input) || 0;
+    bucket.tokensInputCached = Number(row.tokens_input_cached) || 0;
+    bucket.tokensCacheWrite = Number(row.tokens_cache_write) || 0;
+    bucket.tokensOutput = Number(row.tokens_output) || 0;
+    bucket.tokensTotal = Number(row.tokens_total) || 0;
+    bucket.costUsd = Number(row.cost_usd) || 0;
+    bucket.costUsdWithoutCache = Number(row.cost_usd_without_cache) || 0;
+    bucket.latencyMsTotal = Number(row.latency_ms_total) || 0;
+    bucket.inferenceSpeedTotal = Number(row.inference_speed_total) || 0;
+    bucket.inferenceSpeedCount = Number(row.inference_speed_count) || 0;
+    bucket.accountSelection = {
+      attempts: Number(row.account_attempts) || 0,
+      rotations: Number(row.account_rotations) || 0,
+      maxNearLimit: Number(row.account_max_near_limit) || 0,
+      headroomTotal: Number(row.account_headroom_total) || 0,
+      headroomSamples: Number(row.account_headroom_samples) || 0,
+      reasonCounts: {
+        sticky: Number(row.account_reason_sticky) || 0,
+        "policy-preferred": Number(row.account_reason_policy_preferred) || 0,
+        "quota-headroom": Number(row.account_reason_quota_headroom) || 0,
+      },
+    };
+    for (const model of (keyed ? plan.keyModelRows.all(key, at) : plan.globalModelRows.all(at)) as any[]) {
+      bucket.models.set(model.model, {
+        model: model.model, count: Number(model.requests) || 0, okCount: Number(model.ok_count) || 0,
+        tokensInput: Number(model.tokens_input) || 0, tokensInputCached: Number(model.tokens_input_cached) || 0,
+        tokensOutput: Number(model.tokens_output) || 0, tokensTotal: Number(model.tokens_total) || 0,
+        costUsd: Number(model.cost_usd) || 0,
+      });
+    }
+    for (const group of (keyed ? plan.keyGroupRows.all(key, at) : plan.globalGroupRows.all(at)) as any[]) {
+      bucket.ttftGroups.set(JSON.stringify([group.provider, group.model, group.bucket]), {
+        provider: group.provider as any, model: group.model, inputTokenBucket: group.bucket as any,
+        samples: Number(group.samples) || 0, ttftSamples: [], inputTokenSamples: [],
+        cachedInputTokens: Number(group.cached_input_tokens) || 0,
+        totalInputTokens: Number(group.total_input_tokens) || 0,
+      });
+    }
+    for (const sample of (keyed ? plan.keySampleRows.all(key, at) : plan.globalSampleRows.all(at)) as any[]) {
+      const value = Number(sample.value);
+      if (sample.kind === "latency") { bucket.latencies[Number(sample.seq)] = value; continue; }
+      const group = bucket.ttftGroups.get(JSON.stringify([sample.provider, sample.model, sample.bucket]));
+      if (!group) continue;
+      if (sample.kind === "ttft") group.ttftSamples[Number(sample.seq)] = value;
+      else if (sample.kind === "input-token") group.inputTokenSamples[Number(sample.seq)] = value;
+    }
+    return bucket;
+  }
+
+  /**
+   * Full hours from the columnar tables in ascending order, falling back to the
+   * legacy JSON blob for any hour the migration has not reached yet.
+   */
+  private *fullHourBuckets(firstFull: number, fullEnd: number, apiKeyId?: string): Generator<TraceBucketAggregate> {
+    if (!(firstFull < fullEnd)) return;
+    const plan = this.columnPlan ??= TraceAnalyticsStore.columnPlan(this.db);
+    const keyed = typeof apiKeyId === "string";
+    const hours = (keyed
+      ? plan.keyHours.all(apiKeyId, firstFull, fullEnd, apiKeyId, firstFull, fullEnd)
+      : plan.globalHours.all(firstFull, fullEnd, firstFull, fullEnd)) as Array<{ at: number }>;
+    for (const { at } of hours) {
+      const bucket = keyed ? this.hydrateColumnBucket(at, apiKeyId) : this.hydrateColumnBucket(at);
+      if (bucket) { yield bucket; continue; }
+      const legacy = (keyed ? plan.keyLegacyRow.get(apiKeyId, at) : plan.globalLegacyRow.get(at)) as { payload: string } | undefined;
+      if (legacy) yield decode(legacy.payload);
+    }
   }
 
   /** Entries, deduplication, aggregates and input cursor commit in one transaction. */
   append(entries: TraceEntry[], cursor?: { identity: string; offset: number }, journal = false) {
     if (!entries.length) return;
-    const buckets = new Map<number, TraceBucketAggregate>();
-    const keyBuckets = new Map<string, { at: number; key: string; value: TraceBucketAggregate }>();
+    const targets = new Map<string, BucketTarget>();
+    const hourModes = new Map<number, "columns" | "legacy">();
     const rollups = new Map<string, { at: number; key: string; value: Rollup }>();
     const plan = this.appendPlan ??= TraceAnalyticsStore.appendPlan(this.db);
     const { insert, getEntry, deleteRecent, insertRecent, getBucket, putBucket, getKeyBucket, putKeyBucket,
-      getRollup, putRollup, markRevision, markSessionDirty, trimRecent, putCursor, putMeta } = plan;
+      getRollup, putRollup, markRevision, markSessionDirty, trimRecent, putCursor, putMeta, hasCounters } = plan;
+    /**
+     * An hour is columnar once the migration has rebuilt it (or the whole gate
+     * completed); otherwise it keeps the legacy JSON blob so a report never
+     * mixes a partial counters row with missing history.
+     */
+    const target = (hour: number, key: string | null): BucketTarget => {
+      let mode = hourModes.get(hour);
+      if (!mode) { mode = this.bucketColumnsComplete || !!hasCounters.get(hour) ? "columns" : "legacy"; hourModes.set(hour, mode); }
+      const id = `${hour}:${key ?? ""}`;
+      let entry = targets.get(id);
+      if (!entry) {
+        if (mode === "columns") entry = { ...this.loadColumnBucket(hour, key), mode };
+        else {
+          const row = key === null ? getBucket.get(hour) : getKeyBucket.get(hour, key) as any;
+          entry = { at: hour, key: key ?? "", bucket: row ? decode(row.payload) : createEmptyBucket(hour), baseRequests: 0, baseGroups: new Map(), mode };
+        }
+        targets.set(id, entry);
+      }
+      return entry;
+    };
     // An acknowledged Rust segment may be deleted: its cursor and entries must
     // survive power loss together, not merely a process restart. Only the
     // journal transaction pays for FULL fsyncs; the connection returns to
@@ -386,20 +945,13 @@ export class TraceAnalyticsStore {
           const sessionKey = attempt(t) ? sessionKeyOf(t) : undefined;
           if (sessionKey) markSessionDirty.run(sessionKey, this.status.indexed + inserted);
           const hour = Math.floor(t.at / HOUR) * HOUR;
-          let bucket = buckets.get(hour);
-          if (!bucket) { const row = getBucket.get(hour) as any; bucket = row ? decode(row.payload) : createEmptyBucket(hour); buckets.set(hour, bucket!); }
-          addTraceToBucket(bucket!, t);
+          // Counters and samples are updated in place; only unmigrated hours
+          // still decode and re-encode the hourly JSON blob.
+          addTraceToBucket(target(hour, null).bucket, t);
           // Per-key hourly buckets keep key-filtered stats bounded to the key's own
           // hours instead of scanning raw entries for the whole range.
           const keyId = t.apiKeyId ?? "unattributed";
-          const keyCombined = `${hour}:${keyId}`;
-          let keyBucket = keyBuckets.get(keyCombined);
-          if (!keyBucket) {
-            const row = getKeyBucket.get(hour, keyId) as any;
-            keyBucket = { at: hour, key: keyId, value: row ? decode(row.payload) : createEmptyBucket(hour) };
-            keyBuckets.set(keyCombined, keyBucket);
-          }
-          addTraceToBucket(keyBucket.value, t);
+          addTraceToBucket(target(hour, keyId).bucket, t);
           if (!attempt(t)) continue;
           const key = JSON.stringify([t.accountId, t.route, t.application, t.apiKeyId, t.projectId, t.model]);
           const combined = `${hour}:${key}`;
@@ -413,9 +965,11 @@ export class TraceAnalyticsStore {
           addTraceToAggregate(rollup.value.usage, t);
           addTrace(rollup.value.project, t);
         }
-        for (const [at, bucket] of buckets) putBucket.run(at, encode(bucket));
-        // (at, key) is the primary key, so replacements are idempotent.
-        for (const entry of keyBuckets.values()) putKeyBucket.run(entry.at, entry.key, encode(entry.value));
+        for (const entry of targets.values()) {
+          if (entry.mode === "columns") this.writeColumnBucket(entry);
+          else if (entry.key === "") putBucket.run(entry.at, encode(entry.bucket));
+          else putKeyBucket.run(entry.at, entry.key, encode(entry.bucket));
+        }
         for (const r of rollups.values()) putRollup.run(r.at, r.key, JSON.stringify(r.value));
         if (journal) trimRecent.run(Math.max(0, this.config.retentionMax - 1));
         if (cursor) putCursor.run(cursor.identity, cursor.offset);
@@ -459,6 +1013,11 @@ export class TraceAnalyticsStore {
     const dropUsage = this.db.prepare("DELETE FROM usage_buckets WHERE rowid IN (SELECT rowid FROM usage_buckets WHERE at < ? LIMIT ?)");
     const dropKeyBuckets = this.db.prepare("DELETE FROM buckets_by_key WHERE rowid IN (SELECT rowid FROM buckets_by_key WHERE at < ? LIMIT ?)");
     const dropBuckets = this.db.prepare("DELETE FROM buckets WHERE rowid IN (SELECT rowid FROM buckets WHERE at < ? LIMIT ?)");
+    const dropColumnTables = [
+      "bucket_counters", "bucket_model_counters", "bucket_ttft_counters", "bucket_samples",
+      "bucket_key_counters", "bucket_key_model_counters", "bucket_key_ttft_counters", "bucket_key_samples",
+    ].map(table => this.db.prepare(`DELETE FROM ${table} WHERE rowid IN (SELECT rowid FROM ${table} WHERE at < ? LIMIT ?)`));
+    const dropBackfillHours = this.db.prepare("DELETE FROM bucket_backfill_hours WHERE at < ?");
     const hourHorizon = Math.floor(horizon / HOUR) * HOUR;
     let traces = 0;
     try {
@@ -474,9 +1033,10 @@ export class TraceAnalyticsStore {
         traces += rows.length;
         if (rows.length < RETENTION_BATCH) break;
       }
-      for (const statement of [dropUsage, dropKeyBuckets, dropBuckets]) {
+      for (const statement of [dropUsage, dropKeyBuckets, dropBuckets, ...dropColumnTables]) {
         while (!this.stopped) { if (statement.run(hourHorizon, RETENTION_BATCH).changes < RETENTION_BATCH) break; }
       }
+      dropBackfillHours.run(hourHorizon);
     } finally {
       // A partial sweep is safe: the next hourly run resumes from the same horizon.
       if (traces) console.info(`Trace analytics retention: pruned ${traces} trace row(s) older than ${days} day(s)`);
@@ -550,6 +1110,8 @@ export class TraceAnalyticsStore {
       }
       await this.backfillKeyBuckets();
       if (this.stopped) return;
+      await this.backfillBucketColumns();
+      if (this.stopped) return;
       await this.backfillMissingCosts();
       if (this.stopped) return;
       this.pruneExpired();
@@ -608,20 +1170,20 @@ export class TraceAnalyticsStore {
     const { firstFull, fullEnd, edge } = this.edgeAndHours(args);
     const edges = new Map<number, TraceBucketAggregate>();
     for (const t of edge) { const hour=Math.floor(t.at/HOUR)*HOUR; const bucket=edges.get(hour)??createEmptyBucket(hour);addTraceToBucket(bucket,t);edges.set(hour,bucket); }
-    const db=this.db;
-    // A key filter cannot use the global hourly buckets; its own durable
-    // per-key buckets keep the query bounded to that key's hours.
     const keyFilter = args.apiKeyId;
+    const self = this;
+    // A key filter cannot use the global hourly rows; its own per-key counters
+    // keep the query bounded to that key's hours.
     function* buckets(): Generator<TraceBucketAggregate> {
-      const edgeHours=[...edges.values()].sort((a,b)=>a.at-b.at);
+      const edgeHours = [...edges.values()].sort((a, b) => a.at - b.at);
       if (keyFilter) {
-        for(const bucket of edgeHours) yield bucket;
-        for(const row of db.prepare("SELECT payload FROM buckets_by_key WHERE key=? AND at>=? AND at<? ORDER BY at").iterate(keyFilter,firstFull,fullEnd) as Iterable<any>) yield decode(row.payload);
+        for (const bucket of edgeHours) yield bucket;
+        yield* self.fullHourBuckets(firstFull, fullEnd, keyFilter);
         return;
       }
-      for(const bucket of edgeHours) if(bucket.at<firstFull)yield bucket;
-      for(const row of db.prepare("SELECT payload FROM buckets WHERE at>=? AND at<? ORDER BY at").iterate(firstFull,fullEnd) as Iterable<any>) yield decode(row.payload);
-      for(const bucket of edgeHours) if(bucket.at>=firstFull)yield bucket;
+      for (const bucket of edgeHours) if (bucket.at < firstFull) yield bucket;
+      yield* self.fullHourBuckets(firstFull, fullEnd);
+      for (const bucket of edgeHours) if (bucket.at >= firstFull) yield bucket;
     }
     return buildBucketTraceStats(buckets(),this.status.indexed,args.sinceMs,args.untilMs);
   }
@@ -862,12 +1424,52 @@ export class TraceAnalyticsStore {
     return { next, traces, count: rows.length };
   }
 
+  /** Last activity per API-key identity, without building any usage dimension. */
+  /**
+   * Last activity per API key. Only provider attempts count, exactly like the
+   * legacy fallback: a key that only lists models must not look "used".
+   * Hidden routes never reach the index (the tracing middleware drops them), so
+   * no route filter is needed here.
+   */
+  private keyLastUsed(): Record<string, number> {
+    const result: Record<string, number> = {};
+    const rows = this.db
+      .prepare(
+        "SELECT api_key AS apiKey, max(at) AS at FROM entries WHERE api_key IS NOT NULL AND (kind IS NULL OR kind = 'upstream-attempt') GROUP BY api_key",
+      )
+      .all() as Array<{ apiKey: string; at: number }>;
+    for (const row of rows) result[row.apiKey] = Number(row.at);
+    return result;
+  }
+
+  /**
+   * One page of the live trace tail. Filters, ordering and counting happen in
+   * SQLite; only the requested page is parsed, instead of the whole window.
+   */
+  private recentPage(args: { limit?: number; offset?: number; sinceMs?: number; untilMs?: number; projectId?: string; userId?: string }) {
+    const limit = Math.max(1, Math.min(500, Math.floor(Number(args.limit) || 100)));
+    const offset = Math.max(0, Math.floor(Number(args.offset) || 0));
+    const clauses = ["mv_hidden_route(json_extract(payload,'$.route')) = 0"];
+    const params: unknown[] = [];
+    if (typeof args.sinceMs === "number" && Number.isFinite(args.sinceMs)) { clauses.push("json_extract(payload,'$.at') >= ?"); params.push(args.sinceMs); }
+    if (typeof args.untilMs === "number" && Number.isFinite(args.untilMs)) { clauses.push("json_extract(payload,'$.at') <= ?"); params.push(args.untilMs); }
+    if (typeof args.projectId === "string" && args.projectId.trim()) { clauses.push("json_extract(payload,'$.projectId') = ?"); params.push(args.projectId.trim()); }
+    if (typeof args.userId === "string" && args.userId.trim()) { clauses.push("json_extract(payload,'$.userId') = ?"); params.push(args.userId.trim()); }
+    const where = clauses.join(" AND ");
+    const total = Number((this.db.prepare(`SELECT count(*) AS n FROM recent WHERE ${where}`).get(...params) as any)?.n ?? 0);
+    const rows = this.db.prepare(`SELECT payload FROM recent WHERE ${where} ORDER BY json_extract(payload,'$.at') DESC, seq ASC LIMIT ? OFFSET ?`)
+      .all(...params, limit, offset) as Array<{ payload: string }>;
+    return { items: rows.map(row => stripConversationBody(JSON.parse(row.payload) as TraceEntry)), total };
+  }
+
   query(action: string, args: any): any {
     if (action === "append") { this.append(args.entries); return; }
     if (action === "status") return this.status;
     if (this.repricing) throw new Error("Analytics cost backfill is in progress");
     if (this.retyping) throw new Error("Analytics API-key backfill is in progress");
     if (action === "recent") return (this.db.prepare("SELECT payload FROM recent ORDER BY seq").all() as any[]).map(r=>JSON.parse(r.payload));
+    if (action === "recent-page") return this.recentPage(args);
+    if (action === "key-last-used") return this.keyLastUsed();
     if (action === "trace") { const row=this.db.prepare("SELECT payload FROM recent WHERE id=?").get(args.id) as any; return row ? JSON.parse(row.payload) : null; }
     // Per-user quota accounting reads the index because the Rust edge owns the
     // journal: the in-process completion callback never sees those traces.

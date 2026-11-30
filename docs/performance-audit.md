@@ -80,7 +80,7 @@ follows them. "Open" items are still in the backlog below.
 | B10 quadratic tool arguments | Fixed |
 | B11 realtime voice | Mostly fixed; a protocol conversion still frames and reads back |
 | C1 unbounded trace storage | Fixed (rotation confirmed in the container; `entries` and rollups pruned) |
-| C2 analytics write amplification | Partly: prepared statements, `synchronous` scoped, batched appends; counters-as-columns **open** |
+| C2 analytics write amplification | Fixed: counters and per-model rollups are columns updated with one upsert per hour, sample reservoirs moved to rows, the per-batch bucket JSON encode is gone for migrated hours, and a resumable gate backfills existing hours with a per-hour fallback to the legacy blob. Append p50 105 → 72 ms and p90 166 → 85 ms on a 753 KiB blob; reports are deeply identical to the legacy path on a fixture |
 | C3 outbox rewritten per trace | Fixed (debounced and serialized) |
 | C4 accounts.json flush loop | Fixed (one write per interval, compact JSON, `Set` ids, indexed users) |
 | C5 report windows materialised | Fixed (streaming aggregation) |
@@ -89,7 +89,7 @@ follows them. "Open" items are still in the backlog below.
 | C8 job store fsync/purge scans | Fixed |
 | C9 plugin storage | Fixed |
 | C10 trace cache maintenance | Fixed |
-| D dashboard polling | Top offenders cached; `/admin/traces` pagination and `/admin/proxy-api-keys` last-used **open** |
+| D dashboard polling | Fixed, including `/admin/traces` (filters, ordering, `COUNT(*)` and the page slice in SQLite; header stats from the hourly rollups) and `/admin/proxy-api-keys` (`key-last-used` grouped query instead of the whole usage report) |
 | E build/deploy configuration | Thin LTO, one codegen unit and mimalloc landed. `panic = "abort"` is deliberately not set: the napi-rs bridge in `proxy-core` unwinds Rust panics into JavaScript errors. Client timeouts remain as they were (the stream idle timeout landed with B9) |
 
 ## Endpoint inventory

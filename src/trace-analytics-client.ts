@@ -10,6 +10,7 @@ export type AnalyticsStatus = {
   error?: string;
   pricingBackfill?: { version: string; state: "running" | "complete"; cursor: number; upper: number; updated: number; unpriced: number };
   keyBucketBackfill?: { version: string; state: "running" | "complete"; cursor: number; upper: number; scanned: number };
+  bucketColumnsBackfill?: { version: string; state: "running" | "complete"; cursor: number; upper: number; scanned: number; rebuilt: number };
 };
 
 /** One bounded RPC queue and one worker per store, never one full scan per viewer. */
@@ -78,9 +79,10 @@ export class TraceAnalyticsClient {
 
   /**
    * Batch ingestion. One RPC (and one SQLite transaction in the worker) commits
-   * a whole chunk, so the hourly buckets are decoded and encoded once per batch
-   * instead of once per trace. Repeated identical appends are not deduplicated:
-   * the insert is idempotent per trace id anyway.
+   * a whole chunk. Migrated hours update hourly counters and bounded samples in
+   * place; only an hour the migration has not rebuilt yet decodes its JSON blob.
+   * Repeated identical appends are not deduplicated: the insert is idempotent
+   * per trace id anyway.
    */
   async appendTraces(entries: unknown[]): Promise<void> {
     if (!entries.length) return;

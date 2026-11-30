@@ -17,6 +17,10 @@ When the historical import has not finished, statistics endpoints return 503 wit
 
 Complete hours use persistent trace and dimension aggregates. Only partial edge hours visit indexed raw entries, so short-window queries do not decode the entire lifetime history. Average inference speed stores a sum and count. Latency percentiles use bounded samples and are estimates; token counts, request counts and monetary sums are not sampled.
 
+Hourly sums live in SQLite columns rather than in one JSON document per hour. `bucket_counters` holds the request, error, token, cost and inference totals; `bucket_model_counters` holds per-model sums; `bucket_ttft_counters` holds per-provider/model input-bucket sums; and `bucket_samples` holds the bounded latency, TTFT and median-input-token reservoir (2 000 values per group). Appends update these rows with additive upserts, so a batch never decodes or re-encodes the samples already stored for that hour. The previous `buckets` and `buckets_by_key` JSON blobs remain readable. The one-time `bucket_columns_v1` migration queues the hours found in `entries` and rebuilds them in bounded, resumable batches with progress in `metadata`; reports keep reading the legacy blob for any hour that has not been rebuilt yet. Per-key counter rows serve API-key-filtered statistics. The `usage` and session reports keep reading their dimensional rollup tables, which never carried the per-trace sample arrays.
+
+`/admin/traces` pages the live tail in SQLite through the `recent-page` action, and `/admin/proxy-api-keys` reads `key-last-used` instead of building a full usage report for one timestamp.
+
 Session reports are stored for up to four filter windows. New events mark their session dirty; subsequent requests rebuild only affected sessions. Oversized sessions persist turn reduction to SQLite instead of retaining all turns in a JavaScript map. New-event revisions and the report time cursor update those turns incrementally, including late-arriving events; turn state and its cursor commit atomically. Session summaries and pagination are computed before loading response details. Session turn endpoints accept `limit` (default 200, maximum 500) and `offset`, and return `turns`, `total`, `limit`, and `offset`.
 
 The worker bounds its query cache and the client shares identical in-flight requests. Dashboard polling runs only for the visible activity view, pauses in hidden browser tabs, prevents overlap, and discards obsolete range responses. Turn details are displayed one page at a time.
@@ -30,7 +34,8 @@ disables it). The horizon is anchored to the newest stored trace rather than to
 the wall clock, so a paused journal or a fixture set is never emptied, and one
 line is logged when a sweep prunes. Deletion runs in bounded batches per table so
 the worker stays responsive, removes the matching `entry_revisions` rows, prunes
-`usage_buckets`, `buckets_by_key` and `buckets` past the horizon, and a sweep that
+`usage_buckets`, `buckets_by_key`, `buckets`, the `bucket_*` counter and sample
+tables, and a sweep that
 hits its batch cap resumes on the next hour. Reports wider than the horizon are
 answered from what remains.
 

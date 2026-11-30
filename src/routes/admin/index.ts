@@ -1331,11 +1331,13 @@ export function createAdminRouter(options: AdminRoutesOptions) {
     const lastUsedAt = new Map<string, number>();
     try {
       if (traceManager.queryAnalytics) {
-        const report = await traceManager.queryAnalytics("usage", {});
-        for (const entry of report?.byApiKey ?? []) {
-          const at = Number(entry?.lastAt);
-          if (typeof entry?.apiKeyId === "string" && Number.isFinite(at) && at > 0) {
-            lastUsedAt.set(entry.apiKeyId, at);
+        // One grouped query instead of building the whole usage report (every
+        // dimension over the whole history) to read a single timestamp.
+        const report = await traceManager.queryAnalytics("key-last-used", {});
+        for (const [apiKeyId, at] of Object.entries(report ?? {})) {
+          const value = Number(at);
+          if (apiKeyId && Number.isFinite(value) && value > 0) {
+            lastUsedAt.set(apiKeyId, value);
           }
         }
       } else {
@@ -2277,18 +2279,45 @@ export function createAdminRouter(options: AdminRoutesOptions) {
     const userIdFilter =
       scopedUserId(req) ??
       (typeof req.query.userId === "string" ? req.query.userId.trim() : "");
-    const traces = filterVisibleTraces(await readTraceListWindow());
-    const filtered = filterTracesByWindow(traces, sinceMs, untilMs).filter(
-      (trace) =>
-        (!projectId || trace.projectId === projectId) &&
-        (!userIdFilter || trace.userId === userIdFilter),
-    );
-    const sorted = [...filtered].sort((a, b) => b.at - a.at);
-    const total = sorted.length;
-    const totalPages = Math.max(1, Math.ceil(total / pageSize));
     const start = (page - 1) * pageSize;
-    const paged = start >= total ? [] : sorted.slice(start, start + pageSize);
-    const stats = buildTraceStats(sorted);
+    let paged: Array<Record<string, unknown>>;
+    let total: number;
+    let stats: ReturnType<typeof buildTraceStats>;
+    if (traceManager.queryAnalytics) {
+      // Filter, order, count and slice in SQL. Only the requested page is
+      // parsed, and the header stats come from the hourly rollups instead of
+      // being recomputed over the whole window on every poll.
+      const pageResult = await traceManager.queryAnalytics("recent-page", {
+        limit: pageSize,
+        offset: start,
+        sinceMs,
+        untilMs,
+        projectId: projectId || undefined,
+        userId: userIdFilter || undefined,
+      });
+      paged = (pageResult?.items ?? []).map((trace: Record<string, unknown>) => {
+        const { requestHeaders, ...rest } = trace as { requestHeaders?: unknown };
+        return { ...rest, hasRequestHeaders: typeof requestHeaders !== "undefined" };
+      });
+      total = Number(pageResult?.total ?? 0);
+      const rolled = await traceManager.getTraceStats(sinceMs, untilMs, {
+        projectId: projectId || undefined,
+        userId: userIdFilter || undefined,
+      });
+      stats = rolled.stats;
+    } else {
+      const traces = filterVisibleTraces(await readTraceListWindow());
+      const filtered = filterTracesByWindow(traces, sinceMs, untilMs).filter(
+        (trace) =>
+          (!projectId || trace.projectId === projectId) &&
+          (!userIdFilter || trace.userId === userIdFilter),
+      );
+      const sorted = [...filtered].sort((a, b) => b.at - a.at);
+      total = sorted.length;
+      paged = start >= total ? [] : sorted.slice(start, start + pageSize);
+      stats = buildTraceStats(sorted);
+    }
+    const totalPages = Math.max(1, Math.ceil(total / pageSize));
 
     return res.json({
       traces: paged,

@@ -4,7 +4,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { TraceAnalyticsStore } from "./trace-analytics-store.js";
-import { createTraceManager, normalizeTrace, toStatsHistoryEntry, buildTraceStats, createUsageAggregate, addTraceToAggregate, finalizeAggregate, type TraceEntry } from "./traces.js";
+import { createTraceManager, normalizeTrace, toStatsHistoryEntry, buildTraceStats, buildBucketTraceStats, createUsageAggregate, addTraceToAggregate, finalizeAggregate, createEmptyBucket, addTraceToBucket, MAX_BUCKET_SAMPLES, type TraceEntry } from "./traces.js";
 import { aggregateSessionUsage, sessionTurnsFor } from "./session-usage.js";
 import { sessionKeyOf } from "./session-identity.js";
 import { aggregateProjectUsage } from "./project-usage.js";
@@ -337,4 +337,234 @@ test("user usage batches follow the revision cursor and skip anonymous traces", 
   assert.equal(f.store.query("user-usage-cursor", {}), rest.next, "the accounting cursor survives a restart");
   const none = f.store.query("user-usage", { after: rest.next, limit: 100 }) as { traces: TraceEntry[] };
   assert.deepEqual(none.traces, []);
+});
+
+const HOUR_MS = 3_600_000;
+function legacyBucketStats(store: TraceAnalyticsStore) {
+  const reviver = (_key: string, value: any) => value && value.$map ? new Map(value.$map) : value;
+  const rows = (store as any).db.prepare("SELECT payload FROM buckets ORDER BY at").all() as Array<{ payload: string }>;
+  return buildBucketTraceStats(rows.map(row => JSON.parse(row.payload, reviver)), 0);
+}
+function normalized(records: TraceEntry[]): TraceEntry[] {
+  return records.map(record => normalizeTrace(toStatsHistoryEntry(record))!);
+}
+
+test("columnar counters accumulate batches, avoid the JSON blob and survive duplicate appends", async t => {
+  const f = await fixture(t);
+  // Completing the gate on an empty database makes new hours columnar immediately.
+  await f.store.sync();
+  assert.equal(f.store.status.bucketColumnsBackfill?.state, "complete");
+  const hour = Math.floor(BASE / HOUR_MS) * HOUR_MS;
+  const first = [
+    trace("counters-a", hour + 1),
+    { ...trace("counters-b", hour + 2), status: 429, isError: true, providerAttempts: 2, recoveredRetry: true },
+  ];
+  const second = [
+    { ...trace("counters-c", hour + 3), tokensInput: 40, tokensInputCached: 8, tokensInputCacheWrite: 3, tokensOutput: 9, tokensTotal: 49, costUsd: 0.25 },
+    { ...trace("counters-d", hour + 4), model: "totally-unpriced-model-xyz", costUsd: undefined, costStatus: "unpriced" as const },
+    { ...trace("counters-e", hour + HOUR_MS + 5) },
+  ];
+  f.store.append(first);
+  f.store.append(second);
+  const db = (f.store as any).db;
+  const row = db.prepare("SELECT * FROM bucket_counters WHERE at=?").get(hour);
+  assert.equal(row.requests, 4);
+  assert.equal(row.upstream_attempts, 4);
+  assert.equal(row.errors, 1);
+  assert.equal(row.retried_requests, 1);
+  assert.equal(row.recovered_requests, 1);
+  assert.equal(row.tokens_input, 20 * 4 + 20);
+  assert.equal(row.tokens_input_cached, 10 * 3 + 8);
+  assert.equal(row.tokens_cache_write, 3);
+  assert.equal(row.tokens_output, 5 * 4 + 4);
+  assert.equal(row.tokens_total, 25 * 4 + 24);
+  assert.equal(row.unpriced_requests, 1);
+  assert.equal(row.latency_samples, 4);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM buckets WHERE at=?").get(hour).n, 0, "a columnar hour never rewrites the legacy blob");
+  assert.equal(db.prepare("SELECT count(*) AS n FROM bucket_samples WHERE at=?").get(hour).n, 4 + 3 + 3, "four latency plus three TTFT and input-token samples (the 429 is excluded)");
+  const keyRows = db.prepare("SELECT key, at FROM bucket_key_counters").all();
+  assert.equal(keyRows.length, 2, "both hours carry an unattributed key rollup");
+  assert.equal(db.prepare("SELECT count(*) AS n FROM bucket_key_counters WHERE at=?").get(hour).n, 1, "keyless traffic is still a key rollup");
+  // Replaying the same trace ids must change neither counters nor samples.
+  const before = db.prepare("SELECT requests, errors, tokens_total, latency_samples FROM bucket_counters WHERE at=?").get(hour);
+  const samplesBefore = db.prepare("SELECT count(*) AS n FROM bucket_samples WHERE at=?").get(hour).n;
+  f.store.append(first);
+  assert.deepEqual(db.prepare("SELECT requests, errors, tokens_total, latency_samples FROM bucket_counters WHERE at=?").get(hour), before);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM bucket_samples WHERE at=?").get(hour).n, samplesBefore);
+  // The report reads the same numbers from columns, without any blob.
+  const stats = f.store.stats({}).stats;
+  assert.equal(stats.totals.requests, 5);
+  assert.equal(stats.totals.tokensTotal, 25 * 4 + 24 + 25);
+  assert.equal(stats.totals.costUsd, 0.55);  await f.reopen();
+  assert.equal(f.store.stats({}).stats.totals.requests, 5, "columns survive a restart");
+});
+
+test("bounded samples keep the legacy reservoir slots and cap every group at 2000", async t => {
+  const f = await fixture(t);
+  await f.store.sync();
+  const hour = Math.floor(BASE / HOUR_MS) * HOUR_MS;
+  const records = Array.from({ length: 2_100 }, (_, i) => ({
+    ...trace(`cap-${i}`, hour + i % 3_000_000),
+    latencyMs: 40 + i,
+    ttftMs: 5 + (i % 400),
+    tokensInput: 100 + (i % 50),
+    tokensInputCached: i % 10,
+    tokensOutput: 3 + (i % 7),
+  }));
+  for (let i = 0; i < records.length; i += 700) f.store.append(records.slice(i, i + 700));
+  const expected = createEmptyBucket(hour);
+  for (const record of normalized(records)) addTraceToBucket(expected, record);
+  assert.equal(expected.latencies.length, MAX_BUCKET_SAMPLES);
+  const db = (f.store as any).db;
+  const latency = db.prepare("SELECT seq, value FROM bucket_samples WHERE at=? AND kind='latency' ORDER BY seq").all(hour) as Array<{ seq: number; value: number }>;
+  assert.equal(latency.length, MAX_BUCKET_SAMPLES);
+  for (const row of latency) assert.equal(row.value, expected.latencies[row.seq], `latency slot ${row.seq} matches the legacy reservoir`);
+  const groups = [...expected.ttftGroups.values()];
+  assert.equal(groups.length, 1);
+  const ttft = db.prepare("SELECT seq, value FROM bucket_samples WHERE at=? AND kind='ttft' ORDER BY seq").all(hour) as Array<{ seq: number; value: number }>;
+  const inputs = db.prepare("SELECT seq, value FROM bucket_samples WHERE at=? AND kind='input-token' ORDER BY seq").all(hour) as Array<{ seq: number; value: number }>;
+  assert.equal(ttft.length, MAX_BUCKET_SAMPLES);
+  assert.equal(inputs.length, MAX_BUCKET_SAMPLES);
+  for (const row of ttft) assert.equal(row.value, groups[0].ttftSamples[row.seq]);
+  for (const row of inputs) assert.equal(row.value, groups[0].inputTokenSamples[row.seq]);
+  const counters = db.prepare("SELECT * FROM bucket_counters WHERE at=?").get(hour);
+  assert.equal(counters.requests, 2_100);
+  assert.equal(counters.latency_samples, MAX_BUCKET_SAMPLES);
+  const groupRow = db.prepare("SELECT * FROM bucket_ttft_counters WHERE at=?").get(hour);
+  assert.equal(groupRow.samples, 2_100);
+  assert.equal(groupRow.ttft_samples, MAX_BUCKET_SAMPLES);
+  assert.equal(groupRow.input_token_samples, MAX_BUCKET_SAMPLES);
+  // Percentiles read the same bounded set as the legacy report.
+  assert.deepEqual(f.store.stats({}).stats.timeseries[0].latencyP95Ms, buildBucketTraceStats([expected], 0).stats.timeseries[0].latencyP95Ms);
+});
+
+test("columnar reports are deeply identical to the legacy blob path over the same fixture", async t => {
+  const f = await fixture(t);
+  f.config.retentionMax = 100;
+  const hour = Math.floor(BASE / HOUR_MS) * HOUR_MS;
+  const records: TraceEntry[] = [];
+  for (let i = 0; i < 40; i += 1) {
+    records.push({ ...trace(`eq-a-${i}`, hour + i * 1_000), apiKeyId: i % 2 ? "key-alpha" : "key-beta", apiKeyPreview: i % 2 ? "mv_a" : "mv_b" });
+  }
+  for (let i = 0; i < 25; i += 1) {
+    records.push({
+      ...trace(`eq-b-${i}`, hour + HOUR_MS + i * 1_000),
+      apiKeyId: i % 3 ? "key-alpha" : undefined,
+      model: i % 2 ? "gpt-5" : "gpt-4o-mini",
+      isError: i % 7 === 0,
+      status: i % 7 === 0 ? 500 : 200,
+      stream: i % 2 === 0,
+      ttftMs: i % 2 === 0 ? 10 + i : undefined,
+      tokensInputCacheWrite: i,
+      costUsd: i % 4 === 0 ? undefined : 0.013 * i,
+      costStatus: i % 4 === 0 ? "unpriced" as const : undefined,
+      clientRequestId: `turn-${i % 3}`,
+    });
+  }
+  for (let i = 0; i < 12; i += 1) {
+    records.push({
+      ...trace(`eq-c-${i}`, hour + 2 * HOUR_MS + i * 1_000),
+      apiKeyId: "key-gamma",
+      traceKind: "client-request" as const,
+      providerAttempts: (i % 3) + 1,
+      recoveredRetry: i % 2 === 0,
+      accountSelection: { reason: i % 2 ? "sticky" : "quota-headroom", nearLimitCount: i, rotated: i % 3 === 0, selectedHeadroomPercent: 10 + i } as any,
+    });
+  }
+  f.store.append(records);
+  const db = (f.store as any).db;
+  assert.equal(f.store.status.bucketColumnsBackfill?.state, "running");
+  assert.equal(db.prepare("SELECT count(*) AS n FROM bucket_counters").get().n, 0, "appends before the gate complete use the legacy blob");
+  const legacy = legacyBucketStats(f.store);
+  const windows = [
+    {},
+    { sinceMs: hour + 500, untilMs: hour + HOUR_MS + 500 },
+    { sinceMs: hour + HOUR_MS, untilMs: hour + 2 * HOUR_MS - 1 },
+    { untilMs: hour },
+  ];
+  const before = windows.map(filter => f.store.stats(filter));
+  const keys = ["key-alpha", "key-beta", "key-gamma"];
+  const beforeKeys = keys.map(apiKeyId => f.store.stats({ apiKeyId }));
+  const beforeEdges = f.store.stats({ sinceMs: hour + 500, untilMs: hour + HOUR_MS + 500, apiKeyId: "key-alpha" });
+  assert.deepEqual(before[0].stats, legacy.stats, "the pre-migration report is the legacy blob report");
+  await f.store.sync();
+  assert.equal(f.store.status.bucketColumnsBackfill?.state, "complete");
+  assert.ok(Number(db.prepare("SELECT count(*) AS n FROM bucket_counters").get().n) >= 3);
+  assert.ok(Number(db.prepare("SELECT count(*) AS n FROM bucket_samples").get().n) > 0);
+  // Same fixture, old path (blob) and new path (columns) must be deeply equal.
+  assert.deepEqual(f.store.stats({}).stats, legacyBucketStats(f.store).stats);
+  assert.deepEqual(windows.map(filter => f.store.stats(filter)), before);
+  assert.deepEqual(keys.map(apiKeyId => f.store.stats({ apiKeyId })), beforeKeys);
+  assert.deepEqual(f.store.stats({ sinceMs: hour + 500, untilMs: hour + HOUR_MS + 500, apiKeyId: "key-alpha" }), beforeEdges);
+  // A second sync is a no-op and a restart keeps the same values.
+  await f.store.sync();
+  assert.deepEqual(windows.map(filter => f.store.stats(filter)), before);
+  await f.reopen();
+  assert.equal(f.store.status.bucketColumnsBackfill?.state, "complete");
+  assert.deepEqual(windows.map(filter => f.store.stats(filter)), before);
+});
+
+test("an hour without a counters row still falls back to its legacy blob", async t => {
+  const f = await fixture(t);
+  const hour = Math.floor(BASE / HOUR_MS) * HOUR_MS;
+  f.store.append([trace("fallback-a", hour + 1), { ...trace("fallback-b", hour + 2), apiKeyId: "key-fallback" }]);
+  const before = f.store.stats({});
+  const beforeKey = f.store.stats({ apiKeyId: "key-fallback" });
+  await f.store.sync();
+  assert.deepEqual(f.store.stats({}), before);
+  const db = (f.store as any).db;
+  for (const table of ["bucket_counters", "bucket_model_counters", "bucket_ttft_counters", "bucket_samples"]) {
+    db.prepare(`DELETE FROM ${table} WHERE at=?`).run(hour);
+  }
+  for (const table of ["bucket_key_counters", "bucket_key_model_counters", "bucket_key_ttft_counters", "bucket_key_samples"]) {
+    db.prepare(`DELETE FROM ${table} WHERE at=?`).run(hour);
+  }
+  assert.deepEqual(f.store.stats({}), before, "a missing counters row falls back to the blob");
+  assert.deepEqual(f.store.stats({ apiKeyId: "key-fallback" }), beforeKey);
+});
+
+test("key-last-used returns one timestamp per API key without a usage report", async t => {
+  const f = await fixture(t);
+  const hour = Math.floor(BASE / HOUR_MS) * HOUR_MS;
+  f.store.append([
+    { ...trace("key-used-a", hour + 100), apiKeyId: "configured:alpha" },
+    { ...trace("key-used-b", hour + 900), apiKeyId: "configured:alpha" },
+    { ...trace("key-used-c", hour + 400), apiKeyId: "configured:beta" },
+    trace("key-used-none", hour + 999),
+  ]);
+  const report = f.store.query("key-last-used", {});
+  assert.deepEqual(report, { "configured:alpha": hour + 900, "configured:beta": hour + 400 });
+  f.store.append([{ ...trace("key-used-d", hour + 1_000), apiKeyId: "configured:beta" }]);
+  assert.equal(f.store.query("key-last-used", {})["configured:beta"], hour + 1_000, "cached report expires or reflects new activity");
+});
+
+test("recent-page pages and filters the live tail in SQLite", async t => {
+  const f = await fixture(t);
+  f.config.retentionMax = 200;
+  const hour = Math.floor(BASE / HOUR_MS) * HOUR_MS;
+  const records: TraceEntry[] = [];
+  for (let i = 0; i < 30; i += 1) {
+    records.push({ ...trace(`page-${i}`, hour + i * 1_000), projectId: i % 2 ? "project-a" : "project-b", userId: i % 3 ? "user-a" : "user-b" });
+  }
+  records.push({ ...trace("page-hidden", hour + 40_000), route: "/admin/traces" });
+  f.store.append(records, undefined, true);
+  const all = f.store.query("recent-page", { limit: 5, offset: 0 }) as { items: TraceEntry[]; total: number };
+  assert.equal(all.total, 30, "hidden admin routes are excluded like the route filter");
+  assert.equal(all.items.length, 5);
+  assert.deepEqual(all.items.map(item => item.id), ["page-29", "page-28", "page-27", "page-26", "page-25"]);
+  const second = f.store.query("recent-page", { limit: 5, offset: 5 }) as { items: TraceEntry[]; total: number };
+  assert.equal(second.total, 30);
+  assert.deepEqual(second.items.map(item => item.id), ["page-24", "page-23", "page-22", "page-21", "page-20"]);
+  const project = f.store.query("recent-page", { projectId: "project-a", limit: 50 }) as { items: TraceEntry[]; total: number };
+  assert.equal(project.total, 15);
+  assert.ok(project.items.every(item => item.projectId === "project-a"));
+  const user = f.store.query("recent-page", { userId: "user-b", limit: 50 }) as { items: TraceEntry[]; total: number };
+  assert.equal(user.total, 10);
+  assert.ok(user.items.every(item => item.userId === "user-b"));
+  const windowed = f.store.query("recent-page", { sinceMs: hour + 5_000, untilMs: hour + 9_000, limit: 50 }) as { items: TraceEntry[]; total: number };
+  assert.equal(windowed.total, 5);
+  assert.deepEqual(windowed.items.map(item => item.id), ["page-9", "page-8", "page-7", "page-6", "page-5"]);
+  const beyond = f.store.query("recent-page", { offset: 100 }) as { items: TraceEntry[]; total: number };
+  assert.equal(beyond.total, 30);
+  assert.deepEqual(beyond.items, []);
 });

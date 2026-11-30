@@ -389,6 +389,8 @@ export type TraceBucketAggregate = {
   errors: number;
   tokensInput: number;
   tokensInputCached: number;
+  /** Cache-write tokens are stored for reports that may need them; no hourly report reads them yet. */
+  tokensCacheWrite: number;
   tokensOutput: number;
   tokensTotal: number;
   costUsd: number;
@@ -490,7 +492,9 @@ const DEFAULT_RETENTION_MAX = 1000;
 const DEFAULT_PAGE_SIZE_MAX = 100;
 const DEFAULT_LEGACY_LIMIT_MAX = 2000;
 const HOUR_MS = 3_600_000;
-const MAX_LATENCY_SAMPLES_PER_BUCKET = 2000;
+/** Reservoir cap shared by latency, TTFT and median-input-token samples. */
+export const MAX_BUCKET_SAMPLES = 2000;
+const MAX_LATENCY_SAMPLES_PER_BUCKET = MAX_BUCKET_SAMPLES;
 const TRACE_COMPACTION_RATIO = 1.5;
 
 function safeNumber(value: unknown): number | undefined {
@@ -1492,6 +1496,7 @@ export function createEmptyBucket(at: number): TraceBucketAggregate {
     errors: 0,
     tokensInput: 0,
     tokensInputCached: 0,
+    tokensCacheWrite: 0,
     tokensOutput: 0,
     tokensTotal: 0,
     costUsd: 0,
@@ -1551,6 +1556,8 @@ export function addTraceToBucket(bucket: TraceBucketAggregate, trace: TraceEntry
   if (trace.costStatus === "unpriced") bucket.unpricedRequests += 1;
   bucket.tokensInput += trace.tokensInput ?? 0;
   bucket.tokensInputCached += trace.tokensInputCached ?? 0;
+  // Older persisted buckets predate this counter; tolerate their undefined value.
+  bucket.tokensCacheWrite = (bucket.tokensCacheWrite ?? 0) + (trace.tokensInputCacheWrite ?? 0);
   bucket.tokensOutput += trace.tokensOutput ?? 0;
   bucket.tokensTotal += traceTokensTotal;
   const inferenceSpeed = traceInferenceTokensPerSecond(trace);
