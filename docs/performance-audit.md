@@ -58,16 +58,16 @@ follows them. "Open" items are still in the backlog below.
 | Finding | Status |
 | --- | --- |
 | A1 store clones per request | Fixed (`Arc<StoreFile>` + `snapshot_shared`) |
-| A2 catalog rebuilt per request | Fixed (memoized per store signature; metadata/pricing published by a background refresher behind `Arc<RwLock<Arc<..>>>`) |
+| A2 catalog rebuilt per request | Fixed (memoized per store signature; metadata/pricing published by a background refresher behind `Arc<RwLock<Arc<..>>>`; the rebuild itself is now O(n) through a key→index map instead of O(n²)) |
 | A3 catalog signature per request | Fixed (incremental hash, memoized per store generation) |
 | A4 payload deep clones | Fixed for the Responses path (`prepared_payload` consumes the body); `chat_tools::ChatTools::prepare` still clones |
 | A5 account selection clones | Fixed (`Borrow<Account>`, index-based selection, maps read under the lock) |
 | A6 linear authorization scan | Fixed (SHA-256 digest index) |
 | A7 blocking JSON/zstd on workers | Fixed for decompress, parse and outbound serialise above a 64 KiB threshold (`EDGE_BLOCKING_JSON_THRESHOLD_BYTES`, capped at 16 MiB). A 16 MiB body now stalls a worker 13.1 → 3.8 ms inbound and 25.1 → 3.9 ms outbound. The 100 MiB default body limit is unchanged by design |
-| A8 per-request allocations | Fixed for `header_value`/`normalize_provider`/`cookie_value`/alias keys; the admission metrics mutex is unchanged |
+| A8 per-request allocations | Fixed for `header_value`/`normalize_provider`/`cookie_value`/alias keys. The admission metrics mutex is unchanged: it measures 0.03 µs per record, so it is contention-only and not worth a sharded counter at the volumes measured |
 | A9 trace journal lock + open per record | Fixed (single writer task, persistent handle, acknowledged) |
-| A10 idempotency re-serialisation | **Open** |
-| A11 headroom clone before the size check | **Open** |
+| A10 idempotency re-serialisation | Fixed (hashes the raw request bytes and semantic headers; the unsafe-content walk compares case-insensitively without allocating) |
+| A11 headroom clone before the size check | Fixed (control keys are spliced into the already-encoded payload; the client handle is only cloned when compression is enabled) |
 | A12 body copied per upstream attempt | Fixed (`Bytes`) |
 | B1 three SSE decoders per event | Fixed (one decode, parsed payload fanned out) |
 | B2 observer without a sink | Fixed (constructed only for a sink or session crediting) |
@@ -83,13 +83,13 @@ follows them. "Open" items are still in the backlog below.
 | C2 analytics write amplification | Fixed: counters and per-model rollups are columns updated with one upsert per hour, sample reservoirs moved to rows, the per-batch bucket JSON encode is gone for migrated hours, and a resumable gate backfills existing hours with a per-hour fallback to the legacy blob. Append p50 105 → 72 ms and p90 166 → 85 ms on a 753 KiB blob; reports are deeply identical to the legacy path on a fixture |
 | C3 outbox rewritten per trace | Fixed (debounced and serialized) |
 | C4 accounts.json flush loop | Fixed (one write per interval, compact JSON, `Set` ids, indexed users) |
-| C5 report windows materialised | Fixed (streaming aggregation) |
+| C5 report windows materialised | Fixed (streaming aggregation), and member-scoped `stats` now reads a per-user hourly rollup: 24 h 43.8 → 14.4 ms, 7 d 277.5 → 97.6 ms on a 6.5 M-row fixture where the member owns 15 % of traffic. A test proves the rollup report is deep-equal to the raw scan |
 | C6 cache cleared on every insert | Fixed (per-action TTLs) |
-| C7 session aggregates | Partly (`turns` is one query per page); `json_extract` aggregates and `temp_store = FILE` remain |
+| C7 session aggregates | Fixed: the eight values the aggregates read are real columns on `session_reports`, written with the payload; the `json_extract` queries are plain `SUM`/median column queries and `temp_store` is back to MEMORY (SQLite still spills past its 32 MiB in-memory limit). A regression test hardcodes the pre-change output |
 | C8 job store fsync/purge scans | Fixed |
 | C9 plugin storage | Fixed |
 | C10 trace cache maintenance | Fixed |
-| D dashboard polling | Fixed, including `/admin/traces` (filters, ordering, `COUNT(*)` and the page slice in SQLite; header stats from the hourly rollups) and `/admin/proxy-api-keys` (`key-last-used` reads a per-key column maintained at append time, 1.5 s → 2 ms, instead of the whole usage report) |
+| D dashboard polling | Fixed, including `/admin/host/menu-bar` (60 s cache: 2.2 s cold → 6 ms warm), `/admin/traces` (filters, ordering, `COUNT(*)` and the page slice in SQLite; header stats from the hourly rollups) and `/admin/proxy-api-keys` (`key-last-used` reads a per-key column maintained at append time, 1.5 s → 2 ms, instead of the whole usage report) |
 | E build/deploy configuration | Thin LTO, one codegen unit and mimalloc landed. `panic = "abort"` is deliberately not set: the napi-rs bridge in `proxy-core` unwinds Rust panics into JavaScript errors. Client timeouts remain as they were (the stream idle timeout landed with B9) |
 
 ## Endpoint inventory
