@@ -9,7 +9,7 @@ use super::{
     ActivityKind, ApiKeyIdentity, AuthContext, EdgeState, ProxyResult, SseStreamTransformer,
     authorize,
     bearer_or_api_key, build_trace_context, client_trace_outcome, error_response, hex_bytes,
-    new_id, now_ms, parse_sse_events, proxy_inference, raw_string, value_string,
+    new_id, now_ms, proxy_inference, raw_string, value_string,
 };
 use axum::{
     body::{Body, to_bytes},
@@ -20,7 +20,7 @@ use axum::{
     http::{HeaderMap, Request, StatusCode, Uri, header},
     response::Response,
 };
-use base64::{Engine as _, engine::general_purpose::STANDARD};
+use base64::{Engine as _, decoded_len_estimate, engine::general_purpose::STANDARD};
 use futures_util::{SinkExt, StreamExt};
 use reqwest::multipart::{Form, Part};
 use serde::Deserialize;
@@ -853,6 +853,8 @@ async fn run_session(
     let session_id = new_id("sess");
     let conversation: Conversation = Arc::new(Mutex::new(VecDeque::new()));
     let mut audio = Vec::new();
+    // Reused for every base64 audio frame instead of allocating a Vec per frame.
+    let mut audio_scratch: Vec<u8> = Vec::new();
     let mut speech_active = false;
     let mut silence_ms = 0_u64;
     let mut active: Option<ActiveResponse> = None;
@@ -998,8 +1000,14 @@ async fn run_session(
                                     send_protocol_error(&sender, client_event_id.as_deref(), "missing_required_parameter", "input_audio_buffer.append requires audio", Some("audio")).await;
                                     continue;
                                 };
-                                let bytes = match STANDARD.decode(encoded) {
-                                    Ok(bytes) if !bytes.is_empty() && bytes.len() % 2 == 0 => bytes,
+                                // The estimate is an upper bound, so the scratch
+                                // buffer only grows with the frame size.
+                                let needed = decoded_len_estimate(encoded.len());
+                                if audio_scratch.len() < needed {
+                                    audio_scratch.resize(needed, 0);
+                                }
+                                let bytes = match STANDARD.decode_slice(encoded, &mut audio_scratch) {
+                                    Ok(len) if len > 0 && len % 2 == 0 => &audio_scratch[..len],
                                     _ => {
                                         send_protocol_error(&sender, client_event_id.as_deref(), "invalid_value", "audio must be non-empty base64 PCM16", Some("audio")).await;
                                         continue;
@@ -1011,10 +1019,10 @@ async fn run_session(
                                     send_protocol_error(&sender, client_event_id.as_deref(), "audio_buffer_too_large", "The input audio buffer exceeded its configured limit", Some("audio")).await;
                                     continue;
                                 }
-                                audio.extend_from_slice(&bytes);
+                                audio.extend_from_slice(bytes);
                                 let mut auto_commit = false;
                                 if let Some(turn) = options.turn_detection.as_ref() {
-                                    let voiced = pcm_rms(&bytes) >= vad_rms_threshold(turn.threshold);
+                                    let voiced = pcm_rms(bytes) >= vad_rms_threshold(turn.threshold);
                                     if voiced {
                                         silence_ms = 0;
                                         if !speech_active {
@@ -1605,18 +1613,20 @@ async fn record_adapter_trace<T>(
         .await;
 }
 
+/// Normalised RMS of PCM16 samples. Summing integer squares keeps the scan to
+/// one multiply-add per sample instead of converting every sample to `f64`.
 fn pcm_rms(pcm: &[u8]) -> f64 {
-    let mut squares = 0_f64;
+    let mut squares = 0_u64;
     let mut count = 0_u64;
     for sample in pcm.as_chunks::<2>().0 {
-        let value = f64::from(i16::from_le_bytes([sample[0], sample[1]])) / 32768.0;
-        squares += value * value;
+        let value = i64::from(i16::from_le_bytes([sample[0], sample[1]]));
+        squares += (value * value) as u64;
         count += 1;
     }
     if count == 0 {
         0.0
     } else {
-        (squares / count as f64).sqrt()
+        ((squares as f64) / (count as f64)).sqrt() / 32768.0
     }
 }
 
@@ -2022,12 +2032,13 @@ async fn run_response_inner(
             }
             let value = serde_json::from_slice::<Value>(&reply.body)
                 .map_err(|_| "LLM route returned invalid JSON".to_owned())?;
+            let mut transcript_guard = transcript.lock().await;
             consume_buffered_response(
                 &value,
                 sender,
                 response_id,
                 item_id,
-                transcript,
+                &mut transcript_guard,
                 &mut text,
                 &mut sentence_buffer,
                 &tts_tx,
@@ -2049,13 +2060,17 @@ async fn run_response_inner(
                 if let Some(trace) = reply.trace.as_mut() {
                     trace.observe(&chunk);
                 }
-                let transformed = transformer.push(&chunk);
+                // The transformer returns the events themselves: re-encoding
+                // them as SSE and parsing them back tripled the text-leg cost.
+                let events = transformer.push_values(&chunk);
+                // One lock acquisition per chunk instead of one per text delta.
+                let mut transcript_guard = transcript.lock().await;
                 consume_response_events(
-                    parse_sse_events(&transformed),
+                    events,
                     sender,
                     response_id,
                     item_id,
-                    transcript,
+                    &mut transcript_guard,
                     &mut text,
                     &mut sentence_buffer,
                     &tts_tx,
@@ -2065,13 +2080,14 @@ async fn run_response_inner(
                 )
                 .await?;
             }
-            let transformed = transformer.finish();
+            let events = transformer.finish_values();
+            let mut transcript_guard = transcript.lock().await;
             consume_response_events(
-                parse_sse_events(&transformed),
+                events,
                 sender,
                 response_id,
                 item_id,
-                transcript,
+                &mut transcript_guard,
                 &mut text,
                 &mut sentence_buffer,
                 &tts_tx,
@@ -2241,7 +2257,7 @@ async fn consume_buffered_response(
     sender: &EventSender,
     response_id: &str,
     item_id: &str,
-    transcript: &Arc<Mutex<String>>,
+    transcript: &mut String,
     text: &mut String,
     sentence_buffer: &mut String,
     tts_tx: &mpsc::Sender<String>,
@@ -2286,7 +2302,7 @@ async fn consume_response_events(
     sender: &EventSender,
     response_id: &str,
     item_id: &str,
-    transcript: &Arc<Mutex<String>>,
+    transcript: &mut String,
     text: &mut String,
     sentence_buffer: &mut String,
     tts_tx: &mpsc::Sender<String>,
@@ -2397,7 +2413,7 @@ async fn emit_text_delta(
     sender: &EventSender,
     response_id: &str,
     item_id: &str,
-    transcript: &Arc<Mutex<String>>,
+    transcript: &mut String,
     text: &mut String,
     sentence_buffer: &mut String,
     tts_tx: &mpsc::Sender<String>,
@@ -2410,7 +2426,9 @@ async fn emit_text_delta(
         return Err("LLM response text exceeded the Realtime limit".to_owned());
     }
     text.push_str(delta);
-    transcript.lock().await.push_str(delta);
+    // The caller holds the transcript lock for the whole chunk, so a text delta
+    // costs no lock acquisition of its own.
+    transcript.push_str(delta);
     if audio_requested {
         let _ = sender
             .send(json!({
@@ -2816,6 +2834,7 @@ mod tests {
             generation: Some(2),
         };
         let transcript = Arc::new(Mutex::new(String::new()));
+        let mut transcript_guard = transcript.lock().await;
         let mut text = String::new();
         let mut sentence = String::new();
         let (tts_tx, _tts_rx) = mpsc::channel(1);
@@ -2852,7 +2871,7 @@ mod tests {
             &sender,
             "resp_external",
             "item_external",
-            &transcript,
+            &mut transcript_guard,
             &mut text,
             &mut sentence,
             &tts_tx,

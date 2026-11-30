@@ -275,6 +275,7 @@ async fn assert_held_open_terminal_closes(transform: StreamTransform, dialect: C
         },
         activity_lease: None,
         stream_heartbeat: Duration::from_secs(15),
+        stream_idle_timeout: Duration::from_secs(120),
         admission: None,
         admission_note: None,
     });
@@ -358,6 +359,7 @@ async fn billed_passthrough_stream_reports_usage_cost() {
         },
         activity_lease: None,
         stream_heartbeat: Duration::from_secs(15),
+        stream_idle_timeout: Duration::from_secs(120),
         admission: None,
         admission_note: None,
     });

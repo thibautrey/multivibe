@@ -58,6 +58,7 @@ use std::{
     collections::{HashMap, HashSet},
     convert::Infallible,
     io::{Cursor, Read, Write},
+    ops::Range,
     path::PathBuf,
     sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering},
     sync::{Arc, Mutex as StdMutex, OnceLock, Weak},
@@ -146,6 +147,10 @@ pub struct EdgeConfig {
     /// Cloudflare closes a proxied response that yields no byte for 100s, so
     /// this must stay well under that budget.
     pub stream_heartbeat: Duration,
+    /// How long a streaming response may keep its connection, both leases and
+    /// its decoder buffers while the upstream sends nothing. A half-open
+    /// upstream would otherwise hold them until the client gives up.
+    pub stream_idle_timeout: Duration,
     pub max_account_retry_attempts: usize,
     pub max_upstream_retries: usize,
     pub upstream_retry_base_delay: Duration,
@@ -250,6 +255,7 @@ impl Default for EdgeConfig {
             shutdown_grace: Duration::from_secs(15 * 60),
             image_request_timeout: Duration::from_secs(5 * 60),
             stream_heartbeat: STREAM_HEARTBEAT,
+            stream_idle_timeout: STREAM_IDLE_TIMEOUT,
             max_account_retry_attempts: 10,
             max_upstream_retries: 5,
             upstream_retry_base_delay: Duration::from_secs(2),
@@ -430,6 +436,12 @@ impl EdgeConfig {
                 env("STREAM_HEARTBEAT_MS")
                     .and_then(|value| value.parse::<u64>().ok())
                     .unwrap_or(defaults.stream_heartbeat.as_millis() as u64)
+                    .max(1_000),
+            ),
+            stream_idle_timeout: Duration::from_millis(
+                env("STREAM_IDLE_TIMEOUT_MS")
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .unwrap_or(defaults.stream_idle_timeout.as_millis() as u64)
                     .max(1_000),
             ),
             max_account_retry_attempts: env("MAX_ACCOUNT_RETRY_ATTEMPTS")
@@ -3065,7 +3077,12 @@ fn apply_codex_parity_defaults(mut payload: Map<String, Value>, session_id: Opti
 }
 
 fn normalize_responses_payload(body: &Value, session_id: Option<&str>) -> Value {
-    let mut payload = object_value(body);
+    normalize_responses_map(object_value(body), session_id)
+}
+
+/// `normalize_responses_payload` for a caller that already owns the object, so
+/// the request body is not deep-cloned just to normalise it.
+fn normalize_responses_map(mut payload: Map<String, Value>, session_id: Option<&str>) -> Value {
     if !payload.get("input").is_some_and(Value::is_array) {
         let text = value_string(payload.get("input"))
             .or_else(|| value_string(payload.get("prompt")))
@@ -4194,6 +4211,53 @@ fn response_usage_to_chat_usage(usage: &Value) -> Value {
 }
 
 #[test]
+fn direct_frame_writers_match_serialized_frames_byte_for_byte() {
+    // The hot per-token frames are written straight into the stream buffer
+    // instead of a `Value` plus a serialisation. The client must not be able to
+    // tell: every byte, including the escaping, has to match `sse_frame`.
+    let texts = [
+        "",
+        "a",
+        "héllo 世界",
+        "quote\" backslash\\ solidus/",
+        "tab\t nl\n cr\r bs\u{8} ff\u{c}",
+        "controls\u{0}\u{1}\u{1f}\u{7f}",
+        "😀\u{feff} żółć",
+    ];
+    let ids = ["msg_1", "we\"ird\\id", ""];
+    for text in texts {
+        for id in ids {
+            for index in [0_usize, 7, 1234] {
+                let mut fast = String::new();
+                push_output_text_delta(&mut fast, id, index, index + 1, text);
+                let slow = sse_frame(
+                    "response.output_text.delta",
+                    &json!({"type": "response.output_text.delta", "item_id": id, "output_index": index, "content_index": index + 1, "delta": text}),
+                );
+                assert_eq!(fast, slow);
+
+                let mut fast = String::new();
+                push_anthropic_text_delta(&mut fast, index, text);
+                let slow = sse_frame(
+                    "content_block_delta",
+                    &json!({"type": "content_block_delta", "index": index, "delta": {"type": "text_delta", "text": text}}),
+                );
+                assert_eq!(fast, slow);
+            }
+        }
+    }
+    for text in texts {
+        let mut fast = ResponseChatStreamState::new("model\"quoted");
+        let fast_frame = fast.content_chunk(text);
+        let mut slow = ResponseChatStreamState::new("model\"quoted");
+        slow.id = fast.id.clone();
+        slow.created = fast.created;
+        let slow_frame = slow.chunk(json!({"content": text}), None);
+        assert_eq!(fast_frame, slow_frame);
+    }
+}
+
+#[test]
 fn response_bridge_preserves_cache_observations() {
     for cached in [0, 81924] {
         let converted = response_to_chat(&json!({"usage": {"input_tokens": 81946, "output_tokens": 3,
@@ -4206,6 +4270,88 @@ fn response_bridge_preserves_cache_observations() {
 
 fn sse_frame(event: &str, data: &Value) -> String {
     format!("event: {event}\ndata: {}\n\n", data)
+}
+
+/// Append a `usize` without allocating a `String` for the digits.
+fn push_usize(output: &mut String, mut value: usize) {
+    let mut digits = [0u8; 20];
+    let mut index = digits.len();
+    loop {
+        index -= 1;
+        digits[index] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    output.push_str(std::str::from_utf8(&digits[index..]).unwrap_or_default());
+}
+
+/// Append `text` as a JSON string literal, byte for byte what `serde_json`
+/// serialises for a `Value::String`: quotes and backslashes are escaped, the
+/// control characters with a bespoke escape (`\b \t \n \f \r`) get it, the
+/// remaining control bytes become `\u00xx`, and UTF-8 passes through unescaped.
+fn push_json_string(output: &mut String, text: &str) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    output.push('"');
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    for (index, byte) in bytes.iter().copied().enumerate() {
+        let escape = match byte {
+            b'"' => "\\\"",
+            b'\\' => "\\\\",
+            0x08 => "\\b",
+            0x09 => "\\t",
+            0x0A => "\\n",
+            0x0C => "\\f",
+            0x0D => "\\r",
+            0x00..=0x1F => {
+                output.push_str(&text[start..index]);
+                start = index + 1;
+                output.push_str("\\u00");
+                output.push(HEX[(byte >> 4) as usize] as char);
+                output.push(HEX[(byte & 0x0F) as usize] as char);
+                continue;
+            }
+            _ => continue,
+        };
+        output.push_str(&text[start..index]);
+        start = index + 1;
+        output.push_str(escape);
+    }
+    if start < bytes.len() {
+        output.push_str(&text[start..]);
+    }
+    output.push('"');
+}
+
+/// The per-token `response.output_text.delta` frame, written directly into the
+/// stream buffer instead of building a `Value` and serialising it.
+fn push_output_text_delta(
+    output: &mut String,
+    item_id: &str,
+    output_index: usize,
+    content_index: usize,
+    delta: &str,
+) {
+    output.push_str("event: response.output_text.delta\ndata: {\"content_index\":");
+    push_usize(output, content_index);
+    output.push_str(",\"delta\":");
+    push_json_string(output, delta);
+    output.push_str(",\"item_id\":");
+    push_json_string(output, item_id);
+    output.push_str(",\"output_index\":");
+    push_usize(output, output_index);
+    output.push_str(",\"type\":\"response.output_text.delta\"}\n\n");
+}
+
+/// The per-token `content_block_delta` text frame for the Anthropic surface.
+fn push_anthropic_text_delta(output: &mut String, index: usize, text: &str) {
+    output.push_str("event: content_block_delta\ndata: {\"delta\":{\"text\":");
+    push_json_string(output, text);
+    output.push_str(",\"type\":\"text_delta\"},\"index\":");
+    push_usize(output, index);
+    output.push_str(",\"type\":\"content_block_delta\"}\n\n");
 }
 
 /// Maps a Chat Completions `usage` object onto the Responses usage shape the
@@ -4266,6 +4412,34 @@ const SSE_MAX_EVENT_BYTES: usize = 1024 * 1024;
 struct SseEvent {
     event: Option<String>,
     data: String,
+    /// The `data` payload parsed once, when the event was decoded. `[DONE]`,
+    /// an empty payload and a payload that is not JSON all leave it `None`, so
+    /// the trace observer, the passthrough state and the protocol transformer
+    /// share a single parse of the same bytes.
+    payload: Option<Value>,
+}
+
+impl SseEvent {
+    fn is_done(&self) -> bool {
+        self.data == "[DONE]"
+    }
+
+    /// The terminal event types every consumer treats as an end of stream.
+    fn is_terminal(&self) -> bool {
+        match &self.payload {
+            Some(value) => matches!(
+                value.get("type").and_then(Value::as_str),
+                Some(
+                    "response.completed"
+                        | "response.incomplete"
+                        | "response.failed"
+                        | "error"
+                        | "message_stop"
+                )
+            ),
+            None => false,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -4274,18 +4448,40 @@ struct SseBatch {
     overflow: bool,
 }
 
+impl SseBatch {
+    /// Whether the batch delivered a terminal event, the condition that lets a
+    /// passthrough stream close without waiting for upstream EOF.
+    fn terminal(&self) -> bool {
+        self.events
+            .iter()
+            .any(|event| event.is_done() || event.is_terminal())
+    }
+}
+
 /// Incremental SSE decoder.
 ///
 /// The buffer is kept as bytes so a multi-byte UTF-8 sequence split across two
 /// network chunks is not corrupted. Complete lines are decoded only when an
 /// event boundary is reached. LF, CRLF and bare CR line terminators are
 /// accepted, and multiple events in one chunk are all returned.
+///
+/// `data` lines are recorded as byte ranges into that buffer instead of being
+/// copied per line: a line costs no allocation, and the payload is copied
+/// exactly once when the event completes. `scan` is the resume cursor for the
+/// line search, so an event split across k chunks is scanned linearly instead
+/// of being re-scanned from offset 0 k times.
 #[derive(Debug, Default)]
 struct SseDecoder {
     bom_checked: bool,
     buffer: Vec<u8>,
+    scan: usize,
+    /// Offset of the current (unterminated) line inside `buffer`.
+    line_start: usize,
+    /// Offset of the first byte of the pending event, the compaction point while
+    /// its `data` lines still point into `buffer`.
+    event_start: usize,
     event: Option<String>,
-    data: Vec<u8>,
+    data: Vec<Range<usize>>,
     data_len: usize,
     overflow: bool,
 }
@@ -4316,28 +4512,59 @@ impl SseDecoder {
             self.bom_checked = true;
         }
         let mut batch = SseBatch::default();
-        let mut consumed = 0;
-        while let Some((line_end, next)) = sse_next_line_from(&self.buffer, consumed) {
-            let line = self.buffer[consumed..line_end].to_vec();
-            consumed = next;
-            if line.is_empty() {
+        // `consumed` is both the end of the bytes fully processed and the start
+        // of the current line; `search` resumes the terminator scan from where
+        // the previous chunk stopped, which keeps a long line linear.
+        let mut consumed = self.line_start;
+        let mut search = self.scan;
+        while let Some((line_end, next)) = sse_next_line_from(&self.buffer, search) {
+            if line_end == consumed {
                 if let Some(event) = self.take_event() {
                     batch.events.push(event);
                 }
+                // The pending event is complete; everything up to `next` can be
+                // compacted away on the next push.
+                self.event_start = next;
             } else {
-                self.push_line(&line);
+                self.push_line(consumed, line_end);
                 if self.overflow {
                     batch.overflow = true;
                     self.reset_after_overflow();
                     return batch;
                 }
             }
+            consumed = next;
+            search = next;
         }
-        if consumed > 0 {
-            self.buffer.drain(..consumed);
+        // Resume the next scan after the last complete line, holding a trailing
+        // CR back: it may be the first half of a CRLF split across two chunks.
+        let mut resume = self.buffer.len();
+        if resume > consumed && self.buffer[resume - 1] == b'\r' {
+            resume -= 1;
+        }
+        // Bytes before the pending event were already emitted, but the data
+        // lines recorded for it still point into the buffer, so compaction stops
+        // at the event start.
+        let drain_to = if self.data.is_empty() {
+            consumed
+        } else {
+            self.event_start.min(consumed)
+        };
+        if drain_to > 0 {
+            self.buffer.drain(..drain_to);
+            for range in &mut self.data {
+                *range = range.start - drain_to..range.end - drain_to;
+            }
+            self.event_start -= drain_to;
+            self.line_start = consumed - drain_to;
+            self.scan = resume.saturating_sub(drain_to);
+        } else {
+            self.line_start = consumed;
+            self.scan = resume;
         }
         if !batch.overflow
-            && (self.buffer.len() > SSE_MAX_EVENT_BYTES || self.data_len > SSE_MAX_EVENT_BYTES)
+            && (self.buffer.len().saturating_sub(self.event_start) > SSE_MAX_EVENT_BYTES
+                || self.data_len > SSE_MAX_EVENT_BYTES)
         {
             batch.overflow = true;
             self.overflow = true;
@@ -4352,59 +4579,67 @@ impl SseDecoder {
             self.reset_after_overflow();
             return events;
         }
-        let mut consumed = 0;
+        let mut consumed = self.line_start;
         while let Some((line_end, next)) = sse_next_line_eof_from(&self.buffer, consumed) {
-            let line = self.buffer[consumed..line_end].to_vec();
-            consumed = next;
-            if line.is_empty() {
+            if line_end == consumed {
                 if let Some(event) = self.take_event() {
                     events.push(event);
                 }
             } else {
-                self.push_line(&line);
+                self.push_line(consumed, line_end);
             }
+            consumed = next;
         }
-        if consumed > 0 {
-            self.buffer.drain(..consumed);
+        // The last unterminated line, if any, still belongs to this event.
+        let mut end = self.buffer.len();
+        if end > consumed && self.buffer[end - 1] == b'\r' {
+            end -= 1;
         }
-        if !self.buffer.is_empty() {
-            let mut line = std::mem::take(&mut self.buffer);
-            if line.last() == Some(&b'\r') {
-                line.pop();
-            }
-            self.push_line(&line);
+        if end > consumed {
+            self.push_line(consumed, end);
         }
         if let Some(event) = self.take_event() {
             events.push(event);
         }
+        self.buffer.clear();
+        self.scan = 0;
+        self.line_start = 0;
+        self.event_start = 0;
         events
     }
 
-    fn push_line(&mut self, line: &[u8]) {
-        // A line starting with ':' is a comment.
-        if line.first() == Some(&b':') {
-            return;
-        }
-        let (field, value) = match line.iter().position(|byte| *byte == b':') {
-            Some(index) => (&line[..index], &line[index + 1..]),
-            None => (line, &[][..]),
+    fn push_line(&mut self, start: usize, end: usize) {
+        let (is_data, is_event, value_start) = {
+            let line = &self.buffer[start..end];
+            // A line starting with ':' is a comment.
+            if line.first() == Some(&b':') {
+                return;
+            }
+            let colon = line.iter().position(|byte| *byte == b':');
+            let field = match colon {
+                Some(index) => &line[..index],
+                None => line,
+            };
+            let mut value_start = match colon {
+                Some(index) => start + index + 1,
+                None => end,
+            };
+            // The SSE spec removes exactly one leading space after the colon.
+            if value_start < end && self.buffer[value_start] == b' ' {
+                value_start += 1;
+            }
+            (field == b"data", field == b"event", value_start)
         };
-        match String::from_utf8_lossy(field).as_ref() {
-            "data" => {
-                // The SSE spec removes exactly one leading space after the colon.
-                let value = value.strip_prefix(b" ").unwrap_or(value);
-                self.data_len = self.data_len.saturating_add(value.len() + 1);
-                if self.data_len > SSE_MAX_EVENT_BYTES {
-                    self.overflow = true;
-                    return;
-                }
-                self.data.extend_from_slice(value);
-                self.data.push(b'\n');
+        if is_data {
+            self.data_len = self.data_len.saturating_add(end - value_start + 1);
+            if self.data_len > SSE_MAX_EVENT_BYTES {
+                self.overflow = true;
+                return;
             }
-            "event" => {
-                self.event = Some(String::from_utf8_lossy(value).trim().to_owned());
-            }
-            _ => {}
+            self.data.push(value_start..end);
+        } else if is_event {
+            let value = &self.buffer[value_start..end];
+            self.event = Some(String::from_utf8_lossy(value).trim().to_owned());
         }
     }
 
@@ -4417,18 +4652,33 @@ impl SseDecoder {
             self.event = None;
             return None;
         }
-        if self.data.last() == Some(&b'\n') {
-            self.data.pop();
+        let mut data = String::with_capacity(self.data_len);
+        for range in &self.data {
+            data.push_str(&String::from_utf8_lossy(&self.buffer[range.clone()]));
+            data.push('\n');
         }
-        let data = String::from_utf8_lossy(&self.data).into_owned();
+        // The newline appended after every data line is not part of the payload.
+        data.pop();
+        let payload = if data.is_empty() || data == "[DONE]" {
+            None
+        } else {
+            serde_json::from_str(&data).ok()
+        };
         let event = self.event.take();
         self.data.clear();
         self.data_len = 0;
-        Some(SseEvent { event, data })
+        Some(SseEvent {
+            event,
+            data,
+            payload,
+        })
     }
 
     fn reset_after_overflow(&mut self) {
         self.buffer.clear();
+        self.scan = 0;
+        self.line_start = 0;
+        self.event_start = 0;
         self.data.clear();
         self.data_len = 0;
         self.event = None;
@@ -4489,17 +4739,31 @@ fn parse_sse_events(text: &str) -> Vec<(String, Value)> {
             if event.data == "[DONE]" {
                 return Some((name, Value::String("[DONE]".to_owned())));
             }
-            serde_json::from_str::<Value>(&event.data)
-                .ok()
-                .map(|value| (name, value))
+            event.payload.map(|value| (name, value))
         })
         .collect()
 }
 
-/// Locate the blank line that terminates one SSE event. Returns the byte range
-/// of the event content and the range of the terminator itself.
-fn sse_event_boundary(buffer: &[u8]) -> Option<(usize, usize)> {
-    let mut index = 0;
+/// Collect the decoded events of a passthrough stream as `(name, value)` pairs,
+/// without re-encoding them into SSE bytes. `[DONE]` keeps its string form, the
+/// same shape `parse_sse_events` returns.
+fn collect_passthrough_values(events: &[SseEvent], output: &mut Vec<(String, Value)>) {
+    for event in events {
+        let name = event.event.clone().unwrap_or_default();
+        if let Some(value) = &event.payload {
+            output.push((name, value.clone()));
+        } else if event.is_done() {
+            output.push((name, Value::String("[DONE]".to_owned())));
+        }
+    }
+}
+
+/// Locate the blank line that terminates one SSE event, starting at `start` so a
+/// caller can walk the events of one buffer without re-scanning the prefix it
+/// already emitted. Returns the byte range of the event content and the range of
+/// the terminator itself.
+fn sse_event_boundary_from(buffer: &[u8], start: usize) -> Option<(usize, usize)> {
+    let mut index = start;
     while index < buffer.len() {
         let first_end = match buffer[index] {
             b'\r' => index + if buffer.get(index + 1) == Some(&b'\n') { 2 } else { 1 },
@@ -4520,6 +4784,34 @@ fn sse_event_boundary(buffer: &[u8]) -> Option<(usize, usize)> {
         }
     }
     None
+}
+
+/// Whether `haystack` contains `needle`. A first-byte scan is enough here: it
+/// gates a full JSON parse, and the needles are a handful of bytes long.
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    let Some(first) = needle.first() else {
+        return true;
+    };
+    if haystack.len() < needle.len() {
+        return false;
+    }
+    let mut index = 0;
+    while index + needle.len() <= haystack.len() {
+        match haystack[index..]
+            .iter()
+            .position(|byte| byte == first)
+        {
+            Some(offset) => {
+                index += offset;
+                if haystack[index..].starts_with(needle) {
+                    return true;
+                }
+                index += 1;
+            }
+            None => return false,
+        }
+    }
+    false
 }
 
 fn usage_object_mut(value: &mut Value) -> Option<&mut Value> {
@@ -4599,10 +4891,18 @@ fn inject_usage_cost(value: &mut Value, rate: &BillingRate) -> bool {
 /// Incremental SSE rewriter that adds `usage.cost` without buffering the whole
 /// turn. Only complete events are held; a partial event stays until its blank
 /// line arrives (or the stream ends).
+///
+/// Only an event whose bytes even mention a usage object can change, so a chunk
+/// that cannot change is returned untouched: `Bytes` is refcounted, so the
+/// common case costs one scan and no copy. Changes are decided one event at a
+/// time and the buffer is drained once per chunk, not once per event.
 struct UsageCostRewriter {
     rate: BillingRate,
     totals: UsageTotals,
     buffer: Vec<u8>,
+    /// Resume cursor for the boundary scan, so a partial event split across
+    /// chunks is not re-scanned from offset 0 on every push.
+    scan: usize,
     changed: bool,
 }
 
@@ -4612,74 +4912,128 @@ impl UsageCostRewriter {
             rate,
             totals: UsageTotals::default(),
             buffer: Vec::new(),
+            scan: 0,
             changed: false,
         }
     }
 
-    fn push(&mut self, chunk: &[u8]) -> Bytes {
-        self.buffer.extend_from_slice(chunk);
-        let mut output = Vec::new();
-        while let Some((content_end, boundary_end)) = sse_event_boundary(&self.buffer) {
-            let event = self.buffer[..content_end].to_vec();
-            output.extend_from_slice(&self.rewrite_event(&event));
-            output.extend_from_slice(&self.buffer[content_end..boundary_end]);
-            self.buffer.drain(..boundary_end);
+    fn push(&mut self, chunk: Bytes) -> Bytes {
+        if self.buffer.is_empty() && !contains_bytes(&chunk, USAGE_MARKER) {
+            let mut cursor = 0;
+            while let Some((_, boundary_end)) = sse_event_boundary_from(&chunk, cursor) {
+                cursor = boundary_end;
+            }
+            // Every event in the chunk is complete and none names usage: these
+            // are already the frames the client must receive, byte for byte.
+            if cursor == chunk.len() {
+                return chunk;
+            }
         }
+        self.buffer.extend_from_slice(&chunk);
+        let mut output = Vec::with_capacity(self.buffer.len());
+        // `cursor` is the next byte to emit, `search` the next byte to examine
+        // for a terminator. They differ only across chunks, where the scan
+        // resumes near the end of the buffered partial event.
+        let mut cursor = 0;
+        let mut search = self.scan;
+        while let Some((content_end, boundary_end)) =
+            sse_event_boundary_from(&self.buffer, search)
+        {
+            if content_end > cursor
+                && contains_bytes(&self.buffer[cursor..content_end], USAGE_MARKER)
+            {
+                let changed = rewrite_event_into(
+                    &self.rate,
+                    &mut self.totals,
+                    &self.buffer[cursor..content_end],
+                    &mut output,
+                );
+                self.changed |= changed;
+            } else if content_end > cursor {
+                output.extend_from_slice(&self.buffer[cursor..content_end]);
+            }
+            output.extend_from_slice(&self.buffer[content_end..boundary_end]);
+            cursor = boundary_end;
+            search = boundary_end;
+        }
+        if cursor > 0 {
+            self.buffer.drain(..cursor);
+        }
+        self.scan = self.buffer.len().saturating_sub(4);
         // A provider that never emits a blank line must not grow the buffer
         // without bound; flush it unchanged and keep streaming.
         if self.buffer.len() > SSE_MAX_EVENT_BYTES {
             output.extend_from_slice(&self.buffer);
             self.buffer.clear();
+            self.scan = 0;
         }
         Bytes::from(output)
     }
 
     fn finish(&mut self) -> Bytes {
+        self.scan = 0;
         Bytes::from(std::mem::take(&mut self.buffer))
     }
+}
 
-    fn rewrite_event(&mut self, event: &[u8]) -> Vec<u8> {
-        let Ok(text) = std::str::from_utf8(event) else {
-            return event.to_vec();
-        };
-        let mut data = Vec::new();
-        let mut other = Vec::new();
-        for line in text.split(['\n', '\r']).filter(|line| !line.is_empty()) {
-            if let Some(value) = line.strip_prefix("data:") {
-                data.push(value.strip_prefix(' ').unwrap_or(value));
-            } else {
-                other.push(line);
+/// The byte string every event that can carry a usage object contains. A frame
+/// without it cannot change, so it is copied verbatim without a parse.
+const USAGE_MARKER: &[u8] = b"\"usage\"";
+
+/// Rewrite one event's bytes into `output`, adding `usage.cost`. Returns whether
+/// the event changed; an unchanged event is copied verbatim.
+fn rewrite_event_into(
+    rate: &BillingRate,
+    totals: &mut UsageTotals,
+    event: &[u8],
+    output: &mut Vec<u8>,
+) -> bool {
+    let Ok(text) = std::str::from_utf8(event) else {
+        output.extend_from_slice(event);
+        return false;
+    };
+    let mut data = String::new();
+    let mut other = String::new();
+    for line in text.split(['\n', '\r']).filter(|line| !line.is_empty()) {
+        if let Some(value) = line.strip_prefix("data:") {
+            if !data.is_empty() {
+                data.push('\n');
             }
+            data.push_str(value.strip_prefix(' ').unwrap_or(value));
+        } else {
+            if !other.is_empty() {
+                other.push('\n');
+            }
+            other.push_str(line);
         }
-        if data.is_empty() {
-            return event.to_vec();
-        }
-        let joined = data.join("\n");
-        let mut rendered = joined.clone();
-        let mut event_changed = false;
-        if joined != "[DONE]"
-            && let Ok(mut value) = serde_json::from_str::<Value>(&joined)
-            && inject_usage_cost_with(&mut value, &self.rate, &mut self.totals)
-            && let Ok(serialized) = serde_json::to_string(&value)
-        {
-            rendered = serialized;
-            event_changed = true;
-        }
-        if !event_changed {
-            // Nothing to change in this event; keep its exact bytes.
-            return event.to_vec();
-        }
-        self.changed = true;
-        // The original blank-line terminator is appended by `push`, so the
-        // rebuilt content must not end with a line break of its own.
-        let mut output = other.join("\n");
-        if !output.is_empty() {
-            output.push('\n');
-        }
-        output.push_str("data: ");
-        output.push_str(&rendered);
-        output.into_bytes()
     }
+    if data.is_empty() {
+        output.extend_from_slice(event);
+        return false;
+    }
+    let rendered = if data != "[DONE]"
+        && let Ok(mut value) = serde_json::from_str::<Value>(&data)
+        && inject_usage_cost_with(&mut value, rate, totals)
+        && let Ok(serialized) = serde_json::to_string(&value)
+    {
+        Some(serialized)
+    } else {
+        None
+    };
+    let Some(rendered) = rendered else {
+        // Nothing to change in this event; keep its exact bytes.
+        output.extend_from_slice(event);
+        return false;
+    };
+    // The original blank-line terminator is appended by `push`, so the rebuilt
+    // content must not end with a line break of its own.
+    if !other.is_empty() {
+        output.extend_from_slice(other.as_bytes());
+        output.push(b'\n');
+    }
+    output.extend_from_slice(b"data: ");
+    output.extend_from_slice(rendered.as_bytes());
+    true
 }
 
 /// Rewrite a fully buffered response body (JSON or SSE) with the billed cost.
@@ -4695,7 +5049,7 @@ fn with_response_cost(body: Bytes, content_type: &str, rate: Option<&BillingRate
         .contains("text/event-stream");
     if is_sse {
         let mut rewriter = UsageCostRewriter::new(*rate);
-        let mut output = rewriter.push(body.as_ref());
+        let mut output = rewriter.push(body.clone());
         let tail = rewriter.finish();
         if !tail.is_empty() {
             let mut combined = Vec::with_capacity(output.len() + tail.len());
@@ -4771,19 +5125,49 @@ fn sse_rewriter_handles_partial_events_and_preserves_unrelated_frames() {
     let mut rewriter = UsageCostRewriter::new(rate);
     let keepalive = "event: ping\ndata: {\"type\":\"ping\"}\n\n";
     assert_eq!(
-        rewriter.push(keepalive.as_bytes()).as_ref(),
+        rewriter
+            .push(Bytes::from_static(keepalive.as_bytes()))
+            .as_ref(),
         keepalive.as_bytes()
     );
     let frame = "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1000000,\"completion_tokens\":100000,\"prompt_tokens_details\":{\"cached_tokens\":400000}}}\n\n";
     let split = frame.len() / 2;
-    assert!(rewriter.push(&frame.as_bytes()[..split]).is_empty());
-    let output = rewriter.push(&frame.as_bytes()[split..]);
+    assert!(
+        rewriter
+            .push(Bytes::copy_from_slice(&frame.as_bytes()[..split]))
+            .is_empty()
+    );
+    let output = rewriter.push(Bytes::copy_from_slice(&frame.as_bytes()[split..]));
     let output = String::from_utf8(output.to_vec()).unwrap();
     assert!(rewriter.changed);
     assert!(output.ends_with("\n\n") && !output.ends_with("\n\n\n"), "{output:?}");
     let parsed = parse_sse_events(&output);
     let usage = &parsed[0].1["usage"];
     assert!((usage["cost"].as_f64().unwrap() - 8.4).abs() < 1e-9);
+}
+
+#[test]
+fn usage_rewriter_passes_usage_free_chunks_through_without_copying() {
+    let rate = BillingRate {
+        input_per_1m: 10.0,
+        cached_input_per_1m: 1.0,
+        output_per_1m: 20.0,
+    };
+    let mut rewriter = UsageCostRewriter::new(rate);
+    // A complete event that cannot carry usage is handed back as the very same
+    // allocation, so the streaming path never copies it.
+    let frame = Bytes::from_static(
+        b"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n",
+    );
+    let output = rewriter.push(frame.clone());
+    assert!(std::ptr::eq(output.as_ref(), frame.as_ref()));
+    assert!(!rewriter.changed);
+    // A chunk that stops mid-event is buffered, and the tail is flushed verbatim.
+    let split = Bytes::from_static(b"event: ping\ndata: {\"type\":\"pi");
+    assert!(rewriter.push(split).is_empty());
+    let tail = rewriter.finish();
+    assert_eq!(tail.as_ref(), b"event: ping\ndata: {\"type\":\"pi");
+    assert!(!rewriter.changed);
 }
 
 #[test]
@@ -4818,12 +5202,12 @@ fn anthropic_split_usage_reports_complete_cost() {
     let mut rewriter = UsageCostRewriter::new(rate);
     let start = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1000000,\"output_tokens\":1}}}\n\n";
     let delta = "event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":100000}}\n\n";
-    let first = rewriter.push(start.as_bytes());
+    let first = rewriter.push(Bytes::from_static(start.as_bytes()));
     assert!(parse_sse_events(&String::from_utf8(first.to_vec()).unwrap())[0].1
         ["message"]["usage"]["cost"]
         .as_f64()
         .is_some());
-    let second = rewriter.push(delta.as_bytes());
+    let second = rewriter.push(Bytes::from_static(delta.as_bytes()));
     let events = parse_sse_events(&String::from_utf8(second.to_vec()).unwrap());
     assert_eq!(events[0].1["usage"]["cost"].as_f64(), Some(12.0));
 }
@@ -5043,6 +5427,8 @@ struct StreamingReply {
     capacity_lease: AdmissionLease,
     activity_lease: Option<ActivityLease>,
     stream_heartbeat: Duration,
+    /// Upstream silence budget for this stream; see `EdgeConfig`.
+    stream_idle_timeout: Duration,
     /// Session credit inputs. The stream is the only place a completed turn's
     /// output is known, so it must carry what crediting needs.
     admission: Option<StreamAdmission>,
@@ -6360,16 +6746,20 @@ struct NativeCustomToolCall {
 }
 
 impl NativeStreamDiagnostics {
-    fn inspect_payload(&mut self, payload: &str) {
-        let payload = payload.trim();
+    /// Inspect an already decoded event. `[DONE]` and an empty payload carry no
+    /// event; a payload that is not JSON is counted as invalid data.
+    fn inspect_event_payload(&mut self, event: &SseEvent) {
+        let payload = event.data.trim();
         if payload.is_empty() || payload == "[DONE]" {
             return;
         }
-        let Ok(event) = serde_json::from_str::<Value>(payload) else {
-            self.invalid_data_payload_count = self.invalid_data_payload_count.saturating_add(1);
-            return;
-        };
-        self.inspect_event(&event);
+        match event.payload.as_ref() {
+            Some(value) => self.inspect_event(value),
+            None => {
+                self.invalid_data_payload_count =
+                    self.invalid_data_payload_count.saturating_add(1);
+            }
+        }
     }
 
     fn inspect_event(&mut self, event: &Value) {
@@ -6623,7 +7013,6 @@ impl NativeStreamDiagnostics {
 }
 
 struct SseTraceObserver {
-    terminal: bool,
     decoder: SseDecoder,
     diagnostics: NativeStreamDiagnostics,
 }
@@ -6631,7 +7020,6 @@ struct SseTraceObserver {
 impl SseTraceObserver {
     fn new() -> Self {
         Self {
-            terminal: false,
             decoder: SseDecoder::new(),
             diagnostics: NativeStreamDiagnostics::default(),
         }
@@ -6639,24 +7027,13 @@ impl SseTraceObserver {
 
     fn push(&mut self, bytes: &[u8]) {
         let batch = self.decoder.push(bytes);
-        for event in batch.events {
-            self.terminal |= event.data == "[DONE]"
-                || serde_json::from_str::<Value>(&event.data)
-                    .ok()
-                    .is_some_and(|value| {
-                        matches!(
-                            value.get("type").and_then(Value::as_str),
-                            Some(
-                                "response.completed"
-                                    | "response.incomplete"
-                                    | "response.failed"
-                                    | "error"
-                                    | "message_stop"
-                            )
-                        )
-                    });
-            self.diagnostics.inspect_payload(&event.data);
-        }
+        self.observe_batch(&batch);
+    }
+
+    /// Feed events that were already decoded and parsed by the stream loop, so
+    /// one chunk is decoded once and every payload parsed once.
+    fn observe_batch(&mut self, batch: &SseBatch) {
+        self.observe_events(&batch.events);
         if batch.overflow {
             self.diagnostics.invalid_data_payload_count = self
                 .diagnostics
@@ -6665,9 +7042,15 @@ impl SseTraceObserver {
         }
     }
 
+    fn observe_events(&mut self, events: &[SseEvent]) {
+        for event in events {
+            self.diagnostics.inspect_event_payload(event);
+        }
+    }
+
     fn flush_pending(&mut self) {
         for event in self.decoder.finish() {
-            self.diagnostics.inspect_payload(&event.data);
+            self.diagnostics.inspect_event_payload(&event);
         }
     }
 
@@ -7238,6 +7621,13 @@ struct TraceSink {
 }
 
 impl TraceSink {
+    /// Whether journaling is configured. A sink without a path records
+    /// nothing, so a streaming observer bound to it would only decode events for
+    /// a write that never happens.
+    fn is_enabled(&self) -> bool {
+        self.path.is_some()
+    }
+
     async fn record(&self, context: &TraceContext, outcome: TraceOutcome) {
         let Some(path) = self.path.as_deref() else {
             return;
@@ -7479,8 +7869,22 @@ impl StreamingTrace {
     }
 
     fn observe(&mut self, bytes: &[u8]) {
-        self.saw_bytes |= !bytes.is_empty();
-        self.observer.push(bytes);
+        let batch = self.observer.decoder.push(bytes);
+        self.observe_batch(&batch, bytes.len());
+    }
+
+    /// Observe a chunk the stream loop already decoded and parsed.
+    fn observe_batch(&mut self, batch: &SseBatch, chunk_len: usize) {
+        self.saw_bytes |= chunk_len > 0;
+        self.observer.observe_batch(batch);
+        if self.ttft_ms.is_none() && self.observer.diagnostics.saw_meaningful_output {
+            self.ttft_ms = Some(now_ms().saturating_sub(self.context.started_at));
+        }
+    }
+
+    /// Observe the events a decoder flushed at end of stream.
+    fn observe_events(&mut self, events: &[SseEvent]) {
+        self.observer.observe_events(events);
         if self.ttft_ms.is_none() && self.observer.diagnostics.saw_meaningful_output {
             self.ttft_ms = Some(now_ms().saturating_sub(self.context.started_at));
         }
@@ -8272,7 +8676,7 @@ fn filter_unsupported_tools(payload: &mut Value, provider: &str) {
 }
 
 fn prepared_payload(
-    body: &Value,
+    body: Value,
     path: &str,
     account: &Account,
     route: &RouteCandidate,
@@ -8282,29 +8686,33 @@ fn prepared_payload(
     config: &EdgeConfig,
 ) -> Value {
     if path.ends_with("/embeddings") || path.ends_with("/decisions") || images::is_image_path(path) {
-        let mut payload = body.clone();
+        let mut payload = body;
         payload["model"] = Value::String(route.model.clone());
         return payload;
     }
     let chat_route = path.contains("chat/completions");
     let messages_route = path.ends_with("/messages");
-    let anthropic_request = messages_route.then(|| anthropic_to_responses(body, claude_code, config));
-    let body = anthropic_request.as_ref().unwrap_or(body);
+    // Each step below either consumes the body or replaces it with the value it
+    // built, so the provider-ready payload never deep-clones the request.
+    let body = if messages_route {
+        anthropic_to_responses(&body, claude_code, config)
+    } else {
+        body
+    };
     let compact = path.ends_with("/responses/compact");
-    let optimized = if !chat_route && !messages_route && !compact
+    let body = if !chat_route && !messages_route && !compact
         && account.multivibe_cloud != Some(true) {
-        codex_prefix::optimize(body)
-    } else { None };
-    let body = optimized.as_ref().unwrap_or(body);
+        codex_prefix::optimize(&body).unwrap_or(body)
+    } else { body };
     let sends_chat = resolve_upstream_mode(account, &route.model, chat_route, compact);
     let mut payload = if account.multivibe_cloud == Some(true) && !sends_chat && !chat_route {
         // Cloud owns and validates its Responses contract. Codex parity
         // defaults (store, include, text, forced streaming) are upstream
         // provider fields and must not cross the managed inference boundary.
-        body.clone()
+        body
     } else if sends_chat {
         if chat_route {
-            let mut value = body.clone();
+            let mut value = body;
             if let Some(object) = value.as_object_mut() {
                 object.insert("stream".to_owned(), Value::Bool(client_stream));
             }
@@ -8318,14 +8726,18 @@ fn prepared_payload(
                     .sdk_provider
                     .as_deref()
                     .is_some_and(|provider| provider.eq_ignore_ascii_case("deepseek"));
-            responses_to_chat_completions(body, client_stream, ensure_reasoning)
+            responses_to_chat_completions(&body, client_stream, ensure_reasoning)
         }
     } else if chat_route {
-        chat_completions_to_responses(body, session_id)
-    } else if messages_route {
-        normalize_responses_payload(body, session_id)
+        chat_completions_to_responses(&body, session_id)
     } else {
-        normalize_responses_payload(body, session_id)
+        normalize_responses_map(
+            match body {
+                Value::Object(map) => map,
+                _ => Map::new(),
+            },
+            session_id,
+        )
     };
     if compact {
         if let Some(object) = payload.as_object_mut() {
@@ -8694,7 +9106,7 @@ async fn send_upstream_with_retry(
     state: &EdgeState,
     url: &str,
     headers: &HeaderMap,
-    body: &[u8],
+    body: Bytes,
 ) -> Result<UpstreamSendResult, UpstreamSendError> {
     // Re-validate at the sink: this is the only place an upstream URL becomes a
     // network request, so an unexpected or malformed value can never be fetched.
@@ -8717,11 +9129,13 @@ async fn send_upstream_with_retry(
         state.config.upstream_timeout
     };
     for retry in 0..=max_retries {
+        // `Bytes` is refcounted, so a retry reuses the same request body
+        // instead of copying it for every attempt.
         let request = state
             .client
             .request(Method::POST, url.as_str())
             .headers(headers.clone())
-            .body(body.to_vec());
+            .body(body.clone());
         // Keep the complete image response bounded too, without imposing a
         // total deadline on existing long-lived text streams.
         let request = if image_request { request.timeout(request_timeout) } else { request };
@@ -9288,7 +9702,7 @@ async fn proxy_inference(
                     }
                 }
                 let mut payload = prepared_payload(
-                    &chat_body,
+                    chat_body,
                     path,
                     &account,
                     &route,
@@ -9361,8 +9775,8 @@ async fn proxy_inference(
                     }
                     url
                 };
-                let serialized = if let Some(upload) = image_upload { upload.to_vec() } else { match serde_json::to_vec(&payload) {
-                    Ok(value) => value,
+                let serialized = if let Some(upload) = image_upload { Bytes::from(upload.to_vec()) } else { match serde_json::to_vec(&payload) {
+                    Ok(value) => Bytes::from(value),
                     Err(error) => {
                         return Err(error_response(
                             StatusCode::BAD_REQUEST,
@@ -9530,7 +9944,7 @@ async fn proxy_inference(
                         set_header(&mut request_headers, "x-multivibe-image-model", &route.model);
                     }
                     let result =
-                        send_upstream_with_retry(state, &url, &request_headers, &serialized).await;
+                        send_upstream_with_retry(state, &url, &request_headers, serialized.clone()).await;
                     let unauthorized = matches!(
                         &result,
                         Ok(UpstreamSendResult::HttpError(error))
@@ -9750,13 +10164,25 @@ async fn proxy_inference(
                         stream_headers
                             .push(("content-type".to_owned(), "text/event-stream".to_owned()));
                     }
-                    let streaming_trace = StreamingTrace::new(
-                        state.trace.clone(),
-                        trace_context,
-                        client_context,
-                        (!content_type.trim().is_empty()).then(|| content_type.clone()),
-                        response.status(),
-                    );
+                    // Without a trace sink the observer can change no outcome:
+                    // `TraceSink::record` returns immediately when no path is
+                    // configured. Keep it only when the stream must credit its
+                    // session from the usage the observer decoded.
+                    let credits_session = state.config.admission_policy_enabled
+                        && prompt_cache_session_id
+                            .as_deref()
+                            .is_some_and(|session| !session.trim().is_empty());
+                    let streaming_trace = if state.trace.is_enabled() || credits_session {
+                        Some(StreamingTrace::new(
+                            state.trace.clone(),
+                            trace_context,
+                            client_context,
+                            (!content_type.trim().is_empty()).then(|| content_type.clone()),
+                            response.status(),
+                        ))
+                    } else {
+                        None
+                    };
                     return Ok(ProxyResult::Streaming(StreamingReply {
                         chat_tools,
                         status: response.status(),
@@ -9776,10 +10202,11 @@ async fn proxy_inference(
                                 account_id: account_id_for_credit.clone(),
                             }
                         }),
-                        trace: Some(streaming_trace),
+                        trace: streaming_trace,
                         capacity_lease,
                         activity_lease,
                         stream_heartbeat: state.config.stream_heartbeat,
+                        stream_idle_timeout: state.config.stream_idle_timeout,
                     }));
                 }
                 let bytes = match response.bytes().await {
@@ -10470,6 +10897,26 @@ impl ResponseChatStreamState {
         format!("data: {}\n\n", value)
     }
 
+    /// The per-token `content` chunk, written directly into the stream buffer
+    /// instead of building a `Value` and serialising it for every delta.
+    fn content_chunk(&mut self, text: &str) -> String {
+        let mut output = String::with_capacity(text.len() + 160);
+        output.push_str("data: {\"choices\":[{\"delta\":{\"content\":");
+        push_json_string(&mut output, text);
+        if !self.role_sent {
+            self.role_sent = true;
+            output.push_str(",\"role\":\"assistant\"");
+        }
+        output.push_str("},\"finish_reason\":null,\"index\":0}],\"created\":");
+        push_usize(&mut output, self.created as usize);
+        output.push_str(",\"id\":");
+        push_json_string(&mut output, &self.id);
+        output.push_str(",\"model\":");
+        push_json_string(&mut output, &self.model);
+        output.push_str(",\"object\":\"chat.completion.chunk\"}\n\n");
+        output
+    }
+
     fn tool_event(&mut self, event: &Value, complete: bool) -> String {
         let item = event.get("item").unwrap_or(event);
         let item_id = value_string(event.get("item_id")).or_else(|| value_string(item.get("id")));
@@ -10620,32 +11067,83 @@ impl SseStreamTransformer {
         }
     }
 
+    /// Decode and transform one chunk. The streaming loop drives
+    /// `transform_batch` with its shared decoder instead.
+    #[cfg(test)]
     fn push(&mut self, bytes: &[u8]) -> String {
-        if self.failed.is_some() {
-            return String::new();
-        }
         let batch = self.decoder.push(bytes);
         let mut output = String::new();
-        for event in batch.events {
-            output.push_str(&self.transform_event(&event));
+        self.transform_batch(&batch, &mut output);
+        output
+    }
+
+    /// Decode a chunk into the events it produced, for in-process consumers that
+    /// never put these frames on a wire (the realtime voice pipeline). A
+    /// passthrough hands over the payload the decoder already parsed, so nothing
+    /// is re-encoded into SSE and parsed again. A protocol conversion builds the
+    /// client frames, and only those frames are read back.
+    fn push_values(&mut self, bytes: &[u8]) -> Vec<(String, Value)> {
+        let batch = self.decoder.push(bytes);
+        let mut events = Vec::new();
+        self.transform_values(&batch, &mut events);
+        events
+    }
+
+    fn finish_values(&mut self) -> Vec<(String, Value)> {
+        let pending = self.decoder.finish();
+        let mut events = Vec::new();
+        if self.mode == StreamTransform::None {
+            collect_passthrough_values(&pending, &mut events);
+            return events;
+        }
+        let mut output = String::new();
+        self.finish_into(pending, &mut output);
+        events.extend(parse_sse_events(&output));
+        events
+    }
+
+    fn transform_values(&mut self, batch: &SseBatch, events: &mut Vec<(String, Value)>) {
+        if self.mode == StreamTransform::None {
+            collect_passthrough_values(&batch.events, events);
+            return;
+        }
+        let mut output = String::new();
+        self.transform_batch(batch, &mut output);
+        events.extend(parse_sse_events(&output));
+    }
+
+    /// Transform events that the stream loop already decoded, appending the
+    /// frames to `output`. Decoding happens once per chunk for every consumer.
+    fn transform_batch(&mut self, batch: &SseBatch, output: &mut String) {
+        if self.failed.is_some() {
+            return;
+        }
+        for event in &batch.events {
+            output.push_str(&self.transform_event(event));
         }
         if batch.overflow {
             let message = "upstream SSE event exceeded the size limit";
             output.push_str(&self.fail(message));
         }
-        output
     }
 
     /// Flush a stream that already reached a normal terminal state. Kept for
     /// callers that own the terminal detection; it never turns a recorded
     /// failure into a success.
+    #[cfg(test)]
     fn finish(&mut self) -> String {
+        let pending = self.decoder.finish();
         let mut output = String::new();
-        for event in self.decoder.finish() {
-            output.push_str(&self.transform_event(&event));
+        self.finish_into(pending, &mut output);
+        output
+    }
+
+    fn finish_into(&mut self, pending: Vec<SseEvent>, output: &mut String) {
+        for event in &pending {
+            output.push_str(&self.transform_event(event));
         }
         if self.failed.is_some() {
-            return output;
+            return;
         }
         match self.mode {
             StreamTransform::ChatToResponse => output.push_str(&self.chat_response.finish()),
@@ -10653,19 +11151,27 @@ impl SseStreamTransformer {
             StreamTransform::ResponseToAnthropic => output.push_str(&self.finish_anthropic()),
             StreamTransform::None => {}
         }
-        output
     }
 
     /// End-of-stream handling: only synthesize a terminal success when the
     /// upstream actually announced one. An EOF after `response.created` (or
     /// after partial chat output without `finish_reason`) is a truncation.
+    #[cfg(test)]
     fn finish_eof(&mut self) -> String {
+        let pending = self.decoder.finish();
         let mut output = String::new();
-        for event in self.decoder.finish() {
-            output.push_str(&self.transform_event(&event));
+        self.finish_eof_into(pending, &mut output);
+        output
+    }
+
+    /// Flush the events a shared decoder returned at EOF. The stream loop owns
+    /// decoding, so the pending events are passed in rather than re-decoded.
+    fn finish_eof_into(&mut self, pending: Vec<SseEvent>, output: &mut String) {
+        for event in &pending {
+            output.push_str(&self.transform_event(event));
         }
         if self.failed.is_some() {
-            return output;
+            return;
         }
         if self.terminal {
             match self.mode {
@@ -10677,7 +11183,6 @@ impl SseStreamTransformer {
         } else {
             output.push_str(&self.fail("upstream stream ended before a terminal event"));
         }
-        output
     }
 
     fn fail(&mut self, message: &str) -> String {
@@ -10728,7 +11233,7 @@ impl SseStreamTransformer {
     }
 
     fn transform_event(&mut self, event: &SseEvent) -> String {
-        if event.data == "[DONE]" {
+        if event.is_done() {
             self.terminal = true;
             return match self.mode {
                 StreamTransform::ChatToResponse => self.chat_response.finish(),
@@ -10737,7 +11242,7 @@ impl SseStreamTransformer {
                 StreamTransform::None => String::new(),
             };
         }
-        let Ok(value) = serde_json::from_str::<Value>(&event.data) else {
+        let Some(value) = event.payload.as_ref() else {
             return String::new();
         };
         let event_type = value
@@ -10752,14 +11257,14 @@ impl SseStreamTransformer {
         }
         match self.mode {
             StreamTransform::ChatToResponse => {
-                let output = self.transform_chat_chunk(&value);
+                let output = self.transform_chat_chunk(value);
                 if self.chat_response.finish_pending {
                     self.terminal = true;
                 }
                 output
             }
-            StreamTransform::ResponseToChat => self.transform_response_event(&value),
-            StreamTransform::ResponseToAnthropic => self.transform_anthropic_event(&value),
+            StreamTransform::ResponseToChat => self.transform_response_event(value),
+            StreamTransform::ResponseToAnthropic => self.transform_anthropic_event(value),
             StreamTransform::None => format!(
                 "event: {}\ndata: {}\n\n",
                 event.event.as_deref().unwrap_or_default(),
@@ -10808,7 +11313,13 @@ impl SseStreamTransformer {
                     output.push_str(&sse_frame("response.content_part.added", &json!({"type": "response.content_part.added", "item_id": self.chat_response.output_item_id, "output_index": out_idx, "content_index": self.chat_response.content_content_index, "part": {"type": "output_text", "text": ""}})));
                 }
                 self.chat_response.content.push_str(&content);
-                output.push_str(&sse_frame("response.output_text.delta", &json!({"type": "response.output_text.delta", "item_id": self.chat_response.output_item_id, "output_index": out_idx, "content_index": self.chat_response.content_content_index, "delta": content})));
+                push_output_text_delta(
+                    &mut output,
+                    &self.chat_response.output_item_id,
+                    out_idx,
+                    self.chat_response.content_content_index,
+                    &content,
+                );
             }
             if let Some(refusal) =
                 raw_string(delta.get("refusal")).filter(|refusal| !refusal.is_empty())
@@ -10846,12 +11357,14 @@ impl SseStreamTransformer {
                             state["name"] = Value::String(name);
                         }
                         if let Some(arguments) = function.get("arguments").and_then(Value::as_str) {
-                            let previous = state
-                                .get("arguments")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default()
-                                .to_owned();
-                            state["arguments"] = Value::String(format!("{previous}{arguments}"));
+                            // Append in place. Rebuilding the accumulated value
+                            // with `format!` copied every previous delta for each
+                            // new one, so an 8 KiB argument streamed in 200
+                            // deltas copied roughly 800 KiB.
+                            match state.get_mut("arguments") {
+                                Some(Value::String(existing)) => existing.push_str(arguments),
+                                _ => state["arguments"] = Value::String(arguments.to_owned()),
+                            }
                         }
                     }
                 }
@@ -10896,7 +11409,7 @@ impl SseStreamTransformer {
             return String::new();
         }
         self.response_chat.content.push_str(&text);
-        self.response_chat.chunk(json!({"content": text}), None)
+        self.response_chat.content_chunk(&text)
     }
 
     fn transform_response_event(&mut self, value: &Value) -> String {
@@ -10924,12 +11437,12 @@ impl SseStreamTransformer {
                 return String::new();
             }
             self.response_chat.content.push_str(&text);
-            return self.response_chat.chunk(json!({"content": text}), None);
+            return self.response_chat.content_chunk(&text);
         }
         if event_type == "response.output_text.done" && self.response_chat.content.is_empty() {
             if let Some(text) = raw_string(value.get("text")).filter(|text| !text.is_empty()) {
                 self.response_chat.content.push_str(&text);
-                return self.response_chat.chunk(json!({"content": text}), None);
+                return self.response_chat.content_chunk(&text);
             }
         }
         if matches!(
@@ -11088,7 +11601,7 @@ impl SseStreamTransformer {
                     value_string(value.get("item_id")).unwrap_or_else(|| "block-0".to_owned());
                 let index = *self.anthropic.blocks.entry(key).or_insert(0);
                 if let Some(text) = raw_string(value.get("delta")) {
-                    output.push_str(&sse_frame("content_block_delta", &json!({"type": "content_block_delta", "index": index, "delta": {"type": "text_delta", "text": text}})));
+                    push_anthropic_text_delta(&mut output, index, &text);
                 }
             }
             "response.function_call_arguments.delta" => {
@@ -11170,7 +11683,6 @@ impl SseStreamTransformer {
 /// instead of being mistaken for a completed response.
 #[derive(Default)]
 struct PassthroughSseState {
-    decoder: SseDecoder,
     response_id: Option<String>,
     model: Option<String>,
     created_at: Option<u64>,
@@ -11180,13 +11692,10 @@ struct PassthroughSseState {
 }
 
 impl PassthroughSseState {
-    fn observe(&mut self, chunk: &[u8]) -> Result<(), String> {
-        let batch = self.decoder.push(chunk);
-        for event in batch.events {
-            if event.data == "[DONE]" {
-                continue;
-            }
-            let Ok(value) = serde_json::from_str::<Value>(&event.data) else {
+    /// Inspect events the stream loop already decoded and parsed.
+    fn observe_batch(&mut self, batch: &SseBatch) -> Result<(), String> {
+        for event in &batch.events {
+            let Some(value) = event.payload.as_ref() else {
                 continue;
             };
             match value
@@ -11267,6 +11776,18 @@ impl PassthroughSseState {
 /// Heartbeat frames keep the client stream alive while upstream prefill runs.
 const STREAM_HEARTBEAT: Duration = Duration::from_secs(15);
 
+/// How long a stream may stay silent before the edge treats the upstream as
+/// half-open and closes it. Well above a slow prefill, well below the point at
+/// which a client would have waited forever.
+const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Trace/log detail for an upstream that stopped sending. The client only ever
+/// sees `client_error_message("")`, because transport errors embed the upstream
+/// URL.
+fn idle_timeout_message(idle: Duration) -> String {
+    format!("upstream sent no data for {}s", idle.as_secs())
+}
+
 fn chat_keepalive_frame(model: &str) -> String {
     let created = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -11331,6 +11852,7 @@ fn streaming_response(reply: StreamingReply) -> Response {
     let capacity_lease = reply.capacity_lease;
     let activity_lease = reply.activity_lease;
     let heartbeat_interval = reply.stream_heartbeat;
+    let stream_idle_timeout = reply.stream_idle_timeout;
     let billing = reply.billing;
     let body = stream! {
         // The lease lives for exactly as long as the response body. Dropping
@@ -11339,12 +11861,30 @@ fn streaming_response(reply: StreamingReply) -> Response {
         let _activity_lease = activity_lease;
         let mut stream_error: Option<String> = None;
         let mut rewriter = billing.map(UsageCostRewriter::new);
+        // The heartbeat repeats one frame whose bytes never change, so it is
+        // built once per stream instead of once per tick.
+        let keepalive = keepalive_frame(transform, dialect, &model);
         // Emit one heartbeat immediately: a proxied client only receives response
         // headers once the first body byte arrives. Upstream prefill on a long
         // conversation can otherwise idle past Cloudflare's 100s origin timeout.
-        yield Ok::<Bytes, Infallible>(keepalive_frame(transform, dialect, &model));
-        let mut heartbeat = tokio::time::interval(heartbeat_interval);
-        heartbeat.tick().await;
+        yield Ok::<Bytes, Infallible>(keepalive.clone());
+        // One decoder serves the trace observer, the passthrough state and the
+        // protocol transformer: a chunk is decoded once and every payload parsed
+        // once, instead of three decoders and up to five parses per event.
+        let mut decoder = SseDecoder::new();
+        // Reused by the transform path so a chunk's frames do not pay for a
+        // fresh string allocation each time.
+        let mut output = String::new();
+        // The deadline is re-armed after every upstream chunk and after every
+        // heartbeat, so a busy stream emits no heartbeat and a stalled one emits
+        // exactly one per interval instead of a burst catching up on missed
+        // ticks (`Interval`'s default `Burst` behavior).
+        let heartbeat = tokio::time::sleep(heartbeat_interval);
+        tokio::pin!(heartbeat);
+        // A half-open upstream would otherwise hold this generator, both leases,
+        // the decoder buffers and the socket open until the client gives up.
+        let idle = tokio::time::sleep(stream_idle_timeout);
+        tokio::pin!(idle);
         if transform == StreamTransform::None {
             // Only a native Responses passthrough can be inspected for its
             // terminal event. Chat/completions passthrough is a chat stream:
@@ -11352,25 +11892,33 @@ fn streaming_response(reply: StreamingReply) -> Response {
             // error frame to every answer that completed normally.
             let mut state =
                 (dialect == ClientDialect::Responses).then(PassthroughSseState::default);
-            let mut observer = SseTraceObserver::new();
             loop {
                 tokio::select! {
                     next = upstream.next() => match next {
                         Some(Ok(chunk)) => {
-                            if let Some(trace) = trace.as_mut() { trace.observe(&chunk); }
+                            heartbeat.as_mut()
+                                .reset(tokio::time::Instant::now() + heartbeat_interval);
+                            idle.as_mut()
+                                .reset(tokio::time::Instant::now() + stream_idle_timeout);
+                            let batch = decoder.push(&chunk);
+                            if let Some(trace) = trace.as_mut() {
+                                trace.observe_batch(&batch, chunk.len());
+                            }
+                            let terminal = batch.terminal();
                             if let Some(state) = state.as_mut() {
-                                if let Err(message) = state.observe(&chunk) {
+                                if let Err(message) = state.observe_batch(&batch) {
                                     stream_error = Some(message);
                                     break;
                                 }
                             }
-                            observer.push(&chunk);
                             let chunk = match rewriter.as_mut() {
-                                Some(rewriter) => rewriter.push(&chunk),
+                                Some(rewriter) => rewriter.push(chunk),
                                 None => chunk,
                             };
-                            yield Ok::<Bytes, Infallible>(chunk);
-                            if observer.terminal {
+                            if !chunk.is_empty() {
+                                yield Ok::<Bytes, Infallible>(chunk);
+                            }
+                            if terminal {
                                 break;
                             }
                         }
@@ -11380,8 +11928,14 @@ fn streaming_response(reply: StreamingReply) -> Response {
                         }
                         None => break,
                     },
-                    _ = heartbeat.tick() => {
-                        yield Ok::<Bytes, Infallible>(keepalive_frame(transform, dialect, &model));
+                    _ = heartbeat.as_mut() => {
+                        yield Ok::<Bytes, Infallible>(keepalive.clone());
+                        heartbeat.as_mut()
+                            .reset(tokio::time::Instant::now() + heartbeat_interval);
+                    }
+                    _ = idle.as_mut() => {
+                        stream_error = Some(idle_timeout_message(stream_idle_timeout));
+                        break;
                     }
                 }
             }
@@ -11406,15 +11960,25 @@ fn streaming_response(reply: StreamingReply) -> Response {
                 tokio::select! {
                     next = upstream.next() => match next {
                         Some(Ok(chunk)) => {
-                            if let Some(trace) = trace.as_mut() { trace.observe(&chunk); }
-                            let output = converter.push(&chunk);
+                            heartbeat.as_mut()
+                                .reset(tokio::time::Instant::now() + heartbeat_interval);
+                            idle.as_mut()
+                                .reset(tokio::time::Instant::now() + stream_idle_timeout);
+                            let batch = decoder.push(&chunk);
+                            if let Some(trace) = trace.as_mut() {
+                                trace.observe_batch(&batch, chunk.len());
+                            }
+                            output.clear();
+                            converter.transform_batch(&batch, &mut output);
                             if !output.is_empty() {
-                                let output = Bytes::from(output);
+                                let output = Bytes::copy_from_slice(output.as_bytes());
                                 let output = match rewriter.as_mut() {
-                                    Some(rewriter) => rewriter.push(&output),
+                                    Some(rewriter) => rewriter.push(output),
                                     None => output,
                                 };
-                                yield Ok::<Bytes, Infallible>(output);
+                                if !output.is_empty() {
+                                    yield Ok::<Bytes, Infallible>(output);
+                                }
                             }
                             if let Some(message) = converter.failed.clone() {
                                 stream_error = Some(message);
@@ -11435,33 +11999,62 @@ fn streaming_response(reply: StreamingReply) -> Response {
                         Some(Err(error)) => {
                             let message = error.to_string();
                             stream_error = Some(message.clone());
-                            let output = converter.fail(&message);
+                            output.clear();
+                            output.push_str(&converter.fail(&message));
                             if !output.is_empty() {
-                                let output = Bytes::from(output);
+                                let output = Bytes::copy_from_slice(output.as_bytes());
                                 let output = match rewriter.as_mut() {
-                                    Some(rewriter) => rewriter.push(&output),
+                                    Some(rewriter) => rewriter.push(output),
                                     None => output,
                                 };
-                                yield Ok::<Bytes, Infallible>(output);
+                                if !output.is_empty() {
+                                    yield Ok::<Bytes, Infallible>(output);
+                                }
                             }
                             break;
                         }
                         None => break,
                     },
-                    _ = heartbeat.tick() => {
-                        yield Ok::<Bytes, Infallible>(keepalive_frame(transform, dialect, &model));
+                    _ = heartbeat.as_mut() => {
+                        yield Ok::<Bytes, Infallible>(keepalive.clone());
+                        heartbeat.as_mut()
+                            .reset(tokio::time::Instant::now() + heartbeat_interval);
+                    }
+                    _ = idle.as_mut() => {
+                        let message = idle_timeout_message(stream_idle_timeout);
+                        stream_error = Some(message.clone());
+                        output.clear();
+                        output.push_str(&converter.fail(&message));
+                        if !output.is_empty() {
+                            let output = Bytes::copy_from_slice(output.as_bytes());
+                            let output = match rewriter.as_mut() {
+                                Some(rewriter) => rewriter.push(output),
+                                None => output,
+                            };
+                            if !output.is_empty() {
+                                yield Ok::<Bytes, Infallible>(output);
+                            }
+                        }
+                        break;
                     }
                 }
             }
             if stream_error.is_none() {
-                let output = converter.finish_eof();
+                let pending = decoder.finish();
+                if let Some(trace) = trace.as_mut() {
+                    trace.observe_events(&pending);
+                }
+                output.clear();
+                converter.finish_eof_into(pending, &mut output);
                 if !output.is_empty() {
-                    let output = Bytes::from(output);
+                    let output = Bytes::copy_from_slice(output.as_bytes());
                     let output = match rewriter.as_mut() {
-                        Some(rewriter) => rewriter.push(&output),
+                        Some(rewriter) => rewriter.push(output),
                         None => output,
                     };
-                    yield Ok::<Bytes, Infallible>(output);
+                    if !output.is_empty() {
+                        yield Ok::<Bytes, Infallible>(output);
+                    }
                 }
                 if converter.failed.is_some() {
                     stream_error = converter.failed.clone();
@@ -11473,6 +12066,12 @@ fn streaming_response(reply: StreamingReply) -> Response {
             if !tail.is_empty() {
                 yield Ok::<Bytes, Infallible>(tail);
             }
+        }
+        // A trailing partial event is never forwarded to the client, but it still
+        // belongs to the trace diagnostics, exactly as the observer's own decoder
+        // used to flush it at end of stream.
+        if let Some(trace) = trace.as_mut() {
+            trace.observe_events(&decoder.finish());
         }
         if let Some(trace) = trace.as_mut() {
             let completed_cleanly = stream_error.is_none();
@@ -18383,10 +18982,7 @@ async fn produce_ws_response(
                     Ok(chunk) => {
                         let batch = decoder.push(&chunk);
                         for event in batch.events {
-                            if event.data == "[DONE]" {
-                                continue;
-                            }
-                            let Ok(mut value) = serde_json::from_str::<Value>(&event.data) else {
+                            let Some(mut value) = event.payload else {
                                 continue;
                             };
                             normalize_ws_error_event(&mut value);
@@ -18422,10 +19018,7 @@ async fn produce_ws_response(
                 }
             }
             for event in decoder.finish() {
-                if event.data == "[DONE]" {
-                    continue;
-                }
-                let Ok(mut value) = serde_json::from_str::<Value>(&event.data) else {
+                let Some(mut value) = event.payload else {
                     continue;
                 };
                 normalize_ws_error_event(&mut value);
@@ -19596,7 +20189,7 @@ mod tests {
         for path in ["/v1/responses", "/v1/chat/completions"] {
             let body = if path.contains("chat") { json!({"model":"friendly-alias","messages":[{"role":"user","content":"Hello"}]}) }
                 else { json!({"model":"friendly-alias","input":"Hello"}) };
-            let payload = prepared_payload(&body, path, &account, &route, None, true, false, &config);
+            let payload = prepared_payload(body.clone(), path, &account, &route, None, true, false, &config);
             assert_eq!(payload["model"], "big-pickle");
             assert!(payload["messages"].is_array());
             assert!(payload.get("input").is_none());
@@ -20303,7 +20896,7 @@ mod tests {
             account_ids: vec!["qwen".to_owned()],
         };
         let body = json!({"model":"embedding-alias", "input":["Bonjour", "Hello"], "dimensions":4096, "encoding_format":"float"});
-        let payload = prepared_payload(&body, "/v1/embeddings", &upstream, &route, None, false, false, &EdgeConfig::default());
+        let payload = prepared_payload(body.clone(), "/v1/embeddings", &upstream, &route, None, false, false, &EdgeConfig::default());
         let mut expected = body;
         expected["model"] = json!("qwen3-embedding-8b");
         assert_eq!(payload, expected);
@@ -20908,7 +21501,7 @@ mod tests {
             &state,
             &format!("{upstream_url}/transient"),
             &HeaderMap::new(),
-            b"{}",
+            Bytes::from_static(b"{}"),
         )
         .await
         .unwrap();
@@ -20919,7 +21512,7 @@ mod tests {
             &state,
             &format!("{upstream_url}/quota"),
             &HeaderMap::new(),
-            b"{}",
+            Bytes::from_static(b"{}"),
         )
         .await
         .unwrap();
@@ -21249,13 +21842,13 @@ mod tests {
         config.max_upstream_retries = 3; config.upstream_timeout = Duration::from_millis(40);
         config.image_request_timeout = Duration::from_millis(40);
         let state = EdgeState::new(config).await.unwrap();
-        let result = send_upstream_with_retry(&state,&format!("{url}/v1/images/generations"),&HeaderMap::new(),b"{}").await.unwrap();
+        let result = send_upstream_with_retry(&state,&format!("{url}/v1/images/generations"),&HeaderMap::new(),Bytes::from_static(b"{}")).await.unwrap();
         assert!(matches!(result,UpstreamSendResult::HttpError(_)));
         assert_eq!(calls.load(AtomicOrdering::SeqCst),1);
-        let result = send_upstream_with_retry(&state,&format!("{url}/v1/images/edits"),&HeaderMap::new(),b"{}").await;
+        let result = send_upstream_with_retry(&state,&format!("{url}/v1/images/edits"),&HeaderMap::new(),Bytes::from_static(b"{}")).await;
         assert!(matches!(result,Ok(UpstreamSendResult::Success(_))));
         assert_eq!(calls.load(AtomicOrdering::SeqCst),2);
-        let result = send_upstream_with_retry(&state,&format!("{url}/v1/images/edits"),&HeaderMap::new(),b"slow").await;
+        let result = send_upstream_with_retry(&state,&format!("{url}/v1/images/edits"),&HeaderMap::new(),Bytes::from_static(b"slow")).await;
         assert!(matches!(result,Err(UpstreamSendError::Timeout)));
         assert_eq!(calls.load(AtomicOrdering::SeqCst),3);
         task.abort();
@@ -23080,6 +23673,109 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn idle_upstream_fails_the_stream_and_releases_capacity() {
+        // The upstream delivers one complete event and then stops sending while
+        // keeping the socket open: a half-open provider.
+        let upstream = Router::new()
+            .route(
+                "/backend-api/codex/models",
+                get(|| async { Json(json!({"models": [{"slug": "gpt-idle"}]})) }),
+            )
+            .route(
+                "/backend-api/codex/responses",
+                post(|| async {
+                    let body = stream! {
+                        yield Ok::<Bytes, Infallible>(Bytes::from_static(
+                            b"event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_idle\",\"object\":\"response\",\"status\":\"in_progress\"}}\n\n",
+                        ));
+                        std::future::pending::<()>().await;
+                    };
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "text/event-stream")
+                        .body(Body::from_stream(body))
+                        .unwrap()
+                }),
+            );
+        let (upstream_url, upstream_task) = start_server(upstream).await;
+
+        let store_path = temporary_path("stream-idle");
+        let jobs_path = temporary_path("stream-idle-jobs");
+        let mut target = account("idle-stream");
+        target.capacity_profile = Some(CapacityProfile {
+            max_concurrent: Some(1),
+            ..Default::default()
+        });
+        fs::write(
+            &store_path,
+            serde_json::to_vec(&store_with_accounts(vec![target])).unwrap(),
+        )
+        .await
+        .unwrap();
+        let mut config = EdgeConfig::default();
+        config.store_path = store_path.clone();
+        config.jobs_path = jobs_path.clone();
+        config.chatgpt_base_url = upstream_url;
+        config.configured_api_keys = vec![("idle-app".to_owned(), "edge-secret".to_owned())];
+        config.models_cache_ttl = Duration::from_secs(60);
+        config.upstream_timeout = Duration::from_secs(5);
+        config.stream_heartbeat = Duration::from_millis(50);
+        config.stream_idle_timeout = Duration::from_millis(300);
+
+        let state = EdgeState::new(config).await.unwrap();
+        let (edge_url, edge_task) = start_server(build_router(state)).await;
+        let client = reqwest::Client::new();
+        let response = client
+            .post(format!("{edge_url}/v1/responses"))
+            .header("authorization", "Bearer edge-secret")
+            .json(&json!({
+                "model": "gpt-idle",
+                "input": "hello",
+                "stream": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        // The stream ends on its own instead of holding the generator, both
+        // leases and the socket until the client gives up.
+        let body = timeout(Duration::from_secs(10), response.text())
+            .await
+            .expect("the idle timeout must close the stream")
+            .unwrap();
+        assert!(body.contains("resp_idle"), "{body}");
+        assert!(body.contains("response.failed"), "{body}");
+        assert!(!body.contains("response.completed"), "{body}");
+
+        timeout(Duration::from_secs(2), async {
+            loop {
+                let capacity: Value = client
+                    .get(format!(
+                        "{edge_url}/v1/capacity?model=gpt-idle&priority=standard"
+                    ))
+                    .header("authorization", "Bearer edge-secret")
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                if capacity["freeSlots"] == 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the idle timeout should release the capacity lease");
+
+        edge_task.abort();
+        upstream_task.abort();
+        let _ = fs::remove_file(store_path).await;
+        let _ = fs::remove_file(jobs_path).await;
+    }
+
+    #[tokio::test]
     async fn terminal_sse_is_not_traced_as_499_when_client_drops_before_eof() {
         for event in [
             "response.completed",
@@ -23289,7 +23985,7 @@ mod tests {
                 {"role":"developer","content":"Developer"},
                 {"role":"user","content":"Hello"}]});
         let route = RouteCandidate { requested_model:"gpt-6.1-sol".into(), model:"gpt-6.1-sol".into(), provider:None, account_ids:vec![] };
-        let prepare = |a: &Account| prepared_payload(&body, "/v1/responses", a, &route, None, false, false, &EdgeConfig::default());
+        let prepare = |a: &Account| prepared_payload(body.clone(), "/v1/responses", a, &route, None, false, false, &EdgeConfig::default());
         let subscription = account("subscription");
         let actual = prepare(&subscription);
         let mut expected = body["input"].clone();
@@ -23380,7 +24076,7 @@ mod tests {
         let mut api = account("subscription");
         api.provider = Some("openai-compatible".into());
         let payload = prepared_payload(
-            &body,
+            body.clone(),
             "/v1/chat/completions",
             &api,
             &route,
@@ -23499,12 +24195,12 @@ mod tests {
             {"type":"function_call","id":"fc_existing","call_id":"call_existing","name":"check","arguments":"{}"},
             {"type":"message","id":"msg_existing","role":"user","content":"next"}
         ]});
-        let prepared = prepared_payload(&body, "/v1/responses", &provider, &route, None, true, false, &EdgeConfig::default());
+        let prepared = prepared_payload(body.clone(), "/v1/responses", &provider, &route, None, true, false, &EdgeConfig::default());
         assert!(prepared["input"][0]["id"].as_str().unwrap().starts_with("fc_"));
         assert!(prepared["input"][2]["id"].as_str().unwrap().starts_with("ctc_"));
         for i in [0,1,2,3] { assert_eq!(prepared["input"][i]["call_id"], body["input"][i]["call_id"]); }
         for i in [1,3,4,5] { assert_eq!(prepared["input"][i], body["input"][i]); }
-        assert_eq!(prepared, prepared_payload(&prepared, "/v1/responses", &provider, &route, None, true, false, &EdgeConfig::default()));
+        assert_eq!(prepared, prepared_payload(prepared.clone(), "/v1/responses", &provider, &route, None, true, false, &EdgeConfig::default()));
     }
 
     #[test]
@@ -23793,7 +24489,7 @@ data: {"object":"chat.completion.chunk","choices":[],"usage":{"prompt_tokens":12
             account_ids: vec![cloud.id.clone()],
         };
         let payload = prepared_payload(
-            &json!({"model": "public-model", "input": "Bonjour", "stream": false}),
+            json!({"model": "public-model", "input": "Bonjour", "stream": false}),
             "/v1/responses",
             &cloud,
             &route,
@@ -23832,7 +24528,7 @@ data: {"object":"chat.completion.chunk","choices":[],"usage":{"prompt_tokens":12
             provider: Some("openai-compatible".to_owned()), account_ids: vec![upstream.id.clone()],
         };
         let prepare = |account: &Account, path: &str| prepared_payload(
-            &fixture["input"], path, account, &route, None, false, false, &EdgeConfig::default());
+            fixture["input"].clone(), path, account, &route, None, false, false, &EdgeConfig::default());
         assert_eq!(prepare(&upstream, "/v1/responses")["input"], fixture["expected"]["input"]);
         assert_eq!(prepare(&upstream, "/v1/responses/compact")["input"], fixture["input"]["input"]);
         let mut chat = upstream.clone();
@@ -23879,7 +24575,7 @@ data: {"object":"chat.completion.chunk","choices":[],"usage":{"prompt_tokens":12
         let mut provider = account("local");
         provider.provider = Some("openai-compatible".into());
         let route = RouteCandidate {requested_model:"bonsai-2-27b".into(), model:"bonsai-2-27b".into(), provider:Some("openai-compatible".into()), account_ids:vec!["local".into()]};
-        let value = prepared_payload(&json!({"input":"hello","reasoning":{"effort":"none"}}), "/v1/responses", &provider, &route, None, true, false, &EdgeConfig::default());
+        let value = prepared_payload(json!({"input":"hello","reasoning":{"effort":"none"}}), "/v1/responses", &provider, &route, None, true, false, &EdgeConfig::default());
         assert_eq!(value["reasoning_effort"], "none");
         assert_eq!(value["stream_options"]["include_usage"], true);
     }
@@ -23909,7 +24605,7 @@ data: {"object":"chat.completion.chunk","choices":[],"usage":{"prompt_tokens":12
                     } else {
                         json!({"model": model, "messages":[{"role":"user","content":"hello"}], "reasoning_effort":effort})
                     };
-                    let result = prepared_payload(&body, route_name, &provider, &route, None, true, false, &EdgeConfig::default());
+                    let result = prepared_payload(body.clone(), route_name, &provider, &route, None, true, false, &EdgeConfig::default());
                     if model == "deepseek-v4.1-flash" {
                         assert_eq!(result["reasoning_effort"], effort);
                     } else {
@@ -23918,7 +24614,7 @@ data: {"object":"chat.completion.chunk","choices":[],"usage":{"prompt_tokens":12
                     assert!(result.get("reasoning").is_none());
                     assert!(result.get("include").is_none());
                 }
-                let result = prepared_payload(&json!({"model":model,"input":"hello"}), "/v1/responses", &provider, &route, None, true, false, &EdgeConfig::default());
+                let result = prepared_payload(json!({"model":model,"input":"hello"}), "/v1/responses", &provider, &route, None, true, false, &EdgeConfig::default());
                 assert!(result.get("reasoning_effort").is_none());
             }
         }
@@ -24416,7 +25112,7 @@ data: {"object":"chat.completion.chunk","choices":[],"usage":{"prompt_tokens":12
     fn anthropic_chat_upstream_keeps_requests_tools_and_tool_results() {
         let account: Account = serde_json::from_value(json!({"id":"console","provider":"opencode","enabled":true,"accessToken":"fixture"})).unwrap();
         let route = RouteCandidate { requested_model:"big-pickle".into(),model:"big-pickle".into(),provider:Some("opencode".into()),account_ids:vec![] };
-        let payload = prepared_payload(&json!({"model":"big-pickle","max_tokens":128,"tools":[{"name":"Read","input_schema":{"type":"object","properties":{}}}],"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"call_read","name":"Read","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_read","content":"marker"}]}]}), "/v1/messages", &account, &route, None, true, false, &EdgeConfig::default());
+        let payload = prepared_payload(json!({"model":"big-pickle","max_tokens":128,"tools":[{"name":"Read","input_schema":{"type":"object","properties":{}}}],"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"call_read","name":"Read","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_read","content":"marker"}]}]}), "/v1/messages", &account, &route, None, true, false, &EdgeConfig::default());
         assert_eq!(payload["tools"][0]["function"]["name"], "Read");
         assert!(payload["messages"].as_array().unwrap().iter().any(|m| m["role"]=="tool" && m["tool_call_id"]=="call_read" && m["content"]=="marker"));
         let mut converter = SseStreamTransformer::new(StreamTransform::ResponseToAnthropic,"big-pickle");
