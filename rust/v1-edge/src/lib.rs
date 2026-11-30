@@ -53,16 +53,17 @@ use sha2::{Digest, Sha256};
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::{
+    borrow::Borrow,
     cmp::Ordering,
     collections::{HashMap, HashSet},
     convert::Infallible,
     io::{Cursor, Read, Write},
     path::PathBuf,
     sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering},
-    sync::{Arc, Mutex as StdMutex, Weak},
+    sync::{Arc, Mutex as StdMutex, OnceLock, Weak},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::{Notify, Semaphore, broadcast};
+use tokio::sync::{Notify, Semaphore, broadcast, mpsc, oneshot};
 use tokio::{
     fs,
     sync::{Mutex, RwLock},
@@ -1511,35 +1512,130 @@ fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
     })
 }
 
+/// SHA-256 of a proxy API key. Authorization looks keys up by digest, so the
+/// comparison never touches the secret itself and the map cannot leak one.
+fn api_key_digest(key: &str) -> [u8; 32] {
+    Sha256::digest(key.as_bytes()).into()
+}
+
+/// One accepted proxy API key, carrying the identity the request reports.
+struct IndexedApiKey {
+    digest: [u8; 32],
+    application: String,
+    /// `configured:<application>` for environment keys, the UUID for stored ones.
+    id: String,
+    preview: String,
+    owner_id: Option<String>,
+}
+
+impl IndexedApiKey {
+    fn new(application: &str, key: &str, id: String, owner_id: Option<String>) -> Self {
+        Self {
+            digest: api_key_digest(key),
+            application: application.to_owned(),
+            id,
+            preview: proxy_api_key_preview(key),
+            owner_id,
+        }
+    }
+}
+
+/// Every proxy API key this edge accepts, indexed by the digest of its secret.
+///
+/// `authorize` used to rebuild a `Vec` of every key with cloned strings on each
+/// request and scan it in constant time. The scan grew linearly with the number
+/// of keys, so an installation with thousands of keys paid it per request; a
+/// digest map makes the lookup independent of that count.
+#[derive(Default)]
+struct ApiKeyIndex {
+    by_digest: HashMap<[u8; 32], IndexedApiKey>,
+}
+
+impl ApiKeyIndex {
+    fn build(store: &StoreFile, config: &EdgeConfig) -> Self {
+        let mut by_digest = HashMap::with_capacity(
+            config.configured_api_keys.len() + store.proxy_api_keys.len(),
+        );
+        // Identity is stable per key: environment keys use
+        // `configured:<application>` (a rotation under the same application
+        // intentionally keeps its history), stored dashboard keys their UUID.
+        // Configured keys come first, exactly like the scanned list: the first
+        // match wins, so a stored duplicate never shadows the environment key.
+        for (application, key) in &config.configured_api_keys {
+            by_digest
+                .entry(api_key_digest(key))
+                .or_insert_with(|| {
+                    IndexedApiKey::new(
+                        application,
+                        key,
+                        format!("configured:{application}"),
+                        None,
+                    )
+                });
+        }
+        for entry in &store.proxy_api_keys {
+            by_digest
+                .entry(api_key_digest(&entry.key))
+                .or_insert_with(|| {
+                    IndexedApiKey::new(
+                        &entry.application,
+                        &entry.key,
+                        entry.id.clone(),
+                        entry.owner_id.clone(),
+                    )
+                });
+        }
+        Self { by_digest }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.by_digest.is_empty()
+    }
+
+    fn lookup(&self, token: &str) -> Option<&IndexedApiKey> {
+        let digest = api_key_digest(token);
+        let entry = self.by_digest.get(&digest)?;
+        // The map lookup proved the digests equal; compare again without
+        // short-circuiting so acceptance has no data-dependent timing either.
+        let mut difference = 0_u8;
+        for (left, right) in digest.iter().zip(entry.digest.iter()) {
+            difference |= left ^ right;
+        }
+        (difference == 0).then_some(entry)
+    }
+}
+
+/// Key index cached for one store snapshot. The weak handle proves the snapshot
+/// is still the same allocation before the index is reused.
+struct AuthorizeKeys {
+    store: Weak<StoreFile>,
+    index: Arc<ApiKeyIndex>,
+}
+
 pub fn authorize(
     headers: &HeaderMap,
     path: &str,
     store: &StoreFile,
     config: &EdgeConfig,
 ) -> Result<AuthContext, Response> {
-    // Identity is stable per key: environment keys use `configured:<application>`
-    // (a rotation under the same application intentionally keeps its history),
-    // stored dashboard keys use their UUID.
-    let mut keys = config
-        .configured_api_keys
-        .iter()
-        .map(|(application, key)| {
-            (
-                application.clone(),
-                key.clone(),
-                format!("configured:{application}"),
-                None,
-            )
-        })
-        .collect::<Vec<_>>();
-    keys.extend(store.proxy_api_keys.iter().map(|entry| {
-        (
-            entry.application.clone(),
-            entry.key.clone(),
-            entry.id.clone(),
-            entry.owner_id.clone(),
-        )
-    }));
+    // Callers outside the edge's request hot path (the realtime voice handlers
+    // and tests) have no cached index to hand in, so they build one per call.
+    authorize_with_index(
+        headers,
+        path,
+        store,
+        config,
+        &ApiKeyIndex::build(store, config),
+    )
+}
+
+fn authorize_with_index(
+    headers: &HeaderMap,
+    path: &str,
+    store: &StoreFile,
+    config: &EdgeConfig,
+    keys: &ApiKeyIndex,
+) -> Result<AuthContext, Response> {
     if let Some(internal) = config.internal_job_token.as_deref() {
         if header_value(headers, "x-multivibe-internal-token")
             .is_some_and(|value| constant_time_equal(&value, internal))
@@ -1598,22 +1694,19 @@ pub fn authorize(
     }
     let token = bearer_or_api_key(headers);
     if let Some(token) = token {
-        if let Some((application, key, id, owner_id)) = keys
-            .iter()
-            .find(|(_, key, _, _)| constant_time_equal(&token, key))
-        {
-            if let Some(owner_id) = owner_id.as_deref() {
+        if let Some(matched) = keys.lookup(&token) {
+            if let Some(owner_id) = matched.owner_id.as_deref() {
                 if let Some(denied) = user_access_denied(path, user_access(&store.users, owner_id)) {
                     return Err(denied);
                 }
             }
             return Ok(AuthContext {
-                application: application.clone(),
+                application: matched.application.clone(),
                 api_key: Some(ApiKeyIdentity {
-                    id: id.clone(),
-                    preview: proxy_api_key_preview(key),
+                    id: matched.id.clone(),
+                    preview: matched.preview.clone(),
                 }),
-                user_id: owner_id.clone(),
+                user_id: matched.owner_id.clone(),
             });
         }
     }
@@ -2059,6 +2152,10 @@ fn account_usable(account: &Account, model: &str, blocked: &HashMap<String, u64>
         return false;
     }
     blocked
+        // The map is keyed by "<account id>:<model key>", so the lookup key has
+        // to be built. Keeping the stored format unchanged is worth more than
+        // saving this one allocation; a borrowed composite key would need a
+        // map type change here and in `mark_blocked`.
         .get(&format!("{}:{model_key}", account.id))
         .is_none_or(|until| *until <= now)
 }
@@ -2116,12 +2213,15 @@ fn five_hour_near_limit(account: &Account) -> bool {
     .is_some_and(|used| used >= 90.0)
 }
 
-fn select_accounts(
-    accounts: &[Account],
+/// Rank the accounts that may serve a route. Returns references into
+/// `accounts`, so selecting a route never clones an account's credentials; the
+/// caller clones only the account it actually uses.
+fn select_accounts<'a>(
+    accounts: &'a [Account],
     route: &RouteCandidate,
     blocked: &HashMap<String, u64>,
     selected: &HashMap<String, String>,
-) -> Vec<Account> {
+) -> Vec<&'a Account> {
     let mut candidates = accounts
         .iter()
         .filter(|account| {
@@ -2132,9 +2232,8 @@ fn select_accounts(
                 && (route.account_ids.is_empty() || route.account_ids.contains(&account.id))
                 && account_usable(account, &route.model, blocked)
         })
-        .cloned()
         .collect::<Vec<_>>();
-    let provider = route.provider.clone().unwrap_or_default();
+    let provider = route.provider.as_deref().unwrap_or_default();
     if candidates
         .iter()
         .any(|account| account_headroom(account) != Some(0.0))
@@ -2145,16 +2244,18 @@ fn select_accounts(
         let filtered = candidates
             .iter()
             .filter(|account| !five_hour_near_limit(account))
-            .cloned()
+            .copied()
             .collect::<Vec<_>>();
         if filtered.is_empty() {
-            candidates.clone()
+            candidates
         } else {
             filtered
         }
     };
-    let all_effective_accounts_near_limit =
-        !effective_pool.is_empty() && effective_pool.iter().all(five_hour_near_limit);
+    let all_effective_accounts_near_limit = !effective_pool.is_empty()
+        && effective_pool
+            .iter()
+            .all(|account| five_hour_near_limit(account));
     candidates = effective_pool;
     candidates.sort_by(|left, right| {
         if all_effective_accounts_near_limit {
@@ -2207,7 +2308,7 @@ fn select_accounts(
             }
         }
     });
-    if let Some(previous) = selected.get(&provider) {
+    if let Some(previous) = selected.get(provider) {
         if let Some(index) = candidates
             .iter()
             .position(|account| &account.id == previous)
@@ -5191,9 +5292,12 @@ impl AdmissionController {
     /// Phase 0 needs the decision that *would* have been made, on the same
     /// traffic, with no effect. Doing it by "acquire then release" would perturb
     /// the very counters the operator is reading.
-    fn evaluate_with_capacity(
+    ///
+    /// The pool is generic so a caller can pass the references the route
+    /// selector returns instead of cloning the accounts.
+    fn evaluate_with_capacity<A: Borrow<Account>>(
         self: &Arc<Self>,
-        accounts: &[Account],
+        accounts: &[A],
         application: Option<&str>,
         share: Option<&admission::ApplicationShare>,
         session: Option<&str>,
@@ -5217,6 +5321,7 @@ impl AdmissionController {
             ..AdmissionReport::default()
         };
         for account in accounts.iter() {
+            let account = account.borrow();
             let capacity = measured(&account.id)
                 .filter(|value| *value >= 1)
                 .unwrap_or_else(|| declared_max_concurrent(account));
@@ -5287,9 +5392,9 @@ impl AdmissionController {
     /// `measured` returns the observed ceiling for an account, or `None` when
     /// none was measured. The measured value *replaces* the declaration: it is
     /// an observation of the same quantity, not an adjustment to it.
-    fn acquire_for_with_capacity(
+    fn acquire_for_with_capacity<A: Borrow<Account>>(
         self: &Arc<Self>,
-        accounts: &[Account],
+        accounts: &[A],
         application: Option<&str>,
         share: Option<&admission::ApplicationShare>,
         session: Option<&str>,
@@ -5315,6 +5420,7 @@ impl AdmissionController {
             ..AdmissionReport::default()
         };
         for (index, account) in accounts.iter().enumerate() {
+            let account = account.borrow();
             let capacity = measured(&account.id)
                 .filter(|value| *value >= 1)
                 .unwrap_or_else(|| declared_max_concurrent(account));
@@ -5442,14 +5548,14 @@ impl AdmissionController {
     ///
     /// `now` is kept in the signature so callers that prune the registry still
     /// can; the slot counter has its own lifecycle through the leases.
-    fn grace_active_total(&self, accounts: &[Account], _now: u64) -> u32 {
+    fn grace_active_total<A: Borrow<Account>>(&self, accounts: &[A], _now: u64) -> u32 {
         let counters = self.counters();
         accounts
             .iter()
             .map(|account| {
                 counters
                     .grace_slots_held
-                    .get(&account.id)
+                    .get(&account.borrow().id)
                     .copied()
                     .unwrap_or_default()
             })
@@ -5497,13 +5603,16 @@ impl AdmissionController {
             .observe(application, session, account_id, decoded_tokens, now);
     }
 
-    fn register_waiter(self: &Arc<Self>, accounts: &[Account]) -> AdmissionWaiter {
+    fn register_waiter<A: Borrow<Account>>(self: &Arc<Self>, accounts: &[A]) -> AdmissionWaiter {
         let mut counters = self.counters();
         counters.next_waiter_id = counters.next_waiter_id.wrapping_add(1).max(1);
         let id = counters.next_waiter_id;
         counters.waiters.insert(
             id,
-            accounts.iter().map(|account| account.id.clone()).collect(),
+            accounts
+                .iter()
+                .map(|account| account.borrow().id.clone())
+                .collect(),
         );
         drop(counters);
         self.bump();
@@ -5513,9 +5622,10 @@ impl AdmissionController {
         }
     }
 
-    fn has_capacity(&self, accounts: &[Account]) -> bool {
+    fn has_capacity<A: Borrow<Account>>(&self, accounts: &[A]) -> bool {
         let counters = self.counters();
         accounts.iter().any(|account| {
+            let account = account.borrow();
             counters
                 .active_by_account
                 .get(&account.id)
@@ -5525,7 +5635,11 @@ impl AdmissionController {
         })
     }
 
-    async fn wait_for_capacity(self: &Arc<Self>, accounts: &[Account], max_wait: Duration) -> bool {
+    async fn wait_for_capacity<A: Borrow<Account>>(
+        self: &Arc<Self>,
+        accounts: &[A],
+        max_wait: Duration,
+    ) -> bool {
         if self.has_capacity(accounts) {
             return true;
         }
@@ -5552,15 +5666,16 @@ impl AdmissionController {
         self.try_acquire(accounts)
     }
 
-    fn snapshot(&self, accounts: &[Account]) -> (u64, u64) {
+    fn snapshot<A: Borrow<Account>>(&self, accounts: &[A]) -> (u64, u64) {
         let account_ids = accounts
             .iter()
-            .map(|account| account.id.as_str())
+            .map(|account| account.borrow().id.as_str())
             .collect::<HashSet<_>>();
         let counters = self.counters();
         let free_slots = accounts
             .iter()
             .map(|account| {
+                let account = account.borrow();
                 let active = counters
                     .active_by_account
                     .get(&account.id)
@@ -5588,9 +5703,12 @@ impl AdmissionController {
     /// Reported as `position` on `/v1/admission`: a client that is told to wait
     /// needs to know whether it is next or behind a hundred others, and a
     /// wait-time estimate alone cannot say that.
-    fn queue_position(&self, accounts: &[Account]) -> u32 {
+    fn queue_position<A: Borrow<Account>>(&self, accounts: &[A]) -> u32 {
         let counters = self.counters();
-        let wanted: HashSet<&str> = accounts.iter().map(|a| a.id.as_str()).collect();
+        let wanted: HashSet<&str> = accounts
+            .iter()
+            .map(|account| account.borrow().id.as_str())
+            .collect();
         let ahead = counters
             .waiters
             .values()
@@ -6970,33 +7088,160 @@ fn log_safe(value: &str, max: usize) -> String {
     value.chars().filter(|c| !c.is_control()).take(max).collect()
 }
 
+/// A journal line waiting for the writer, with the acknowledgement `record`
+/// awaits so a caller never returns before its line reached the file.
+struct TraceLine {
+    line: Vec<u8>,
+    written: oneshot::Sender<()>,
+}
+
+/// How many records may queue for the writer before `record` waits for room.
+/// Bounded so a stalled disk applies backpressure instead of growing memory.
+const TRACE_QUEUE_CAPACITY: usize = 1024;
+
+/// Most records one write carries: a busy queue is drained in flight-sized
+/// batches so an acknowledgement is never stuck behind an unbounded drain.
+const TRACE_BATCH_MAX: usize = 256;
+
+/// Owns the journal file handle. The sink used to open the file per record, so
+/// the writer opens it once and only reopens it after rotation. The size is
+/// tracked locally for the same reason: a stat per record is what this type
+/// exists to avoid.
+struct TraceJournal {
+    path: PathBuf,
+    previous: PathBuf,
+    max_bytes: u64,
+    file: Option<fs::File>,
+    size: u64,
+}
+
+impl TraceJournal {
+    fn new(path: PathBuf, max_bytes: u64) -> Self {
+        let previous = PathBuf::from(format!("{}.previous", path.display()));
+        Self {
+            path,
+            previous,
+            max_bytes,
+            file: None,
+            size: 0,
+        }
+    }
+
+    /// Open the live segment and adopt its current length as the tracked size.
+    async fn open(&mut self) -> bool {
+        if let Some(parent) = self.path.parent() {
+            let _ = fs::create_dir_all(parent).await;
+        }
+        match fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+            .await
+        {
+            Ok(file) => {
+                self.size = file.metadata().await.map(|meta| meta.len()).unwrap_or(0);
+                self.file = Some(file);
+                true
+            }
+            Err(_) => {
+                self.file = None;
+                self.size = 0;
+                false
+            }
+        }
+    }
+
+    /// Whether the live segment would reach `max_bytes` once `pending` extra
+    /// bytes are written. A zero limit never rotates.
+    fn full(&self, pending: usize) -> bool {
+        self.max_bytes > 0 && self.size.saturating_add(pending as u64) >= self.max_bytes
+    }
+
+    /// Rename a full segment to `.previous`, keeping the consumer's contract.
+    async fn rotate(&mut self) {
+        // The consumer deletes .previous only after its SQLite cursor commits.
+        // Never overwrite an unacknowledged segment, even if the live file grows.
+        if fs::try_exists(&self.previous).await.unwrap_or(true) {
+            return;
+        }
+        if let Err(error) = fs::rename(&self.path, &self.previous).await {
+            eprintln!("trace journal rotation failed: {error}");
+            return;
+        }
+        self.file = None;
+        self.size = 0;
+    }
+
+    /// Append a whole batch in one write, then clear it. A failed write drops the
+    /// handle so the next batch reopens the path instead of failing forever.
+    async fn write(&mut self, batch: &mut Vec<u8>) {
+        use tokio::io::AsyncWriteExt;
+        if batch.is_empty() {
+            return;
+        }
+        if self.file.is_none() && !self.open().await {
+            batch.clear();
+            return;
+        }
+        if let Some(file) = self.file.as_mut() {
+            match file.write_all(batch).await {
+                Ok(()) => self.size = self.size.saturating_add(batch.len() as u64),
+                Err(_) => self.file = None,
+            }
+        }
+        batch.clear();
+    }
+}
+
+/// Start the single task that owns the journal. Every record queued when the
+/// task wakes is coalesced into one write, so a burst costs one write instead of
+/// one open and two writes per line.
+fn spawn_trace_writer(path: PathBuf, max_bytes: u64) -> mpsc::Sender<TraceLine> {
+    let (sender, mut queue) = mpsc::channel::<TraceLine>(TRACE_QUEUE_CAPACITY);
+    tokio::spawn(async move {
+        let mut journal = TraceJournal::new(path, max_bytes);
+        let mut batch: Vec<u8> = Vec::new();
+        let mut acks: Vec<oneshot::Sender<()>> = Vec::new();
+        while let Some(first) = queue.recv().await {
+            let mut next = Some(first);
+            while let Some(item) = next.take() {
+                // Rotation is decided per line, exactly like the per-record path
+                // used to: whatever is already batched is written first so a
+                // batch never spans two segments.
+                if journal.full(batch.len()) {
+                    journal.write(&mut batch).await;
+                    journal.rotate().await;
+                }
+                batch.extend_from_slice(&item.line);
+                batch.push(b'\n');
+                acks.push(item.written);
+                if acks.len() >= TRACE_BATCH_MAX {
+                    break;
+                }
+                next = queue.try_recv().ok();
+            }
+            journal.write(&mut batch).await;
+            for ack in acks.drain(..) {
+                let _ = ack.send(());
+            }
+        }
+    });
+    sender
+}
+
 struct TraceSink {
     path: Option<PathBuf>,
     max_bytes: u64,
-    lock: Mutex<()>,
+    /// Writer channel, started on the first record. A sink without a path is
+    /// disabled, so it never allocates the task or the queue.
+    writer: OnceLock<mpsc::Sender<TraceLine>>,
 }
 
 impl TraceSink {
-    async fn rotate_if_needed(&self, path: &std::path::Path) {
-            // The consumer deletes .previous only after its SQLite cursor commits.
-            // Never overwrite an unacknowledged segment, even if the live file grows.
-            if self.max_bytes > 0 {
-                let previous = PathBuf::from(format!("{}.previous", path.display()));
-                if !fs::try_exists(&previous).await.unwrap_or(true)
-                    && fs::metadata(path).await.is_ok_and(|m| m.len() >= self.max_bytes)
-                {
-                    if let Err(error) = fs::rename(path, &previous).await {
-                        eprintln!("trace journal rotation failed: {error}");
-                    }
-                }
-            }
-    }
-
     async fn record(&self, context: &TraceContext, outcome: TraceOutcome) {
-        let Some(path) = self.path.as_ref() else {
+        let Some(path) = self.path.as_deref() else {
             return;
         };
-        let _guard = self.lock.lock().await;
         let mut entry = json!({
             "id": context.id,
             "at": outcome.completed_at,
@@ -7187,19 +7432,14 @@ impl TraceSink {
             entry["requestHeaders"] = value.clone();
         }
         if let Ok(line) = serde_json::to_vec(&entry) {
-            if let Some(parent) = path.parent() {
-                let _ = fs::create_dir_all(parent).await;
-            }
-            self.rotate_if_needed(path).await;
-            if let Ok(mut file) = fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-                .await
-            {
-                use tokio::io::AsyncWriteExt;
-                let _ = file.write_all(&line).await;
-                let _ = file.write_all(b"\n").await;
+            // The writer owns the file handle. Waiting for its acknowledgement
+            // keeps the contract that a line is on the file when `record` returns.
+            let writer = self
+                .writer
+                .get_or_init(|| spawn_trace_writer(path.to_owned(), self.max_bytes));
+            let (written, acknowledged) = oneshot::channel();
+            if writer.send(TraceLine { line, written }).await.is_ok() {
+                let _ = acknowledged.await;
             }
         }
     }
@@ -7384,6 +7624,10 @@ pub struct EdgeState {
     headroom: Arc<RwLock<headroom::Client>>,
     blocked: Arc<Mutex<HashMap<String, u64>>>,
     selected: Arc<Mutex<HashMap<String, String>>>,
+    /// Digest index over the current store snapshot's API keys, so a request
+    /// authorizes with one hash and one map lookup instead of rebuilding and
+    /// scanning the whole key list.
+    authorize_keys: Arc<StdMutex<Option<AuthorizeKeys>>>,
     confidential: Option<confidential::ConfidentialClient>,
     idempotency: idempotency::Cache,
     model_catalog: Arc<Mutex<ModelCatalogCache>>,
@@ -7505,7 +7749,7 @@ impl EdgeState {
             trace: Arc::new(TraceSink {
                 path: config.trace_path.clone(),
                 max_bytes: config.trace_journal_max_bytes,
-                lock: Mutex::new(()),
+                writer: OnceLock::new(),
             }),
             config: Arc::new(config),
             client,
@@ -7515,6 +7759,7 @@ impl EdgeState {
             headroom: Arc::new(RwLock::new(headroom)),
             blocked: Arc::new(Mutex::new(HashMap::new())),
             selected: Arc::new(Mutex::new(HashMap::new())),
+            authorize_keys: Arc::new(StdMutex::new(None)),
             confidential,
             idempotency,
             model_catalog: Arc::new(Mutex::new(ModelCatalogCache::default())),
@@ -7547,6 +7792,52 @@ impl EdgeState {
     pub fn begin_shutdown(&self) {
         self.drain.begin();
         let _ = self.shutdown.send(());
+    }
+
+    /// Authorize a request against a store snapshot, reusing the key index built
+    /// for that snapshot. Every hot route goes through here; the free
+    /// `authorize` keeps the per-call build for callers without an edge state.
+    fn authorize(
+        &self,
+        headers: &HeaderMap,
+        path: &str,
+        store: &Arc<StoreFile>,
+    ) -> Result<AuthContext, Response> {
+        authorize_with_index(headers, path, store, &self.config, &self.api_key_index(store))
+    }
+
+    /// Key index for one store snapshot, rebuilt only when the store reloads.
+    /// The weak handle proves the pointer still identifies the same allocation,
+    /// so a cached index can never describe a different document.
+    fn api_key_index(&self, store: &Arc<StoreFile>) -> Arc<ApiKeyIndex> {
+        if let Some(index) = self.cached_api_key_index(store) {
+            return index;
+        }
+        // Built outside the lock: two requests that race a reload may both build
+        // one, which is harmless, and no worker blocks while the keys are hashed.
+        let index = Arc::new(ApiKeyIndex::build(store, &self.config));
+        let mut cached = self
+            .authorize_keys
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *cached = Some(AuthorizeKeys {
+            store: Arc::downgrade(store),
+            index: index.clone(),
+        });
+        index
+    }
+
+    fn cached_api_key_index(&self, store: &Arc<StoreFile>) -> Option<Arc<ApiKeyIndex>> {
+        let cached = self
+            .authorize_keys
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = cached.as_ref()?;
+        entry
+            .store
+            .upgrade()
+            .is_some_and(|cached| Arc::ptr_eq(&cached, store))
+            .then(|| entry.index.clone())
     }
 
     /// Seed the in-memory catalog from the last successful snapshot so a
@@ -7627,11 +7918,17 @@ impl EdgeState {
     /// Collected under one short lock so the decision loop does not re-lock per
     /// account, and so every account in one decision sees the same snapshot
     /// rather than a registry mutating mid-loop.
-    async fn measured_capacity_snapshot(&self, accounts: &[Account]) -> HashMap<String, u32> {
+    /// Ceilings for a candidate pool. Generic over the element so callers can
+    /// pass the ordered references the selector returns, or a plain slice.
+    async fn measured_capacity_snapshot<A: Borrow<Account>>(
+        &self,
+        accounts: &[A],
+    ) -> HashMap<String, u32> {
         let registry = self.capacity.lock().await;
         accounts
             .iter()
             .filter_map(|account| {
+                let account = account.borrow();
                 registry
                     .ceiling(&account.id)
                     .map(|ceiling| (account.id.clone(), ceiling))
@@ -8720,21 +9017,15 @@ async fn proxy_inference(
             if attempted >= state.config.max_account_retry_attempts {
                 break;
             }
-            let blocked = state.blocked.lock().await.clone();
-            let selected = state.selected.lock().await.clone();
-            let mut accounts = select_accounts(
-                &store.accounts,
-                &RouteCandidate {
-                    requested_model: route.requested_model.clone(),
-                    model: route.model.clone(),
-                    provider: route.provider.clone(),
-                    account_ids: route.account_ids.clone(),
-                },
-                &blocked,
-                &selected,
-            );
+            // Read guards, not copies: selection only reads these maps, and both
+            // guards are released before any upstream work starts.
+            let mut accounts = {
+                let blocked = state.blocked.lock().await;
+                let selected = state.selected.lock().await;
+                select_accounts(&store.accounts, &route, &blocked, &selected)
+            };
             if require_confidential {
-                accounts.retain(account_is_confidential);
+                accounts.retain(|account| account_is_confidential(account));
             }
             if embeddings_route {
                 accounts.retain(|account| {
@@ -8855,7 +9146,9 @@ async fn proxy_inference(
                     saturated_accounts.extend(accounts);
                     break;
                 };
-                let mut account = accounts.remove(account_index);
+                // Only the account actually used is cloned: the selector and
+                // the retry loop work on references into the store snapshot.
+                let mut account = accounts.remove(account_index).clone();
                 attempted += 1;
                 let account_id_for_credit = account.id.clone();
                 let provider = normalize_provider(&account);
@@ -13575,7 +13868,7 @@ async fn inference_handler(State(state): State<EdgeState>, req: Request<Body>) -
             return error_response(StatusCode::SERVICE_UNAVAILABLE, error, "store_unavailable");
         }
     };
-    let auth = match authorize(&request_headers, &path, &store, &state.config) {
+    let auth = match state.authorize(&request_headers, &path, &store) {
         Ok(auth) => auth,
         Err(response) => return response,
     };
@@ -15307,7 +15600,7 @@ async fn list_models_handler(
         }
         session_member_user(&headers, &state.config)
     } else {
-        match authorize(&headers, path, &store, &state.config) {
+        match state.authorize(&headers, path, &store) {
             Ok(auth) => auth.user_id,
             Err(response) => return response,
         }
@@ -15359,7 +15652,7 @@ async fn get_model_handler(
             return error_response(StatusCode::SERVICE_UNAVAILABLE, error, "store_unavailable");
         }
     };
-    let user_id = match authorize(&headers, req.uri().path(), &store, &state.config) {
+    let user_id = match state.authorize(&headers, req.uri().path(), &store) {
         Ok(auth) => auth.user_id,
         Err(response) => return response,
     };
@@ -15403,7 +15696,7 @@ async fn ollama_tags_handler(State(state): State<EdgeState>, req: Request<Body>)
             return error_response(StatusCode::SERVICE_UNAVAILABLE, error, "store_unavailable");
         }
     };
-    if let Err(response) = authorize(&headers, req.uri().path(), &store, &state.config) {
+    if let Err(response) = state.authorize(&headers, req.uri().path(), &store) {
         return response;
     }
     let models = exposed_models_shared(&state, &store, false)
@@ -15436,13 +15729,13 @@ async fn ollama_tags_handler(State(state): State<EdgeState>, req: Request<Body>)
 
 async fn version_handler(State(state): State<EdgeState>, req: Request<Body>) -> Response {
     let headers = req.headers().clone();
-    let store = match state.store.snapshot().await {
+    let store = match state.store.snapshot_shared().await {
         Ok(store) => store,
         Err(error) => {
             return error_response(StatusCode::SERVICE_UNAVAILABLE, error, "store_unavailable");
         }
     };
-    if let Err(response) = authorize(&headers, req.uri().path(), &store, &state.config) {
+    if let Err(response) = state.authorize(&headers, req.uri().path(), &store) {
         return response;
     }
     json_response(StatusCode::OK, json!({"version": state.config.app_version}))
@@ -15451,13 +15744,13 @@ async fn version_handler(State(state): State<EdgeState>, req: Request<Body>) -> 
 async fn props_handler(State(state): State<EdgeState>, req: Request<Body>) -> Response {
     let headers = req.headers().clone();
     let path = req.uri().path().to_owned();
-    let store = match state.store.snapshot().await {
+    let store = match state.store.snapshot_shared().await {
         Ok(store) => store,
         Err(error) => {
             return error_response(StatusCode::SERVICE_UNAVAILABLE, error, "store_unavailable");
         }
     };
-    if let Err(response) = authorize(&headers, &path, &store, &state.config) {
+    if let Err(response) = state.authorize(&headers, &path, &store) {
         return response;
     }
     json_response(
@@ -15572,13 +15865,13 @@ fn admission_body(
 async fn admission_handler(State(state): State<EdgeState>, req: Request<Body>) -> Response {
     let (parts, body) = req.into_parts();
     let headers = parts.headers.clone();
-    let store = match state.store.snapshot().await {
+    let store = match state.store.snapshot_shared().await {
         Ok(store) => store,
         Err(error) => {
             return error_response(StatusCode::SERVICE_UNAVAILABLE, error, "store_unavailable");
         }
     };
-    let auth = match authorize(&headers, parts.uri.path(), &store, &state.config) {
+    let auth = match state.authorize(&headers, parts.uri.path(), &store) {
         Ok(auth) => auth,
         Err(response) => return response,
     };
@@ -15661,9 +15954,11 @@ async fn admission_decision_for(
             provider: None,
             account_ids: Vec::new(),
         });
-    let blocked = state.blocked.lock().await.clone();
-    let selected = state.selected.lock().await.clone();
-    let accounts = select_accounts(&store.accounts, &route, &blocked, &selected);
+    let accounts = {
+        let blocked = state.blocked.lock().await;
+        let selected = state.selected.lock().await;
+        select_accounts(&store.accounts, &route, &blocked, &selected)
+    };
     if accounts.is_empty() {
         return json_response(
             StatusCode::OK,
@@ -16247,13 +16542,13 @@ async fn admission_lease_handler(
     req: Request<Body>,
 ) -> Response {
     let headers = req.headers().clone();
-    let store = match state.store.snapshot().await {
+    let store = match state.store.snapshot_shared().await {
         Ok(store) => store,
         Err(error) => {
             return error_response(StatusCode::SERVICE_UNAVAILABLE, error, "store_unavailable");
         }
     };
-    let auth = match authorize(&headers, req.uri().path(), &store, &state.config) {
+    let auth = match state.authorize(&headers, req.uri().path(), &store) {
         Ok(auth) => auth,
         Err(response) => return response,
     };
@@ -16347,13 +16642,13 @@ async fn capacity_handler(
     req: Request<Body>,
 ) -> Response {
     let headers = req.headers().clone();
-    let store = match state.store.snapshot().await {
+    let store = match state.store.snapshot_shared().await {
         Ok(store) => store,
         Err(error) => {
             return error_response(StatusCode::SERVICE_UNAVAILABLE, error, "store_unavailable");
         }
     };
-    let auth = match authorize(&headers, req.uri().path(), &store, &state.config) {
+    let auth = match state.authorize(&headers, req.uri().path(), &store) {
         Ok(auth) => auth,
         Err(response) => return response,
     };
@@ -16383,9 +16678,11 @@ async fn capacity_handler(
             provider: None,
             account_ids: Vec::new(),
         });
-    let blocked = state.blocked.lock().await.clone();
-    let selected = state.selected.lock().await.clone();
-    let accounts = select_accounts(&store.accounts, &route, &blocked, &selected);
+    let accounts = {
+        let blocked = state.blocked.lock().await;
+        let selected = state.selected.lock().await;
+        select_accounts(&store.accounts, &route, &blocked, &selected)
+    };
     let (free_slots, queue_depth) = state.admission.snapshot(&accounts);
     // The application's own headroom is what this caller can actually use; the
     // account-wide figure is reported alongside it so the difference is visible
@@ -16507,13 +16804,13 @@ async fn capacity_events_handler(
     req: Request<Body>,
 ) -> Response {
     let headers = req.headers().clone();
-    let store = match state.store.snapshot().await {
+    let store = match state.store.snapshot_shared().await {
         Ok(store) => store,
         Err(error) => {
             return error_response(StatusCode::SERVICE_UNAVAILABLE, error, "store_unavailable");
         }
     };
-    if let Err(response) = authorize(&headers, req.uri().path(), &store, &state.config) {
+    if let Err(response) = state.authorize(&headers, req.uri().path(), &store) {
         return response;
     }
     let after = header_value(&headers, "last-event-id")
@@ -16571,13 +16868,13 @@ async fn list_jobs_handler(
     req: Request<Body>,
 ) -> Response {
     let headers = req.headers().clone();
-    let store = match state.store.snapshot().await {
+    let store = match state.store.snapshot_shared().await {
         Ok(store) => store,
         Err(error) => {
             return error_response(StatusCode::SERVICE_UNAVAILABLE, error, "store_unavailable");
         }
     };
-    let auth = match authorize(&headers, req.uri().path(), &store, &state.config) {
+    let auth = match state.authorize(&headers, req.uri().path(), &store) {
         Ok(auth) => auth,
         Err(response) => return response,
     };
@@ -16598,13 +16895,13 @@ async fn get_job_handler(
     req: Request<Body>,
 ) -> Response {
     let headers = req.headers().clone();
-    let store = match state.store.snapshot().await {
+    let store = match state.store.snapshot_shared().await {
         Ok(store) => store,
         Err(error) => {
             return error_response(StatusCode::SERVICE_UNAVAILABLE, error, "store_unavailable");
         }
     };
-    let auth = match authorize(&headers, req.uri().path(), &store, &state.config) {
+    let auth = match state.authorize(&headers, req.uri().path(), &store) {
         Ok(auth) => auth,
         Err(response) => return response,
     };
@@ -16620,13 +16917,13 @@ async fn get_job_result_handler(
     req: Request<Body>,
 ) -> Response {
     let headers = req.headers().clone();
-    let store = match state.store.snapshot().await {
+    let store = match state.store.snapshot_shared().await {
         Ok(store) => store,
         Err(error) => {
             return error_response(StatusCode::SERVICE_UNAVAILABLE, error, "store_unavailable");
         }
     };
-    let auth = match authorize(&headers, req.uri().path(), &store, &state.config) {
+    let auth = match state.authorize(&headers, req.uri().path(), &store) {
         Ok(auth) => auth,
         Err(response) => return response,
     };
@@ -16692,13 +16989,13 @@ async fn get_job_events_handler(
     req: Request<Body>,
 ) -> Response {
     let headers = req.headers().clone();
-    let store = match state.store.snapshot().await {
+    let store = match state.store.snapshot_shared().await {
         Ok(store) => store,
         Err(error) => {
             return error_response(StatusCode::SERVICE_UNAVAILABLE, error, "store_unavailable");
         }
     };
-    let auth = match authorize(&headers, req.uri().path(), &store, &state.config) {
+    let auth = match state.authorize(&headers, req.uri().path(), &store) {
         Ok(auth) => auth,
         Err(response) => return response,
     };
@@ -16780,13 +17077,13 @@ async fn delete_job_handler(
     req: Request<Body>,
 ) -> Response {
     let headers = req.headers().clone();
-    let store = match state.store.snapshot().await {
+    let store = match state.store.snapshot_shared().await {
         Ok(store) => store,
         Err(error) => {
             return error_response(StatusCode::SERVICE_UNAVAILABLE, error, "store_unavailable");
         }
     };
-    let auth = match authorize(&headers, req.uri().path(), &store, &state.config) {
+    let auth = match state.authorize(&headers, req.uri().path(), &store) {
         Ok(auth) => auth,
         Err(response) => return response,
     };
@@ -16845,13 +17142,13 @@ async fn realtime_call_handler(State(state): State<EdgeState>, req: Request<Body
     let started_at = now_ms();
     let path = req.uri().path().to_owned();
     let headers = req.headers().clone();
-    let store = match state.store.snapshot().await {
+    let store = match state.store.snapshot_shared().await {
         Ok(store) => store,
         Err(error) => {
             return error_response(StatusCode::SERVICE_UNAVAILABLE, error, "store_unavailable");
         }
     };
-    let auth = match authorize(&headers, &path, &store, &state.config) {
+    let auth = match state.authorize(&headers, &path, &store) {
         Ok(auth) => auth,
         Err(response) => return response,
     };
@@ -16894,9 +17191,11 @@ async fn realtime_call_handler(State(state): State<EdgeState>, req: Request<Body
         provider: Some(state.config.realtime_provider.clone()),
         account_ids: Vec::new(),
     };
-    let blocked = state.blocked.lock().await.clone();
-    let selected = state.selected.lock().await.clone();
-    let accounts = select_accounts(&store.accounts, &route, &blocked, &selected);
+    let accounts = {
+        let blocked = state.blocked.lock().await;
+        let selected = state.selected.lock().await;
+        select_accounts(&store.accounts, &route, &blocked, &selected)
+    };
     let candidate_count = accounts.len();
     let trace_provider = route.provider.as_deref().unwrap_or("openai");
     let trace_body = json!({"contentType": content_type, "byteLength": body.len()});
@@ -16906,7 +17205,10 @@ async fn realtime_call_handler(State(state): State<EdgeState>, req: Request<Body
     let mut last_error = "no eligible realtime account configured".to_owned();
     let mut provider_attempts = 0_usize;
 
-    'accounts: for mut account in accounts {
+    'accounts: for account in accounts {
+        // A refresh below replaces the credential in place, so each attempt
+        // owns the account it is trying.
+        let mut account = account.clone();
         provider_attempts += 1;
         let selection =
             realtime_account_selection(trace_provider, candidate_count, provider_attempts > 1);
@@ -17186,13 +17488,13 @@ async fn realtime_voices_handler(State(state): State<EdgeState>, req: Request<Bo
     let started_at = now_ms();
     let headers = req.headers().clone();
     let path = req.uri().path().to_owned();
-    let store = match state.store.snapshot().await {
+    let store = match state.store.snapshot_shared().await {
         Ok(store) => store,
         Err(error) => {
             return error_response(StatusCode::SERVICE_UNAVAILABLE, error, "store_unavailable");
         }
     };
-    let auth = match authorize(&headers, &path, &store, &state.config) {
+    let auth = match state.authorize(&headers, &path, &store) {
         Ok(auth) => auth,
         Err(response) => return response,
     };
@@ -17206,16 +17508,18 @@ async fn realtime_voices_handler(State(state): State<EdgeState>, req: Request<Bo
         provider: Some("openai".to_owned()),
         account_ids: Vec::new(),
     };
-    let blocked = state.blocked.lock().await.clone();
-    let selected = state.selected.lock().await.clone();
-    let accounts = select_accounts(&store.accounts, &route, &blocked, &selected);
+    let accounts = {
+        let blocked = state.blocked.lock().await;
+        let selected = state.selected.lock().await;
+        select_accounts(&store.accounts, &route, &blocked, &selected)
+    };
     let candidate_count = accounts.len();
     let trace_provider = route.provider.as_deref().unwrap_or("openai");
     let client_request_id = header_value(&headers, "x-multivibe-trace-parent")
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| Uuid::new_v4().to_string());
     let selection = realtime_account_selection(trace_provider, candidate_count, false);
-    let Some(mut account) = accounts.into_iter().next() else {
+    let Some(mut account) = accounts.first().map(|account| Account::clone(account)) else {
         let mut client_context = build_trace_context(
             &state,
             &path,
@@ -17518,7 +17822,7 @@ async fn websocket_handler(
     uri: Uri,
 ) -> Response {
     let path = uri.path().to_owned();
-    let store = match state.store.snapshot().await {
+    let store = match state.store.snapshot_shared().await {
         Ok(store) => store,
         Err(_) => {
             return Response::builder()
@@ -17527,7 +17831,7 @@ async fn websocket_handler(
                 .unwrap_or_else(|_| Response::new(Body::empty()));
         }
     };
-    let auth = match authorize(&headers, &path, &store, &state.config) {
+    let auth = match state.authorize(&headers, &path, &store) {
         Ok(auth) => auth,
         Err(_) => {
             return Response::builder()
@@ -18812,13 +19116,15 @@ async fn fallback_handler(State(state): State<EdgeState>, req: Request<Body>) ->
     }
     if path == "/v1" || path.starts_with("/v1/") {
         let headers = req.headers().clone();
-        let store = match state.store.snapshot().await {
+        // A 404 path still authorizes, so it uses the shared snapshot rather
+        // than cloning the whole store.
+        let store = match state.store.snapshot_shared().await {
             Ok(store) => store,
             Err(error) => {
                 return error_response(StatusCode::SERVICE_UNAVAILABLE, error, "store_unavailable");
             }
         };
-        if let Err(response) = authorize(&headers, &path, &store, &state.config) {
+        if let Err(response) = state.authorize(&headers, &path, &store) {
             return response;
         }
         return json_response(
@@ -19431,8 +19737,9 @@ mod tests {
             let routes = routes_for_model(&store, model, "default", &[]);
             assert_eq!(routes.len(), 1);
             assert_eq!(routes[0].model, model);
+            let pool = [ordinary.clone(), cloud.clone()];
             let accounts = select_accounts(
-                &[ordinary.clone(), cloud.clone()],
+                &pool,
                 &routes[0],
                 &HashMap::new(),
                 &HashMap::new(),
@@ -20417,8 +20724,9 @@ mod tests {
             account_ids: Vec::new(),
         };
         assert_eq!(account_headroom(&high), Some(90.0));
+        let pool = [high, low, exhausted];
         let ordered = select_accounts(
-            &[high, low, exhausted],
+            &pool,
             &route,
             &HashMap::new(),
             &HashMap::from([("openai".to_owned(), "high".to_owned())]),
@@ -29546,16 +29854,22 @@ mod provider_error_tests {
     async fn trace_rotation_waits_for_consumer_acknowledgement() {
         let path = std::env::temp_dir().join(format!("multivibe-trace-rotation-{}", Uuid::new_v4()));
         let previous = PathBuf::from(format!("{}.previous", path.display()));
-        let sink = TraceSink { path: Some(path.clone()), max_bytes: 8, lock: Mutex::new(()) };
+        let mut journal = TraceJournal::new(path.clone(), 8);
         fs::write(&path, b"first-segment\n").await.unwrap();
-        sink.rotate_if_needed(&path).await;
+        assert!(journal.open().await);
+        assert!(journal.full(0));
+        journal.rotate().await;
         assert_eq!(fs::read(&previous).await.unwrap(), b"first-segment\n");
         fs::write(&path, b"second-segment\n").await.unwrap();
-        sink.rotate_if_needed(&path).await;
+        assert!(journal.open().await);
+        assert!(journal.full(0));
+        journal.rotate().await;
         assert_eq!(fs::read(&previous).await.unwrap(), b"first-segment\n");
         assert_eq!(fs::read(&path).await.unwrap(), b"second-segment\n");
         fs::remove_file(&previous).await.unwrap();
-        sink.rotate_if_needed(&path).await;
+        assert!(journal.open().await);
+        assert!(journal.full(0));
+        journal.rotate().await;
         assert_eq!(fs::read(&previous).await.unwrap(), b"second-segment\n");
         fs::remove_file(previous).await.unwrap();
     }
