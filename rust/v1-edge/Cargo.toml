@@ -20,6 +20,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "serd
 chrono-tz = "0.10"
 ed25519-dalek = "2"
 futures-util = "0.3"
+mimalloc = "0.1"
 hkdf = "0.12"
 hmac = "0.12"
 http = "1"

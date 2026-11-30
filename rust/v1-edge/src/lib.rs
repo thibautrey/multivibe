@@ -24,6 +24,13 @@ mod realtime_voice;
 mod token_refresh;
 mod backend_relay;
 
+// The request path is dominated by short-lived allocations (JSON trees, header
+// strings, SSE frames). mimalloc keeps per-thread arenas instead of the system
+// allocator's shared arena locks, which is what made the old build hold gigabytes
+// of freed memory after a burst.
+#[global_allocator]
+static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use async_stream::stream;
 use axum::{
     Json, Router,
@@ -124,6 +131,17 @@ pub struct EdgeConfig {
     pub trace_include_headers: bool,
     pub request_body_limit: usize,
     pub realtime_body_limit: usize,
+    /// Bodies at or above this many bytes are parsed on the blocking pool
+    /// instead of a tokio worker, so one large request cannot pin an async
+    /// thread; zstd bodies always move, since the client controls the expansion
+    /// ratio.  Override with `EDGE_BLOCKING_JSON_THRESHOLD_BYTES`
+    /// (default 64 KiB).
+    pub blocking_json_threshold_bytes: usize,
+    /// Ceiling applied to the threshold above, so an operator cannot raise it
+    /// into the range where a multi-megabyte body would still be handled
+    /// inline.  Override with `EDGE_BLOCKING_JSON_MAX_THRESHOLD_BYTES`
+    /// (default 16 MiB).
+    pub blocking_json_max_threshold_bytes: usize,
     pub models_cache_ttl: Duration,
     pub session_affinity_enabled: bool,
     pub session_affinity_ttl: Duration,
@@ -243,6 +261,8 @@ impl Default for EdgeConfig {
             trace_include_headers: false,
             request_body_limit: 100 * 1024 * 1024,
             realtime_body_limit: 2 * 1024 * 1024,
+            blocking_json_threshold_bytes: 64 * 1024,
+            blocking_json_max_threshold_bytes: 16 * 1024 * 1024,
             models_cache_ttl: Duration::from_secs(10 * 60),
             session_affinity_enabled: false,
             session_affinity_ttl: Duration::from_secs(60 * 60),
@@ -339,6 +359,16 @@ impl EdgeConfig {
         let request_body_limit = env("REQUEST_BODY_LIMIT")
             .map(|v| parse_byte_limit(&v))
             .unwrap_or(defaults.request_body_limit);
+        // The threshold decides when decompression and JSON parsing move to
+        // the blocking pool; the ceiling keeps a misconfigured threshold from
+        // leaving multi-megabyte bodies on the async workers.
+        let blocking_json_max_threshold_bytes = env("EDGE_BLOCKING_JSON_MAX_THRESHOLD_BYTES")
+            .map(|v| parse_byte_limit(&v))
+            .unwrap_or(defaults.blocking_json_max_threshold_bytes);
+        let blocking_json_threshold_bytes = env("EDGE_BLOCKING_JSON_THRESHOLD_BYTES")
+            .map(|v| parse_byte_limit(&v))
+            .unwrap_or(defaults.blocking_json_threshold_bytes)
+            .clamp(1, blocking_json_max_threshold_bytes.max(1));
         let configured_api_keys = parse_configured_api_keys(
             env("PROXY_API_KEY").as_deref().unwrap_or_default(),
             env("PROXY_API_KEYS").as_deref().unwrap_or_default(),
@@ -379,6 +409,8 @@ impl EdgeConfig {
                 .is_some_and(|value| value.eq_ignore_ascii_case("true")),
             request_body_limit: request_body_limit.max(1),
             realtime_body_limit: 2 * 1024 * 1024,
+            blocking_json_threshold_bytes,
+            blocking_json_max_threshold_bytes,
             models_cache_ttl: Duration::from_millis(
                 env("MODELS_CACHE_MS")
                     .and_then(|v| v.parse::<u64>().ok())
@@ -1793,10 +1825,33 @@ fn anthropic_error_response(status: StatusCode, message: impl Into<String>) -> R
     )
 }
 
+/// Default size at which request-body JSON work moves to the blocking pool.
+/// It mirrors `EdgeConfig::blocking_json_threshold_bytes` for the call sites
+/// that only carry a body limit (image routes); the inference routes pass the
+/// configured value explicitly.
+const DEFAULT_BLOCKING_JSON_THRESHOLD_BYTES: usize = 64 * 1024;
+
+/// Failure modes of the decompression-and-parse step, kept apart so the error
+/// mapping stays identical whether the work ran inline or on the blocking pool.
+enum JsonBodyError {
+    Decompress(String),
+    InvalidJson,
+}
+
 async fn read_json_body(
     req: Request<Body>,
     limit: usize,
     anthropic: bool,
+) -> Result<(HeaderMap, Value, Bytes), Response> {
+    read_json_body_with_threshold(req, limit, anthropic, DEFAULT_BLOCKING_JSON_THRESHOLD_BYTES)
+        .await
+}
+
+async fn read_json_body_with_threshold(
+    req: Request<Body>,
+    limit: usize,
+    anthropic: bool,
+    blocking_json_threshold: usize,
 ) -> Result<(HeaderMap, Value, Bytes), Response> {
     let headers = req.headers().clone();
     let compressed = to_bytes(req.into_body(), limit).await.map_err(|_| {
@@ -1811,38 +1866,55 @@ async fn read_json_body(
         }
     })?;
     let encoding = header_value(&headers, "content-encoding").unwrap_or_default();
-    let body = if encoding
+    let encodings = encoding
         .split(',')
         .map(|value| value.trim().to_ascii_lowercase())
-        .any(|value| value == "zstd")
-    {
-        decompress_zstd(&compressed, limit).map_err(|message| {
-            error_response(StatusCode::BAD_REQUEST, message, "invalid_request_error")
-        })?
-    } else if encoding
-        .split(',')
-        .map(|value| value.trim().to_ascii_lowercase())
-        .any(|value| !value.is_empty() && value != "identity")
+        .collect::<Vec<_>>();
+    let zstd = encodings.iter().any(|value| value == "zstd");
+    if !zstd
+        && encodings
+            .iter()
+            .any(|value| !value.is_empty() && value != "identity")
     {
         return Err(error_response(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
             "Unsupported content encoding",
             "unsupported_content_encoding",
         ));
+    }
+    // Small uncompressed bodies keep the inline path: a `spawn_blocking`
+    // hand-off costs more than parsing a few kilobytes. Everything else moves
+    // off the worker. zstd always moves, because the expansion ratio is chosen
+    // by the client: a body far below the threshold can still decompress to
+    // the full `limit`.
+    let (body, parsed) = if !zstd && compressed.len() < blocking_json_threshold.max(1) {
+        let parsed = serde_json::from_slice::<Value>(&compressed)
+            .map_err(|_| json_body_error_response(JsonBodyError::InvalidJson, anthropic))?;
+        (compressed, parsed)
     } else {
-        compressed
-    };
-    let parsed = serde_json::from_slice::<Value>(&body).map_err(|_| {
-        if anthropic {
-            anthropic_error_response(StatusCode::BAD_REQUEST, "Invalid JSON")
-        } else {
-            error_response(
-                StatusCode::BAD_REQUEST,
-                "Invalid JSON",
-                "invalid_request_error",
-            )
+        // The closure owns `compressed`, so an aborted request only keeps the
+        // buffer alive until the task finishes; the result is then dropped.
+        let outcome = tokio::task::spawn_blocking(
+            move || -> Result<(Bytes, Value), JsonBodyError> {
+                let body = if zstd {
+                    decompress_zstd(&compressed, limit).map_err(JsonBodyError::Decompress)?
+                } else {
+                    compressed
+                };
+                let parsed = serde_json::from_slice::<Value>(&body)
+                    .map_err(|_| JsonBodyError::InvalidJson)?;
+                Ok((body, parsed))
+            },
+        )
+        .await;
+        match outcome {
+            Ok(Ok(value)) => value,
+            Ok(Err(error)) => return Err(json_body_error_response(error, anthropic)),
+            // The task panicked: the body never reached the parser, so report
+            // an internal failure rather than blaming the client's JSON.
+            Err(_) => return Err(json_processing_failed_response(anthropic)),
         }
-    })?;
+    };
     if !parsed.is_object() {
         return Err(if anthropic {
             anthropic_error_response(
@@ -1858,6 +1930,97 @@ async fn read_json_body(
         });
     }
     Ok((headers, parsed, body))
+}
+
+fn json_body_error_response(error: JsonBodyError, anthropic: bool) -> Response {
+    match error {
+        JsonBodyError::Decompress(message) => {
+            error_response(StatusCode::BAD_REQUEST, message, "invalid_request_error")
+        }
+        JsonBodyError::InvalidJson => {
+            if anthropic {
+                anthropic_error_response(StatusCode::BAD_REQUEST, "Invalid JSON")
+            } else {
+                error_response(
+                    StatusCode::BAD_REQUEST,
+                    "Invalid JSON",
+                    "invalid_request_error",
+                )
+            }
+        }
+    }
+}
+
+fn json_processing_failed_response(anthropic: bool) -> Response {
+    if anthropic {
+        anthropic_error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Request body processing failed",
+        )
+    } else {
+        error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Request body processing failed",
+            "internal_error",
+        )
+    }
+}
+
+/// Serialises the prepared upstream payload, moving the encode to the blocking
+/// pool once it is large enough that `serde_json` would pin a tokio worker for
+/// milliseconds (a multi-megabyte context). Small payloads stay inline because
+/// the hand-off costs more than the encode.
+async fn serialize_prepared_payload(
+    payload: Value,
+    blocking_json_threshold: usize,
+) -> Result<Vec<u8>, String> {
+    if !json_value_exceeds(&payload, blocking_json_threshold.max(1)) {
+        return serde_json::to_vec(&payload).map_err(|error| error.to_string());
+    }
+    // The closure owns `payload`; a cancelled request simply drops the result
+    // once the task finishes instead of keeping a worker busy for the caller.
+    tokio::task::spawn_blocking(move || serde_json::to_vec(&payload))
+        .await
+        .map_err(|_| "Payload serialisation failed".to_owned())?
+        .map_err(|error| error.to_string())
+}
+
+/// Cheap approximation of the serialised size of `value`, used only to decide
+/// whether the real encode should run on the blocking pool. It walks the tree
+/// once and stops as soon as the budget is spent, so it costs far less than the
+/// serialisation it guards. It only needs to be right near the threshold: an
+/// underestimate serialises a few extra kilobytes inline, an overestimate pays
+/// one unnecessary thread hand-off.
+fn json_value_exceeds(value: &Value, limit: usize) -> bool {
+    fn walk(value: &Value, used: &mut usize, limit: usize) -> bool {
+        match value {
+            Value::Null => *used = used.saturating_add(4),
+            Value::Bool(true) => *used = used.saturating_add(4),
+            Value::Bool(false) => *used = used.saturating_add(5),
+            Value::Number(_) => *used = used.saturating_add(12),
+            Value::String(text) => *used = used.saturating_add(text.len() + 2),
+            Value::Array(items) => {
+                *used = used.saturating_add(2 + items.len());
+                for item in items {
+                    if walk(item, used, limit) {
+                        return true;
+                    }
+                }
+            }
+            Value::Object(map) => {
+                *used = used.saturating_add(2);
+                for (key, item) in map {
+                    *used = used.saturating_add(key.len() + 3);
+                    if walk(item, used, limit) {
+                        return true;
+                    }
+                }
+            }
+        }
+        *used >= limit
+    }
+    let mut used = 0;
+    walk(value, &mut used, limit)
 }
 
 fn decompress_zstd(input: &[u8], limit: usize) -> Result<Bytes, String> {
@@ -9775,16 +9938,25 @@ async fn proxy_inference(
                     }
                     url
                 };
-                let serialized = if let Some(upload) = image_upload { Bytes::from(upload.to_vec()) } else { match serde_json::to_vec(&payload) {
-                    Ok(value) => Bytes::from(value),
-                    Err(error) => {
-                        return Err(error_response(
-                            StatusCode::BAD_REQUEST,
-                            error.to_string(),
-                            "invalid_request_error",
-                        ));
+                let serialized = if let Some(upload) = image_upload {
+                    Bytes::from(upload.to_vec())
+                } else {
+                    match serialize_prepared_payload(
+                        payload,
+                        state.config.blocking_json_threshold_bytes,
+                    )
+                    .await
+                    {
+                        Ok(value) => Bytes::from(value),
+                        Err(error) => {
+                            return Err(error_response(
+                                StatusCode::BAD_REQUEST,
+                                error,
+                                "invalid_request_error",
+                            ));
+                        }
                     }
-                }};
+                };
                 if account_is_confidential(&account) {
                     let confidential_started_at = now_ms();
                     let result = match state.confidential.as_ref() {
@@ -14477,7 +14649,19 @@ async fn inference_handler(State(state): State<EdgeState>, req: Request<Body>) -
             Err(response) => return response,
         }
     } else {
-        match read_json_body(req, if path.ends_with("/messages") { state.config.request_body_limit.min(100 * 1024 * 1024) } else { state.config.request_body_limit }, path.ends_with("/messages")).await {
+        let body_limit = if path.ends_with("/messages") {
+            state.config.request_body_limit.min(100 * 1024 * 1024)
+        } else {
+            state.config.request_body_limit
+        };
+        match read_json_body_with_threshold(
+            req,
+            body_limit,
+            path.ends_with("/messages"),
+            state.config.blocking_json_threshold_bytes,
+        )
+        .await
+        {
             Ok((headers, body, _)) => (headers, body, None),
             Err(response) => return response,
         }
