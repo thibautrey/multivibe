@@ -70,7 +70,66 @@ function jsonParse<T>(value: string | null | undefined, fallback: T): T {
   }
 }
 
-type JobPayload = { requestBody?: unknown; result?: unknown };
+type JobPayload = {
+  requestBody?: unknown;
+  result?: unknown;
+  /** Retained heap weight of this payload, see `payloadBytes`. */
+  bytes?: number;
+  /** True while the request body must stay resident to execute the job. */
+  pending?: boolean;
+};
+
+/**
+ * Cap on the payloads held in process memory. Results are the only copy of a
+ * completed response (see `rowToJob`), so they are kept until `purge()` drops
+ * them; this budget is the safety valve that stops a long-running process from
+ * retaining every result for 30 days.
+ */
+const MAX_RETAINED_PAYLOAD_BYTES = 64 * 1024 * 1024;
+
+/**
+ * Rough heap weight of a payload. The walk is capped, so a huge body costs no
+ * more work than the cap, and the retained-bytes budget only needs an order of
+ * magnitude, not an exact size.
+ */
+function payloadBytes(value: unknown, limit = 8 * 1024 * 1024): number {
+  let total = 0;
+  let visited = 0;
+  const stack: unknown[] = [value];
+  while (stack.length) {
+    if (total >= limit || visited > 100_000) return limit;
+    const current = stack.pop();
+    visited += 1;
+    if (current === null || current === undefined) {
+      total += 8;
+      continue;
+    }
+    switch (typeof current) {
+      case "string":
+        total += current.length * 2 + 8;
+        break;
+      case "number":
+      case "bigint":
+      case "boolean":
+        total += 16;
+        break;
+      case "object":
+        total += 16;
+        if (Array.isArray(current)) {
+          for (const item of current) stack.push(item);
+        } else {
+          for (const [name, item] of Object.entries(current as Record<string, unknown>)) {
+            total += name.length * 2 + 8;
+            stack.push(item);
+          }
+        }
+        break;
+      default:
+        total += 16;
+    }
+  }
+  return Math.min(total, limit);
+}
 
 function rowToJob(
   row: any,
@@ -124,6 +183,7 @@ export class JobStore extends EventEmitter {
   private scheduler = new WeightedFairScheduler();
   /** Bodies never touch disk; see `rowToJob`. */
   private readonly payloads = new Map<string, JobPayload>();
+  private retainedPayloadBytes = 0;
 
   constructor(
     databasePath: string,
@@ -134,6 +194,10 @@ export class JobStore extends EventEmitter {
     this.db = new Database(databasePath);
     if (databasePath !== ":memory:") fs.chmodSync(databasePath, 0o600);
     this.db.pragma("journal_mode = WAL");
+    // WAL already keeps readers and writers apart; NORMAL stops every job
+    // transition and budget update from fsyncing, while the WAL still makes the
+    // commits durable across a process crash.
+    this.db.pragma("synchronous = NORMAL");
     if (databasePath !== ":memory:") {
       for (const suffix of ["", "-wal", "-shm"]) {
         try {
@@ -149,7 +213,54 @@ export class JobStore extends EventEmitter {
   }
 
   private jobFromRow(row: any, includeContent = true): DeferredJob {
-    return rowToJob(row, includeContent, this.payloads.get(row.id));
+    const payload = includeContent ? this.payloads.get(row.id) : undefined;
+    // Reading a payload marks it as recently used for `trimPayloads`.
+    if (payload) this.touchPayload(row.id, payload);
+    return rowToJob(row, includeContent, payload);
+  }
+
+  private touchPayload(id: string, payload: JobPayload) {
+    this.payloads.delete(id);
+    this.payloads.set(id, payload);
+  }
+
+  private setPayload(id: string, payload: JobPayload) {
+    this.dropPayload(id);
+    payload.bytes = payloadBytes(payload);
+    this.payloads.set(id, payload);
+    this.retainedPayloadBytes += payload.bytes;
+    this.trimPayloads(id);
+  }
+
+  private dropPayload(id: string) {
+    const existing = this.payloads.get(id);
+    if (!existing) return;
+    this.retainedPayloadBytes -= existing.bytes ?? 0;
+    this.payloads.delete(id);
+  }
+
+  /**
+   * Keep only the result of a finished job: the request body is no longer
+   * needed to execute it and is dropped at the same time.
+   */
+  private retainResult(id: string, result: unknown) {
+    this.setPayload(id, { result });
+  }
+
+  /**
+   * Evict the oldest finished payloads once the retained weight exceeds the
+   * budget. Map iteration follows insertion order and `setPayload` re-inserts
+   * on every touch, so the first entries are the least recently used. Payloads
+   * still holding a request body, and the payload being written, are never
+   * evicted: the former is the only copy of the content a queued job must run.
+   */
+  private trimPayloads(keep?: string) {
+    if (this.retainedPayloadBytes <= MAX_RETAINED_PAYLOAD_BYTES) return;
+    for (const [id, payload] of this.payloads) {
+      if (this.retainedPayloadBytes <= MAX_RETAINED_PAYLOAD_BYTES) return;
+      if (payload.pending || id === keep) continue;
+      this.dropPayload(id);
+    }
   }
 
   /**
@@ -242,6 +353,27 @@ export class JobStore extends EventEmitter {
           PRAGMA user_version = 2;
         `);
       }
+      if (version < 3) {
+        // Additive indexes only: every query below exists in older databases,
+        // and `IF NOT EXISTS` keeps the migration safe to replay.
+        //
+        // jobs_status_created serves the dispatch query and the queue depth
+        // count; `job_events(created_at)` lets the hourly purge delete by range
+        // instead of scanning the whole event log.
+        this.db.exec(`
+          CREATE INDEX IF NOT EXISTS jobs_status_created ON jobs(status, created_at);
+          CREATE INDEX IF NOT EXISTS jobs_queue_depth
+            ON jobs(application, model, status)
+            WHERE status IN ('queued', 'retry', 'running');
+          CREATE INDEX IF NOT EXISTS jobs_created ON jobs(created_at);
+          CREATE INDEX IF NOT EXISTS jobs_purge_after
+            ON jobs(purge_after) WHERE purge_after IS NOT NULL;
+          CREATE INDEX IF NOT EXISTS jobs_status_deadline
+            ON jobs(status, deadline_at) WHERE deadline_at IS NOT NULL;
+          CREATE INDEX IF NOT EXISTS job_events_created ON job_events(created_at);
+          PRAGMA user_version = 3;
+        `);
+      }
     });
     migrate();
   }
@@ -294,7 +426,7 @@ export class JobStore extends EventEmitter {
           now,
           now,
         );
-      this.payloads.set(id, { requestBody: input.requestBody });
+      this.setPayload(id, { requestBody: input.requestBody, pending: true });
       this.addEvent(id, input.application, "job.queued", { notBefore });
     });
     try {
@@ -402,17 +534,33 @@ export class JobStore extends EventEmitter {
         WHERE status = 'running' AND lease_expires_at <= ? AND attempts >= max_attempts`)
       .run(now, now, now);
     for (const job of exhausted) {
+      this.dropPayload(job.id);
       this.addEvent(job.id, job.application, "job.failed", {
         error: "worker lease expired after maximum attempts",
       });
     }
+    // Two index-ordered arms instead of one `OR` predicate: each arm walks
+    // `jobs_status_created` in `created_at` order, so the planner stops after
+    // the limit instead of collecting and sorting every waiting job. The unary
+    // `+` keeps `not_before` a filter rather than an index constraint, which
+    // is what would otherwise force the sort.
     const rows = this.db
-      .prepare(`SELECT id, application, priority FROM jobs
-        WHERE (status IN ('queued', 'retry') OR (status = 'running' AND lease_expires_at <= ?))
-          AND attempts < max_attempts
-          AND not_before <= ? AND (deadline_at IS NULL OR deadline_at > ?)
-        ORDER BY created_at LIMIT 1000`)
-      .all(now, now, now) as SchedulingCandidate[];
+      .prepare(`SELECT id, application, priority FROM (
+        SELECT * FROM (
+          SELECT id, application, priority, created_at FROM jobs
+          WHERE status IN ('queued', 'retry') AND attempts < max_attempts
+            AND +not_before <= ? AND (deadline_at IS NULL OR deadline_at > ?)
+          ORDER BY created_at LIMIT 1000
+        )
+        UNION ALL
+        SELECT * FROM (
+          SELECT id, application, priority, created_at FROM jobs
+          WHERE status = 'running' AND lease_expires_at <= ? AND attempts < max_attempts
+            AND +not_before <= ? AND (deadline_at IS NULL OR deadline_at > ?)
+          ORDER BY created_at LIMIT 1000
+        )
+      ) ORDER BY created_at LIMIT 1000`)
+      .all(now, now, now, now, now) as SchedulingCandidate[];
     const selectedId = this.scheduler.choose(rows, this.applicationWeight);
     if (!selectedId) return undefined;
     if (!this.payloads.has(selectedId)) {
@@ -463,6 +611,7 @@ export class JobStore extends EventEmitter {
         .prepare(`UPDATE jobs SET status = 'expired', completed_at = ?, updated_at = ?,
           lease_owner = NULL, lease_expires_at = NULL WHERE id = ? AND lease_owner = ?`)
         .run(now, now, id, owner);
+      this.dropPayload(id);
       this.addEvent(id, job.application, "job.expired");
       return true;
     }
@@ -478,9 +627,9 @@ export class JobStore extends EventEmitter {
         id,
         owner,
       );
-    const payload = this.payloads.get(id) ?? {};
-    payload.result = response.body;
-    this.payloads.set(id, payload);
+    // The response body is the only copy of the result: keep it (recently used)
+    // and release the request body, which is no longer needed to run the job.
+    this.retainResult(id, response.body);
     this.addEvent(id, job.application, "job.succeeded", { status: response.status });
     if (job.webhookId) this.scheduleWebhook(job);
     return true;
@@ -495,6 +644,7 @@ export class JobStore extends EventEmitter {
         .prepare(`UPDATE jobs SET status = 'expired', error = ?, completed_at = ?, updated_at = ?,
           lease_owner = NULL, lease_expires_at = NULL WHERE id = ? AND lease_owner = ?`)
         .run(error, now, now, id, owner);
+      this.dropPayload(id);
       this.addEvent(id, job.application, "job.expired", { error });
       return true;
     }
@@ -504,6 +654,8 @@ export class JobStore extends EventEmitter {
       .prepare(`UPDATE jobs SET status = ?, error = ?, not_before = ?, updated_at = ?,
         completed_at = ?, lease_owner = NULL, lease_expires_at = NULL WHERE id = ? AND lease_owner = ?`)
       .run(retry ? "retry" : "failed", error, now + delay, now, retry ? null : now, id, owner);
+    // A retry still needs the request body; a final failure does not.
+    if (!retry) this.dropPayload(id);
     this.addEvent(id, job.application, retry ? "job.retry" : "job.failed", {
       error,
       attempt: job.attempts,
@@ -534,7 +686,10 @@ export class JobStore extends EventEmitter {
         lease_owner = NULL, lease_expires_at = NULL
         WHERE application = ? AND id = ? AND status IN ('queued', 'retry', 'running')`)
       .run(now, now, application, id);
-    if (info.changes) this.addEvent(id, application, "job.cancelled");
+    if (info.changes) {
+      this.dropPayload(id);
+      this.addEvent(id, application, "job.cancelled");
+    }
     return Boolean(info.changes);
   }
 
@@ -557,18 +712,25 @@ export class JobStore extends EventEmitter {
       .prepare(`UPDATE jobs SET status = 'expired', completed_at = ?, updated_at = ?
         WHERE status IN ('queued', 'retry') AND deadline_at <= ?`)
       .run(now, now, now);
-    for (const job of expired) this.addEvent(job.id, job.application, "job.expired");
+    for (const job of expired) {
+      this.dropPayload(job.id);
+      this.addEvent(job.id, job.application, "job.expired");
+    }
   }
 
   purge(now = Date.now()) {
     // Bodies are memory-only, so retention releases memory instead of erasing
-    // rows: drop payloads whose job has been consumed or has aged out.
+    // rows: drop payloads whose job has been consumed or has aged out. Both
+    // branches read an index (`jobs_purge_after`, `jobs_created`) instead of
+    // scanning the whole table, and the event log is purged by range on
+    // `job_events(created_at)`.
     const cutoff = now - 30 * 24 * 60 * 60_000;
     const rows = this.db
-      .prepare(`SELECT id FROM jobs WHERE
-        (purge_after IS NOT NULL AND purge_after <= ?) OR created_at <= ?`)
+      .prepare(`SELECT id FROM jobs WHERE purge_after IS NOT NULL AND purge_after <= ?
+        UNION ALL
+        SELECT id FROM jobs WHERE created_at <= ?`)
       .all(now, cutoff) as Array<{ id: string }>;
-    for (const row of rows) this.payloads.delete(row.id);
+    for (const row of rows) this.dropPayload(row.id);
     this.db.prepare("DELETE FROM job_events WHERE created_at <= ?").run(cutoff);
   }
 
