@@ -871,35 +871,36 @@ app.get("/admin/host/menu-bar/activity", adminGuard, (_req, res) => {
  * slowly, so one report per minute is plenty; concurrent polls share the read.
  */
 const MENU_BAR_STATS_TTL_MS = 60_000;
-let menuBarStatsCache:
-  | { value: Awaited<ReturnType<typeof traceManager.getTraceStats>>; expiresAt: number }
-  | undefined;
-let menuBarStatsInFlight:
-  | ReturnType<typeof traceManager.getTraceStats>
-  | undefined;
+let menuBarOutputTokensCache: { value: number; expiresAt: number } | undefined;
+let menuBarOutputTokensInFlight: Promise<number> | undefined;
 
-function menuBarTraceStats(): ReturnType<typeof traceManager.getTraceStats> {
-  if (menuBarStatsCache && Date.now() < menuBarStatsCache.expiresAt) {
-    return Promise.resolve(menuBarStatsCache.value);
+/**
+ * The endpoint only needs the lifetime generated-token total for its badge, so
+ * it reads one aggregate instead of an unbounded trace report (1.7 s on the
+ * production index). The value moves slowly; a minute of staleness is fine.
+ */
+function menuBarOutputTokens(): Promise<number> {
+  if (menuBarOutputTokensCache && Date.now() < menuBarOutputTokensCache.expiresAt) {
+    return Promise.resolve(menuBarOutputTokensCache.value);
   }
-  if (menuBarStatsInFlight) return menuBarStatsInFlight;
-  menuBarStatsInFlight = traceManager
-    .getTraceStats()
+  if (menuBarOutputTokensInFlight) return menuBarOutputTokensInFlight;
+  menuBarOutputTokensInFlight = traceManager
+    .getOutputTokensTotal()
     .then((value) => {
-      menuBarStatsCache = { value, expiresAt: Date.now() + MENU_BAR_STATS_TTL_MS };
+      menuBarOutputTokensCache = { value, expiresAt: Date.now() + MENU_BAR_STATS_TTL_MS };
       return value;
     })
     .finally(() => {
-      menuBarStatsInFlight = undefined;
+      menuBarOutputTokensInFlight = undefined;
     });
-  return menuBarStatsInFlight;
+  return menuBarOutputTokensInFlight;
 }
 
 app.get("/admin/host/menu-bar", adminGuard, async (req, res) => {
   res.setHeader("cache-control", "no-store");
-  const [accounts, traceStats, forecast, cloud] = await Promise.all([
+  const [accounts, generatedOutputTokens, forecast, cloud] = await Promise.all([
     store.listAccounts(),
-    menuBarTraceStats(),
+    menuBarOutputTokens(),
     quotaResetForecastCache.get().catch(() => undefined),
     hostCloudStatus().catch(() => undefined),
   ]);
@@ -909,7 +910,6 @@ app.get("/admin/host/menu-bar", adminGuard, async (req, res) => {
     && previousForecastScoreValue >= 0 && previousForecastScoreValue <= 100
     ? previousForecastScoreValue
     : undefined;
-  const generatedOutputTokens = traceStats.stats.totals.tokensOutput;
   const resetCreditIncreases = req.query.consume_notifications === "1"
     ? resetCreditIncreaseMonitor.drainIncreases()
     : [];
