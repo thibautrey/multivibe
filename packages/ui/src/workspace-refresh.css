@@ -703,6 +703,55 @@ button.danger {
 .stat-cell[data-accent="3"] { --stat-accent: #8a7bd6; }
 .stat-cell[data-accent="4"] { --stat-accent: #c9535f; }
 
+/* ---- Skeletons ----------------------------------------------------------
+   A single placeholder primitive retints with the text color, so it works on
+   panels, badges and the stat strip without a color per surface. */
+
+.skeleton {
+  display: inline-block;
+  border-radius: 6px;
+  background: currentColor;
+  opacity: 0.16;
+  vertical-align: middle;
+  animation: metric-skeleton-pulse 1.4s ease-in-out infinite;
+}
+
+.skeleton-round {
+  border-radius: 999px;
+}
+
+.stat-skeleton-note {
+  opacity: 0.12;
+}
+
+.stat-spark-placeholder {
+  grid-row: 3;
+  display: block;
+  align-self: center;
+  height: 26px;
+  margin-top: 2px;
+}
+
+.overview-chart-skeleton {
+  display: flex;
+  align-items: stretch;
+}
+
+.overview-capacity-skeleton {
+  display: grid;
+  gap: 10px;
+  margin-top: 4px;
+}
+
+.model-tile-skeleton {
+  min-height: 112px;
+  pointer-events: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .skeleton { animation: none; }
+}
+
 /* ---- Metrics (other pages) --------------------------------------------- */
 
 .metric {

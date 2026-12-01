@@ -701,6 +701,12 @@ export type User = {
   onboardingEmails?: UserOnboardingEmails;
   /** Weekly usage recap state; absent means no recap sent and no opt-out. */
   weeklyEmails?: UserWeeklyDigestEmails;
+  /**
+   * Bumped when credentials or authority change. Signed sessions carry the
+   * value they were minted with, so an old cookie stops working immediately
+   * instead of waiting for its expiry.
+   */
+  sessionVersion?: number;
   createdAt: number;
   updatedAt: number;
   lastLoginAt?: number;

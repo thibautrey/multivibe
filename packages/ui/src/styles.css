@@ -1449,6 +1449,45 @@ td .muted {
   cursor: pointer;
 }
 
+.trace-row-enter {
+  animation: trace-row-in 0.22s ease-out both;
+  animation-delay: calc(var(--trace-row-order, 0) * 18ms);
+}
+
+.trace-row-exit {
+  pointer-events: none;
+  animation: trace-row-out 0.18s ease-in both;
+}
+
+@keyframes trace-row-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes trace-row-out {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+    transform: translateY(-2px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .trace-row-enter,
+  .trace-row-exit,
+  .trace-expanded-row {
+    animation: none;
+  }
+}
+
 .trace-row td:first-child {
   white-space: nowrap;
 }
@@ -4528,6 +4567,16 @@ body:has(> .modal-backdrop) {
   background: var(--primary-soft);
   box-shadow: none;
   transform: none;
+}
+
+.trace-expand-button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.trace-expanded-row {
+  animation: trace-row-in 0.2s ease-out both;
+  animation-delay: 24ms;
 }
 
 .trace-expanded-row,

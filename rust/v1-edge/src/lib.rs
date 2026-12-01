@@ -230,11 +230,18 @@ pub struct EdgeConfig {
     pub edge_replicas: u32,
     pub admission_grace: admission::GracePolicy,
     pub admin_token: String,
+    /// Explicit opt-in to serve a public interface with an empty or placeholder
+    /// `ADMIN_TOKEN`. Intended only for isolated local development.
+    pub allow_insecure_admin_token: bool,
     pub configured_api_keys: Vec<(String, String)>,
+    /// Explicit opt-in to serve inference without any proxy API key.
+    pub allow_anonymous_inference: bool,
     pub internal_job_token: Option<String>,
     /// Optional HTTPS listener that serves the Codex `chatgpt_base_url`
     /// backend relay (`/backend-api/*`).
+    pub backend_relay_enabled: bool,
     pub backend_relay_port: Option<u16>,
+    pub backend_relay_host: String,
     pub backend_relay_cert_path: Option<PathBuf>,
     pub backend_relay_key_path: Option<PathBuf>,
     /// Maximum time to wait for the ChatGPT backend to return response
@@ -248,7 +255,7 @@ impl Default for EdgeConfig {
             app_version: "0.2.0".to_owned(),
             app_git_sha: "unknown".to_owned(),
             app_build_id: "unknown".to_owned(),
-            listen_host: "0.0.0.0".to_owned(),
+            listen_host: "127.0.0.1".to_owned(),
             listen_port: 1455,
             node_control_plane_url: "http://127.0.0.1:1456".to_owned(),
             store_path: PathBuf::from("/data/accounts.json"),
@@ -322,9 +329,13 @@ impl Default for EdgeConfig {
             edge_replicas: 1,
             admission_grace: admission::GracePolicy::default(),
             admin_token: String::new(),
+            allow_insecure_admin_token: false,
             configured_api_keys: Vec::new(),
+            allow_anonymous_inference: false,
             internal_job_token: None,
+            backend_relay_enabled: false,
             backend_relay_port: None,
+            backend_relay_host: "0.0.0.0".to_owned(),
             backend_relay_cert_path: None,
             backend_relay_key_path: None,
             backend_relay_timeout: Duration::from_secs(60),
@@ -582,11 +593,19 @@ impl EdgeConfig {
                 ..admission::GracePolicy::default()
             },
             admin_token: env("ADMIN_TOKEN").unwrap_or_default(),
+            allow_insecure_admin_token: env("MULTIVIBE_ALLOW_INSECURE_ADMIN")
+                .is_some_and(|value| value.eq_ignore_ascii_case("true")),
             configured_api_keys,
+            allow_anonymous_inference: env("MULTIVIBE_ALLOW_ANONYMOUS")
+                .is_some_and(|value| value.eq_ignore_ascii_case("true")),
             internal_job_token: env("V1_EDGE_INTERNAL_JOB_TOKEN"),
+            backend_relay_enabled: env("BACKEND_RELAY_ENABLED")
+                .is_some_and(|value| value.eq_ignore_ascii_case("true")),
             backend_relay_port: env("BACKEND_RELAY_PORT")
                 .and_then(|value| value.parse::<u16>().ok())
                 .filter(|port| *port > 0),
+            backend_relay_host: env("BACKEND_RELAY_HOST")
+                .unwrap_or(defaults.backend_relay_host.clone()),
             backend_relay_cert_path: env("BACKEND_RELAY_CERT").map(PathBuf::from),
             backend_relay_key_path: env("BACKEND_RELAY_KEY").map(PathBuf::from),
             backend_relay_timeout: env("BACKEND_RELAY_TIMEOUT_MS")
@@ -594,6 +613,44 @@ impl EdgeConfig {
                 .map(Duration::from_millis)
                 .unwrap_or(defaults.backend_relay_timeout),
         }
+    }
+
+    /// Whether a bind address only accepts connections from the local machine.
+    pub fn is_loopback_bind(host: &str) -> bool {
+        let host = host.trim().trim_matches(['[', ']']);
+        host.eq_ignore_ascii_case("localhost")
+            || host == "::1"
+            || host.starts_with("127.")
+    }
+
+    /// Refuse to expose a public interface with a placeholder administrator
+    /// credential or with inference that no API key protects. Empty and
+    /// `change-me` tokens are the shipped placeholders; an operator must either
+    /// configure real secrets or opt in explicitly for an isolated lab.
+    pub fn exposure_problem(&self, stored_api_key_count: usize) -> Option<String> {
+        if Self::is_loopback_bind(&self.listen_host) {
+            return None;
+        }
+        let placeholder_admin =
+            self.admin_token.trim().is_empty() || self.admin_token.trim() == "change-me";
+        if placeholder_admin && !self.allow_insecure_admin_token {
+            return Some(
+                "V1_EDGE_HOST exposes a non-loopback interface while ADMIN_TOKEN is empty or \
+                 the well-known `change-me` placeholder. Set a strong ADMIN_TOKEN, or set \
+                 MULTIVIBE_ALLOW_INSECURE_ADMIN=true only for an isolated network."
+                    .to_owned(),
+            );
+        }
+        let has_proxy_key = !self.configured_api_keys.is_empty() || stored_api_key_count > 0;
+        if !has_proxy_key && !self.allow_anonymous_inference {
+            return Some(
+                "V1_EDGE_HOST exposes a non-loopback interface while no PROXY_API_KEY / \
+                 PROXY_API_KEYS is configured; inference would be unauthenticated. Set a key, \
+                 or set MULTIVIBE_ALLOW_ANONYMOUS=true only for an isolated network."
+                    .to_owned(),
+            );
+        }
+        None
     }
 }
 
@@ -1223,6 +1280,9 @@ pub(crate) struct SessionClaims {
     pub user_id: Option<String>,
     pub role: Option<String>,
     pub expires_at: u64,
+    /// The user's sessionVersion when the cookie was minted. Absent on legacy
+    /// cookies, which map to version zero.
+    pub session_version: Option<u64>,
 }
 
 fn session_mac(payload: &str, token: &str) -> String {
@@ -1244,6 +1304,7 @@ pub(crate) fn parse_session_value(value: &str, token: &str) -> Option<SessionCla
             user_id: None,
             role: Some("admin".to_owned()),
             expires_at: u64::MAX,
+            session_version: None,
         });
     }
     let mut parts = value.split('.');
@@ -1272,10 +1333,12 @@ pub(crate) fn parse_session_value(value: &str, token: &str) -> Option<SessionCla
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_owned);
+    let session_version = claims.get("v").and_then(Value::as_u64);
     Some(SessionClaims {
         user_id,
         role,
         expires_at,
+        session_version,
     })
 }
 
@@ -1516,15 +1579,31 @@ fn model_not_allowed_denied(path: &str) -> Response {
     }
 }
 
-fn session_member_user(headers: &HeaderMap, config: &EdgeConfig) -> Option<String> {
+fn session_member_user(
+    headers: &HeaderMap,
+    config: &EdgeConfig,
+    store: &StoreFile,
+) -> Option<String> {
     if config.admin_token.is_empty() {
         return None;
     }
     let claims = cookie_value(headers, "multivibe_admin_session")
         .and_then(|value| parse_session_value(&value, &config.admin_token))?;
-    (claims.role.as_deref() == Some("member"))
-        .then_some(claims.user_id)
-        .flatten()
+    if claims.role.as_deref() != Some("member") {
+        return None;
+    }
+    let user_id = claims.user_id?;
+    (user_session_version(&store.users, &user_id) == Some(claims.session_version.unwrap_or(0)))
+        .then_some(user_id)
+}
+
+/// The user's current session version, absent records counting as zero so
+/// cookies minted before the field existed keep working.
+fn user_session_version(users: &[Value], user_id: &str) -> Option<u64> {
+    users
+        .iter()
+        .find(|user| user.get("id").and_then(Value::as_str) == Some(user_id))
+        .map(|user| user.get("sessionVersion").and_then(Value::as_u64).unwrap_or(0))
 }
 
 fn user_access_denied(path: &str, access: UserAccess) -> Option<Response> {
@@ -1714,6 +1793,17 @@ fn authorize_with_index(
             })?;
             if let Some(denied) = user_access_denied(path, user_access(&store.users, &user_id)) {
                 return Err(denied);
+            }
+            // A password reset or role change bumps the version and invalidates
+            // the cookie the member is presenting.
+            if user_session_version(&store.users, &user_id)
+                != Some(claims.session_version.unwrap_or(0))
+            {
+                return Err(error_response(
+                    StatusCode::UNAUTHORIZED,
+                    "unauthorized",
+                    "unauthorized",
+                ));
             }
             return Ok(AuthContext {
                 // Express lets an authenticated dashboard session use the normal
@@ -16501,7 +16591,7 @@ async fn list_models_handler(
         if !dashboard::request_authorized(&headers, &state.config) {
             return json_response(StatusCode::UNAUTHORIZED, json!({"error": "unauthorized"}));
         }
-        session_member_user(&headers, &state.config)
+        session_member_user(&headers, &state.config, &store)
     } else {
         match state.authorize(&headers, path, &store) {
             Ok(auth) => auth.user_id,
@@ -31306,6 +31396,37 @@ mod voice_router_tests {
         let rewritten = serde_json::to_value(&settings).expect("serialize");
         assert_eq!(rewritten["offPeak"]["timezone"], "Europe/Paris");
         assert_eq!(rewritten["modelBilling"]["gpt-5.4"]["outputPer1M"], 18);
+    }
+
+    #[test]
+    fn a_public_bind_requires_real_credentials_or_an_explicit_opt_in() {
+        let mut config = EdgeConfig::default();
+        assert!(
+            config.exposure_problem(0).is_none(),
+            "the loopback default is always allowed"
+        );
+
+        config.listen_host = "0.0.0.0".to_owned();
+        assert!(config.exposure_problem(0).is_some(), "placeholder admin token");
+
+        config.admin_token = "a-strong-secret".to_owned();
+        assert!(config.exposure_problem(0).is_some(), "no inference key");
+        assert!(
+            config.exposure_problem(1).is_none(),
+            "a stored proxy key protects inference"
+        );
+
+        config.configured_api_keys = vec![("app".to_owned(), "key".to_owned())];
+        assert!(config.exposure_problem(0).is_none());
+
+        config.configured_api_keys.clear();
+        config.admin_token = "change-me".to_owned();
+        config.allow_insecure_admin_token = true;
+        config.allow_anonymous_inference = true;
+        assert!(
+            config.exposure_problem(0).is_none(),
+            "an explicit lab opt-in is honoured"
+        );
     }
 }
 

@@ -10,6 +10,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = EdgeConfig::from_env();
     let bind_address = format!("{}:{}", config.listen_host, config.listen_port);
     let state = EdgeState::new(config.clone()).await?;
+    // Fail closed before opening a socket: a public bind with a placeholder
+    // administrator credential or with unauthenticated inference is almost
+    // always an accidental exposure, not an intended lab configuration.
+    let stored_api_keys = state
+        .store
+        .snapshot()
+        .await
+        .map(|store| store.proxy_api_keys.len())
+        .unwrap_or(0);
+    if let Some(problem) = config.exposure_problem(stored_api_keys) {
+        eprintln!("refusing to start the v1 edge: {problem}");
+        return Err(problem.into());
+    }
     let model_catalog_monitor = state.start_model_catalog_monitor();
     let job_runner = state.start_job_runner();
     // Measured capacity: the declared `maxConcurrent` is verified against each
@@ -20,18 +33,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let router: Router = build_router(state.clone());
     let listener = TcpListener::bind(&bind_address).await?;
 
-    if let (Some(port), Some(cert), Some(key)) = (
-        config.backend_relay_port,
-        config.backend_relay_cert_path.clone(),
-        config.backend_relay_key_path.clone(),
-    ) {
+    if config.backend_relay_enabled
+        && let (Some(port), Some(cert), Some(key)) = (
+            config.backend_relay_port,
+            config.backend_relay_cert_path.clone(),
+            config.backend_relay_key_path.clone(),
+        )
+    {
         let relay_router = build_relay_router(state.clone());
+        let relay_host: std::net::IpAddr = config
+            .backend_relay_host
+            .parse()
+            .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
         tokio::spawn(async move {
             match axum_server::tls_rustls::RustlsConfig::from_pem_file(&cert, &key).await {
                 Ok(tls) => {
-                    let address = std::net::SocketAddr::from(([0, 0, 0, 0], port));
+                    let address = std::net::SocketAddr::new(relay_host, port);
                     println!(
-                        "multivibe backend relay listening on https://0.0.0.0:{} (chatgpt_base_url=/backend-api)",
+                        "multivibe backend relay listening on https://{relay_host}:{} (chatgpt_base_url=/backend-api)",
                         port
                     );
                     if let Err(error) = axum_server::bind_rustls(address, tls)

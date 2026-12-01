@@ -354,6 +354,11 @@ export function createAdminUsersRouter({
       if (!allowedModels) return res.status(400).json({ error: "invalid_allowed_models" });
       patch.allowedModels = allowedModels.length ? allowedModels : undefined;
     }
+    // Credential and authority changes invalidate every existing cookie for
+    // this user, including one an attacker may have stolen.
+    if ("role" in body || "status" in body || "password" in body) {
+      patch.sessionVersion = (before.sessionVersion ?? 0) + 1;
+    }
 
     const updated = await store.patchUser(id, patch);
     if (!updated) return res.status(404).json({ error: "not_found" });

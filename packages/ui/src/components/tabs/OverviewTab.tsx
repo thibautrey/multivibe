@@ -4,6 +4,7 @@ import { ProgressStat } from "../ProgressStat";
 import { HostHarnessCards } from "../../host/HostHarnessCarousel";
 import { AvailableModels } from "../AvailableModels";
 import { StatCell } from "../ui/StatCell";
+import { Skeleton } from "../ui/Skeleton";
 import { useDashboardApi } from "../../adapter";
 import { hasBilledRate } from "../../lib/modelBilling";
 import { TraceRangePicker } from "../TraceRangePicker";
@@ -33,6 +34,8 @@ type Props = {
   member?: boolean;
   /** Member-scoped application keys, shown instead of the host provider count. */
   apiKeyCount?: number;
+  /** Workspace accounts, models and aliases are still being read. */
+  baseLoading?: boolean;
 };
 
 export function OverviewTab({
@@ -52,9 +55,14 @@ export function OverviewTab({
   onConfigurePricing,
   member = false,
   apiKeyCount = 0,
+  baseLoading = false,
 }: Props) {
   const t = useT();
   const api = useDashboardApi();
+  const traceLoading = traceStatsLoading && !traceStatsLoaded;
+  // Status, counters and the activity panel all come from these first two
+  // requests, so hold the flattering "all good" copy until they answer.
+  const initialLoading = baseLoading || traceLoading;
   const [billedModels, setBilledModels] = useState<string[] | null>(null);
   useEffect(() => {
     if (!canConfigurePricing) {
@@ -157,7 +165,7 @@ export function OverviewTab({
         tab: (!stats.total || !models.length ? "accounts" : !hasTraffic ? "docs" : stats.blocked ? "accounts" : "tracing") as "accounts" | "docs" | "tracing",
       };
 
-  const nextStepCard = !isEverythingRunning ? (
+  const nextStepCard = !isEverythingRunning && !initialLoading ? (
     <section className="overview-next-step">
       <div className="overview-next-step-copy">
         <h2>{nextStep.title}</h2>
@@ -214,7 +222,9 @@ export function OverviewTab({
     <>
       <h1 className="sr-only">{t("Overview")}</h1>
       <div className="overview-toolbar">
-        <span className="page-status" data-tone={statusTone}>{statusLabel}</span>
+        <span className="page-status" data-tone={statusTone}>
+          {initialLoading ? <Skeleton width="132px" height="0.85em" round /> : statusLabel}
+        </span>
         <div className="page-head-actions">
           <TraceRangePicker range={traceRange} onChange={onTraceRangeChange} hideLabel />
           <button className="btn secondary" onClick={() => navigate("docs")}>{t("Playground")}</button>
@@ -232,26 +242,27 @@ export function OverviewTab({
 
       <section className="stat-strip" aria-label={t("Workspace summary")}>
         {member ? (
-          <StatCell label={t("Available models")} value={`${models.length}`} note={t("Ready to explore and use")} onClick={() => navigate("models")} />
+          <StatCell label={t("Available models")} value={`${models.length}`} note={t("Ready to explore and use")} loading={baseLoading} onClick={() => navigate("models")} />
         ) : (
           <StatCell
             label={t("Connected providers")}
             value={`${stats.enabled}`}
             note={t("{total} total · {blocked} need attention", { total: stats.total, blocked: stats.blocked })}
+            loading={baseLoading}
             onClick={() => navigate("accounts")}
           />
         )}
         {member ? (
-          <StatCell label={t("API keys")} value={`${apiKeyCount}`} note={t("Applications calling this workspace")} onClick={() => navigate("api-keys")} accent={2} />
+          <StatCell label={t("API keys")} value={`${apiKeyCount}`} note={t("Applications calling this workspace")} loading={baseLoading} onClick={() => navigate("api-keys")} accent={2} />
         ) : (
-          <StatCell label={t("Available models")} value={`${models.length}`} note={t("Ready to explore and use")} onClick={() => navigate("models")} accent={2} />
+          <StatCell label={t("Available models")} value={`${models.length}`} note={t("Ready to explore and use")} loading={baseLoading} onClick={() => navigate("models")} accent={2} />
         )}
         <StatCell
           label={t("Requests")}
           value={traceStats.totals.requests.toLocaleString(activeLocale())}
           note={t("In the activity date range")}
           spark={requestSeries}
-          loading={traceStatsLoading && !traceStatsLoaded}
+          loading={initialLoading}
           onClick={() => navigate("tracing", "performance")}
           accent={3}
         />
@@ -260,7 +271,7 @@ export function OverviewTab({
           value={costValue}
           note={t("{priced}/{attempts} attempts priced · missing costs excluded", { priced: traceStats.totals.requestsWithCost, attempts: traceStats.totals.upstreamAttempts })}
           spark={costSeries}
-          loading={traceStatsLoading && !traceStatsLoaded}
+          loading={initialLoading}
           onClick={() => navigate("tracing", "usage")}
           accent={2}
         />
@@ -295,7 +306,17 @@ export function OverviewTab({
             </div>
             <button className="btn ghost" onClick={() => navigate("tracing")}>{t("View activity")} <span aria-hidden="true">↗</span></button>
           </div>
-          {hasTraffic ? (
+          {traceLoading ? (
+            <>
+              <div className="overview-chart overview-chart-skeleton" aria-hidden="true">
+                <Skeleton width="100%" height="100%" />
+              </div>
+              <div className="activity-footnote" aria-hidden="true">
+                <Skeleton width="120px" height="1em" />
+                <Skeleton width="164px" height="1em" />
+              </div>
+            </>
+          ) : hasTraffic ? (
             <>
               <div className="overview-chart" role="img" aria-label={t("{requests} requests, {errors} errors in the selected period", { requests: traceStats.totals.requests, errors: traceStats.totals.errors })}>
                 <ResponsiveContainer width="100%" height="100%">
@@ -345,14 +366,27 @@ export function OverviewTab({
                   <h2>{t("Provider capacity")}</h2>
                   <small>{t("Average quota remaining across connected accounts.")}</small>
                 </div>
-                <span className="badge">{quotaWindows === 1 ? t("1 window") : t("{count} windows", { count: quotaWindows })}</span>
+                <span className="badge">
+                  {baseLoading ? <Skeleton width="52px" height="0.9em" round /> : quotaWindows === 1 ? t("1 window") : t("{count} windows", { count: quotaWindows })}
+                </span>
               </div>
-              {quotaWindows === 0 && <p className="muted">{t("Quota information isn’t available for your connected providers yet.")}</p>}
-              {usageStats.primaryCount > 0 && (
-                <ProgressStat label={t("Next 5 hours")} value={usageStats.primaryAvg} count={usageStats.primaryCount} />
-              )}
-              {usageStats.secondaryCount > 0 && (
-                <ProgressStat label={t("This week")} value={usageStats.secondaryAvg} count={usageStats.secondaryCount} />
+              {baseLoading ? (
+                <div className="overview-capacity-skeleton" aria-hidden="true">
+                  <Skeleton width="38%" height="1em" />
+                  <Skeleton height="8px" round />
+                  <Skeleton width="28%" height="1em" />
+                  <Skeleton height="8px" round />
+                </div>
+              ) : (
+                <>
+                  {quotaWindows === 0 && <p className="muted">{t("Quota information isn’t available for your connected providers yet.")}</p>}
+                  {usageStats.primaryCount > 0 && (
+                    <ProgressStat label={t("Next 5 hours")} value={usageStats.primaryAvg} count={usageStats.primaryCount} />
+                  )}
+                  {usageStats.secondaryCount > 0 && (
+                    <ProgressStat label={t("This week")} value={usageStats.secondaryAvg} count={usageStats.secondaryCount} />
+                  )}
+                </>
               )}
             </section>
           )}
@@ -387,7 +421,7 @@ export function OverviewTab({
         </aside>
       </div>
 
-      <AvailableModels models={models} openModelInDocs={openModelInDocs} />
+      <AvailableModels models={models} openModelInDocs={openModelInDocs} loading={baseLoading} />
     </>
   );
 }

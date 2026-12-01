@@ -2098,6 +2098,7 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
             onConfigurePricing={() => { setModelsLandingSection("pricing"); setTab("models"); }}
             member={isMember}
             apiKeyCount={proxyApiKeys.length}
+            baseLoading={!baseLoaded}
           />
         )}
 

@@ -20,6 +20,7 @@ import type { ModelMetadataCatalog as ModelsDevCatalog } from "../../model-metad
 import { validateSdkAccount } from "../../ai-sdk/providers.js";
 import express from "express";
 import path from "node:path";
+import { isIP } from "node:net";
 import { randomBytes, randomUUID } from "node:crypto";
 import { AccountStore, OAuthStateStore } from "../../store.js";
 import type {
@@ -198,10 +199,86 @@ function normalizeApplicationName(value: unknown): string | null {
   return application;
 }
 
-function normalizeBaseUrl(value: unknown): string | undefined {
+const PROVIDER_BLOCKED_HOSTNAMES = new Set([
+  "metadata",
+  "metadata.google.internal",
+  "metadata.azure.internal",
+  "metadata.oraclecloud.internal",
+  "instance-data",
+]);
+
+/** Loopback, link-local, private and carrier-grade-NAT address space. */
+function isPrivateHostname(hostname: string): boolean {
+  const host = hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  if (PROVIDER_BLOCKED_HOSTNAMES.has(host)) return true;
+  if (host.endsWith(".internal") || host.endsWith(".local")) return true;
+  const family = isIP(host);
+  if (family === 4) {
+    const [first, second] = host.split(".").map(Number);
+    return (
+      first === 0 ||
+      first === 10 ||
+      first === 127 ||
+      (first === 169 && second === 254) ||
+      (first === 172 && second >= 16 && second <= 31) ||
+      (first === 192 && second === 168) ||
+      (first === 100 && second >= 64 && second <= 127)
+    );
+  }
+  if (family === 6) {
+    return (
+      host === "::1" ||
+      host === "::" ||
+      host.startsWith("fc") ||
+      host.startsWith("fd") ||
+      /^fe[89ab]/.test(host)
+    );
+  }
+  return false;
+}
+
+/**
+ * Validate a provider base URL before it reaches an outbound HTTP client.
+ * Administrators may target a local runtime; members may only target public
+ * hosts, so a member cannot turn the gateway into an internal-network probe.
+ */
+function normalizeBaseUrl(
+  value: unknown,
+  options: { allowPrivate?: boolean } = {},
+): string | undefined {
   const raw = String(value ?? "").trim();
   if (!raw) return undefined;
-  return trimTrailingSlashes(raw);
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new Error("baseUrl must be an absolute HTTP(S) URL");
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    throw new Error("baseUrl must use http or https");
+  }
+  if (url.username || url.password) {
+    throw new Error("baseUrl must not contain credentials");
+  }
+  if (!options.allowPrivate && isPrivateHostname(url.hostname)) {
+    throw new Error(
+      "baseUrl must target a public host; ask an administrator to add a local runtime",
+    );
+  }
+  return trimTrailingSlashes(url.toString());
+}
+
+/** The member-facing account form may only submit public health/metrics URLs. */
+function assertPublicCapacityProfile(profile: CapacityProfile | undefined): void {
+  for (const candidate of [profile?.healthUrl, profile?.metricsUrl]) {
+    if (!candidate) continue;
+    const url = new URL(candidate);
+    if (isPrivateHostname(url.hostname)) {
+      throw new Error(
+        "capacityProfile URLs must target a public host; ask an administrator to add a local runtime",
+      );
+    }
+  }
 }
 
 function normalizeUpstreamMode(value: unknown): UpstreamMode | undefined {
@@ -1632,16 +1709,24 @@ export function createAdminRouter(options: AdminRoutesOptions) {
     res.json({ ok: true });
   });
 
-  router.get("/config", (_req, res) => {
+  router.get("/config", (req, res) => {
     // Deployment facts only: they change when the operator restarts the server.
     res.setHeader("cache-control", "private, max-age=60");
-    res.json({
+    const member = getAuth(req)?.role === "member";
+    const shared = {
       ok: true,
       hostApplication: Boolean(options.hostApplication),
       oauthRedirectUri: oauthConfig.redirectUri,
-      xaiAuthPath: XAI_AUTH_PATH,
       usageCacheTtlMs: USAGE_CACHE_TTL_MS,
       usageRefreshIntervalMs: USAGE_REFRESH_INTERVAL_MS,
+    };
+    if (member) {
+      // Storage paths and Cloudflare provisioning are operator infrastructure.
+      return res.json(shared);
+    }
+    res.json({
+      ...shared,
+      xaiAuthPath: XAI_AUTH_PATH,
       cloudflareAccess:
         options.cloudflareAccess?.describe() ?? {
           provisioningEnabled: false,
@@ -1869,8 +1954,24 @@ export function createAdminRouter(options: AdminRoutesOptions) {
     }
   });
 
-  router.get("/settings", async (_req, res) => {
-    const { multivibeCloud: _privateCloud, ...settings } = await store.getSettings();
+  router.get("/settings", async (req, res) => {
+    const stored = await store.getSettings();
+    if (getAuth(req)?.role !== "member") {
+      const { multivibeCloud: _privateCloud, ...settings } = stored;
+      return res.json({ ok: true, settings });
+    }
+    // Members receive the preferences their dashboard renders, never the
+    // operator's billing, team, pricing or off-peak configuration.
+    const {
+      multivibeCloud: _privateCloud,
+      payments: _payments,
+      multivibeTeam: _team,
+      subscriptionPlans: _plans,
+      modelBilling: _billing,
+      offPeak: _offPeak,
+      adminTokenLogin: _adminTokenLogin,
+      ...settings
+    } = stored;
     return res.json({ ok: true, settings });
   });
 
@@ -2711,7 +2812,13 @@ export function createAdminRouter(options: AdminRoutesOptions) {
         return res.status(400).json({ error: error.message });
       }
     }
-    const baseUrl = normalizeBaseUrl(body.baseUrl);
+    const allowPrivate = getAuth(req)?.role === "admin";
+    let baseUrl: string | undefined;
+    try {
+      baseUrl = normalizeBaseUrl(body.baseUrl, { allowPrivate });
+    } catch (error: any) {
+      return res.status(400).json({ error: error?.message ?? String(error) });
+    }
     const upstreamMode = normalizeUpstreamMode(body.upstreamMode);
     const compatibilityMode = normalizeCompatibilityMode(
       body.compatibilityMode,
@@ -2722,6 +2829,7 @@ export function createAdminRouter(options: AdminRoutesOptions) {
     let capacityProfile: CapacityProfile | undefined;
     try {
       capacityProfile = normalizeCapacityProfile(body.capacityProfile);
+      if (!allowPrivate) assertPublicCapacityProfile(capacityProfile);
     } catch (error: any) {
       return res.status(400).json({ error: error?.message ?? String(error) });
     }
@@ -2772,8 +2880,13 @@ export function createAdminRouter(options: AdminRoutesOptions) {
 
   router.patch("/accounts/:id", async (req, res) => {
     const body = { ...(req.body ?? {}) };
+    const allowPrivate = getAuth(req)?.role === "admin";
     if ("baseUrl" in body) {
-      body.baseUrl = normalizeBaseUrl(body.baseUrl);
+      try {
+        body.baseUrl = normalizeBaseUrl(body.baseUrl, { allowPrivate });
+      } catch (error: any) {
+        return res.status(400).json({ error: error?.message ?? String(error) });
+      }
     }
     if ("upstreamMode" in body) {
       body.upstreamMode = normalizeUpstreamMode(body.upstreamMode);
@@ -2789,6 +2902,7 @@ export function createAdminRouter(options: AdminRoutesOptions) {
     if ("capacityProfile" in body) {
       try {
         body.capacityProfile = normalizeCapacityProfile(body.capacityProfile);
+        if (!allowPrivate) assertPublicCapacityProfile(body.capacityProfile as CapacityProfile | undefined);
       } catch (error: any) {
         return res.status(400).json({ error: error?.message ?? String(error) });
       }

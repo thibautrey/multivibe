@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from "react";
 import type { ExposedModel, ProviderId } from "../types";
 import { ProviderMark, SETUP_PROVIDERS } from "./ProviderPicker";
+import { Skeleton } from "./ui/Skeleton";
 import { useT } from "../i18n";
 
 const PAGE_SIZE = 6;
@@ -10,9 +11,11 @@ const modelProviders = (model: ExposedModel): ProviderId[] =>
     ? model.metadata.provider_candidates
     : model.metadata?.provider ? [model.metadata.provider] : [];
 
-export function AvailableModels({ models, openModelInDocs }: {
+export function AvailableModels({ models, openModelInDocs, loading = false }: {
   models: ExposedModel[];
   openModelInDocs: (modelId: string) => void;
+  /** The model catalog is still being read; show placeholder tiles. */
+  loading?: boolean;
 }) {
   const t = useT();
   const [query, setQuery] = useState("");
@@ -57,7 +60,20 @@ export function AvailableModels({ models, openModelInDocs }: {
         </div>
       </div>
 
-      {visible.length > 0 && (
+      {loading ? (
+        <ul className="model-tiles" aria-hidden="true">
+          {Array.from({ length: PAGE_SIZE }, (_, index) => (
+            <li key={index}>
+              <div className="model-tile model-tile-skeleton">
+                <Skeleton width="22px" height="22px" round />
+                <Skeleton width="72%" height="1em" />
+                <Skeleton width="46%" height="0.85em" />
+                <Skeleton width="38%" height="0.85em" />
+              </div>
+            </li>
+          ))}
+        </ul>
+      ) : visible.length > 0 && (
         <ul className="model-tiles">
           {visible.map((model) => {
             const candidates = modelProviders(model);
@@ -84,42 +100,44 @@ export function AvailableModels({ models, openModelInDocs }: {
         </ul>
       )}
 
-      {!filtered.length && (
+      {!loading && !filtered.length && (
         <div className="overview-model-empty">
           <p className="muted">{models.length ? t("No models match your search or provider filter.") : t("No models available yet. Connect a provider to get started.")}</p>
           {(query || provider !== "all") && <button type="button" className="btn ghost" onClick={() => { setQuery(""); setProvider("all"); setPage(0); }}>{t("Clear filters")}</button>}
         </div>
       )}
 
-      <div className="list-footer">
-        <span role="status">
-          {filtered.length
-            ? t("{from}–{to} of {total} models", { from: offset + 1, to: Math.min(offset + PAGE_SIZE, filtered.length), total: filtered.length })
-            : t("0 models")}
-        </span>
-        {pages > 1 && (
-          <span className="list-footer-actions">
-            <button
-              type="button"
-              className="icon-button"
-              disabled={currentPage === 0}
-              aria-label={t("Previous")}
-              onClick={() => setPage(currentPage - 1)}
-            >
-              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m14 6-6 6 6 6" /></svg>
-            </button>
-            <button
-              type="button"
-              className="icon-button"
-              disabled={currentPage === pages - 1}
-              aria-label={t("Next")}
-              onClick={() => setPage(currentPage + 1)}
-            >
-              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m10 6 6 6-6 6" /></svg>
-            </button>
+      {!loading && (
+        <div className="list-footer">
+          <span role="status">
+            {filtered.length
+              ? t("{from}–{to} of {total} models", { from: offset + 1, to: Math.min(offset + PAGE_SIZE, filtered.length), total: filtered.length })
+              : t("0 models")}
           </span>
-        )}
-      </div>
+          {pages > 1 && (
+            <span className="list-footer-actions">
+              <button
+                type="button"
+                className="icon-button"
+                disabled={currentPage === 0}
+                aria-label={t("Previous")}
+                onClick={() => setPage(currentPage - 1)}
+              >
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m14 6-6 6 6 6" /></svg>
+              </button>
+              <button
+                type="button"
+                className="icon-button"
+                disabled={currentPage === pages - 1}
+                aria-label={t("Next")}
+                onClick={() => setPage(currentPage + 1)}
+              >
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m10 6 6 6-6 6" /></svg>
+              </button>
+            </span>
+          )}
+        </div>
+      )}
     </section>
   );
 }

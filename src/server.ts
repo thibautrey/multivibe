@@ -734,13 +734,21 @@ function resolveAuth(req: express.Request): AuthIdentity | null {
   if (!claims.userId) return { role: "admin", via: "session" };
   const user = store.getCachedUsers().find((candidate) => candidate.id === claims.userId);
   if (!user || user.status !== "active") return null;
+  // A credential or authority change bumps the version, so a stolen cookie
+  // cannot outlive a password reset or a role change.
+  if ((claims.sessionVersion ?? 0) !== (user.sessionVersion ?? 0)) return null;
   return { role: user.role, userId: user.id, via: "session" };
 }
 
 function setSessionCookie(
   req: express.Request,
   res: express.Response,
-  claims: { userId?: string; role: "admin" | "member"; expiresAt: number },
+  claims: {
+    userId?: string;
+    role: "admin" | "member";
+    expiresAt: number;
+    sessionVersion?: number;
+  },
 ) {
   res.cookie(ADMIN_SESSION_COOKIE, signSession(claims, ADMIN_TOKEN), {
     httpOnly: true,
@@ -857,7 +865,7 @@ if (!MULTIVIBE_CONTROL_PLANE) {
   });
 }
 
-app.get("/admin/host/menu-bar/activity", adminGuard, (_req, res) => {
+app.get("/admin/host/menu-bar/activity", adminGuard, requireAdmin, (_req, res) => {
   res.setHeader("cache-control", "no-store");
   const eligibleIds = buildHostMenuBarAccountsSummary(store.getCachedAccounts()).providers
     .filter((provider) => provider.windows.length > 0 || provider.balance !== undefined)
@@ -896,7 +904,7 @@ function menuBarOutputTokens(): Promise<number> {
   return menuBarOutputTokensInFlight;
 }
 
-app.get("/admin/host/menu-bar", adminGuard, async (req, res) => {
+app.get("/admin/host/menu-bar", adminGuard, requireAdmin, async (req, res) => {
   res.setHeader("cache-control", "no-store");
   const [accounts, generatedOutputTokens, forecast, cloud] = await Promise.all([
     store.listAccounts(),
@@ -940,7 +948,7 @@ app.get("/admin/host/menu-bar", adminGuard, async (req, res) => {
   });
 });
 
-app.post("/admin/host/weekly-auto-reset", adminGuard, async (_req, res) => {
+app.post("/admin/host/weekly-auto-reset", adminGuard, requireAdmin, async (_req, res) => {
   const account = selectWeeklyAutoResetAccount(
     await store.listAccounts(),
     10,
@@ -1073,6 +1081,7 @@ app.post(
       userId: updated.id,
       role: updated.role,
       expiresAt: Date.now() + USER_SESSION_MAX_AGE_MS,
+      sessionVersion: updated.sessionVersion,
     });
     res.setHeader("cache-control", "no-store");
     res.json(sessionPayload(updated));
@@ -1098,6 +1107,7 @@ app.post(
       userId: user.id,
       role: user.role,
       expiresAt: Date.now() + USER_SESSION_MAX_AGE_MS,
+      sessionVersion: user.sessionVersion,
     });
     res.setHeader("cache-control", "no-store");
     res.json(sessionPayload(updated ?? user));
@@ -1165,6 +1175,7 @@ app.post(
         userId: result.user.id,
         role: result.user.role,
         expiresAt: Date.now() + USER_SESSION_MAX_AGE_MS,
+        sessionVersion: (updated ?? result.user).sessionVersion,
       });
       res.setHeader("cache-control", "no-store");
       res.json(sessionPayload(updated ?? result.user));
@@ -1243,7 +1254,19 @@ app.post(
         return res.status(403).json({ error: "invalid_password" });
       }
     }
-    await store.patchUser(user.id, { password: await hashPassword(next) });
+    const sessionVersion = (user.sessionVersion ?? 0) + 1;
+    const updated = await store.patchUser(user.id, {
+      password: await hashPassword(next),
+      sessionVersion,
+    });
+    // Keep the current tab signed in while every other cookie for this user
+    // stops working on its next request.
+    setSessionCookie(req, res, {
+      userId: user.id,
+      role: (updated ?? user).role,
+      expiresAt: Date.now() + USER_SESSION_MAX_AGE_MS,
+      sessionVersion,
+    });
     res.json({ ok: true });
   },
 );
@@ -1299,6 +1322,7 @@ app.use("/admin/users", adminGuard, createAdminUsersRouter({
       userId: user.id,
       role: user.role,
       expiresAt: Date.now() + USER_SESSION_MAX_AGE_MS,
+      sessionVersion: user.sessionVersion,
     }),
 }));
 app.use("/admin/model-billing", adminGuard, createAdminModelBillingRouter({ store }));
@@ -1307,6 +1331,7 @@ app.use("/admin/pricing", adminGuard, createPricingRouter({ store }));
 app.use(
   "/admin/subscription-plans",
   adminGuard,
+  requireAdmin,
   createAdminSubscriptionPlansRouter({ store }),
 );
 app.use("/admin/billing", adminGuard, createBillingRouter({ store, payments: paymentsService }));
@@ -1563,8 +1588,12 @@ app.post(
 );
 app.use(
   "/admin/notifications",
+  // Google's redirect carries no dashboard cookie; the callback authenticates
+  // itself with the single-use state written by /google/start.
   (req, res, next) =>
     req.path === "/google/callback" ? next() : adminGuard(req, res, next),
+  (req, res, next) =>
+    req.path === "/google/callback" ? next() : requireAdmin(req, res, next),
   createAdminNotificationsRouter({
     store,
     credentialsPath: NOTIFICATION_CREDENTIALS_PATH,
