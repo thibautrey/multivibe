@@ -54,6 +54,8 @@ pub(super) struct DashboardState {
 pub(super) struct DashboardAuth {
     pub role: &'static str,
     pub user_id: Option<String>,
+    /// The user's sessionVersion when the cookie was minted.
+    pub session_version: Option<u64>,
 }
 
 fn has_session(headers: &HeaderMap, config: &EdgeConfig) -> bool {
@@ -78,6 +80,7 @@ pub(super) fn request_auth(headers: &HeaderMap, config: &EdgeConfig) -> Option<D
         return Some(DashboardAuth {
             role: "admin",
             user_id: None,
+            session_version: None,
         });
     }
     if bearer_token(headers)
@@ -86,6 +89,7 @@ pub(super) fn request_auth(headers: &HeaderMap, config: &EdgeConfig) -> Option<D
         return Some(DashboardAuth {
             role: "admin",
             user_id: None,
+            session_version: None,
         });
     }
     let claims =
@@ -94,10 +98,12 @@ pub(super) fn request_auth(headers: &HeaderMap, config: &EdgeConfig) -> Option<D
         Some("admin") => Some(DashboardAuth {
             role: "admin",
             user_id: None,
+            session_version: None,
         }),
         Some("member") => Some(DashboardAuth {
             role: "member",
             user_id: claims.user_id,
+            session_version: claims.session_version,
         }),
         _ => None,
     }
@@ -524,6 +530,12 @@ pub(super) async fn proxy_api_keys(state: &EdgeState, headers: HeaderMap) -> Res
             );
         }
     };
+    if let Some(user_id) = scope.as_deref()
+        && super::user_session_version(&store.users, user_id)
+            != Some(auth.session_version.unwrap_or(0))
+    {
+        return json_response(StatusCode::UNAUTHORIZED, json!({"error": "unauthorized"}));
+    }
     // Members only see the credentials they own; environment keys belong to
     // the shared admin pool and never appear in a member view.
     let mut entries = if scope.is_some() {
