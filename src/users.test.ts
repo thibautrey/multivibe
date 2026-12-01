@@ -313,6 +313,18 @@ test("signed sessions round-trip and reject tampering or expiry", () => {
     role: "member",
     expiresAt,
   });
+  // A session version travels with the cookie so a credential change can
+  // invalidate it before the expiry time arrives.
+  const versioned = signSession(
+    { userId: "usr_test", role: "member", expiresAt, sessionVersion: 3 },
+    secret,
+  );
+  assert.deepEqual(verifySession(versioned, secret), {
+    userId: "usr_test",
+    role: "member",
+    expiresAt,
+    sessionVersion: 3,
+  });
   assert.equal(verifySession(value, "other-secret"), null);
   const lastCharacter = value.endsWith("A") ? "B" : "A";
   assert.equal(verifySession(`${value.slice(0, -1)}${lastCharacter}`, secret), null);

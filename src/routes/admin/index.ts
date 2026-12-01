@@ -207,19 +207,34 @@ const PROVIDER_BLOCKED_HOSTNAMES = new Set([
   "instance-data",
 ]);
 
-/** Loopback, link-local, private and carrier-grade-NAT address space. */
-function isPrivateHostname(hostname: string): boolean {
+function hostParts(hostname: string): { host: string; family: number } {
   const host = hostname.replace(/^\[|\]$/g, "").toLowerCase();
-  if (PROVIDER_BLOCKED_HOSTNAMES.has(host)) return true;
-  if (host.endsWith(".internal") || host.endsWith(".local")) return true;
-  const family = isIP(host);
+  return { host, family: isIP(host) };
+}
+
+/** Cloud metadata endpoints and the link-local range, never a provider. */
+function isMetadataOrLinkLocal(hostname: string): boolean {
+  const { host, family } = hostParts(hostname);
+  if (PROVIDER_BLOCKED_HOSTNAMES.has(host) || host.endsWith(".internal")) return true;
+  if (family === 4) {
+    const [first, second] = host.split(".").map(Number);
+    return first === 0 || (first === 169 && second === 254);
+  }
+  if (family === 6) return /^fe[89ab]/.test(host);
+  return false;
+}
+
+/** Loopback, private and carrier-grade-NAT address space. */
+function isPrivateHostname(hostname: string): boolean {
+  const { host, family } = hostParts(hostname);
+  if (isMetadataOrLinkLocal(host)) return true;
+  if (host === "localhost" || host.endsWith(".localhost")) return true;
+  if (host.endsWith(".local")) return true;
   if (family === 4) {
     const [first, second] = host.split(".").map(Number);
     return (
-      first === 0 ||
       first === 10 ||
       first === 127 ||
-      (first === 169 && second === 254) ||
       (first === 172 && second >= 16 && second <= 31) ||
       (first === 192 && second === 168) ||
       (first === 100 && second >= 64 && second <= 127)
@@ -230,8 +245,7 @@ function isPrivateHostname(hostname: string): boolean {
       host === "::1" ||
       host === "::" ||
       host.startsWith("fc") ||
-      host.startsWith("fd") ||
-      /^fe[89ab]/.test(host)
+      host.startsWith("fd")
     );
   }
   return false;
@@ -241,8 +255,9 @@ function isPrivateHostname(hostname: string): boolean {
  * Validate a provider base URL before it reaches an outbound HTTP client.
  * Administrators may target a local runtime; members may only target public
  * hosts, so a member cannot turn the gateway into an internal-network probe.
+ * Metadata and link-local targets are refused for everyone.
  */
-function normalizeBaseUrl(
+export function normalizeBaseUrl(
   value: unknown,
   options: { allowPrivate?: boolean } = {},
 ): string | undefined {
@@ -259,6 +274,9 @@ function normalizeBaseUrl(
   }
   if (url.username || url.password) {
     throw new Error("baseUrl must not contain credentials");
+  }
+  if (isMetadataOrLinkLocal(url.hostname)) {
+    throw new Error("baseUrl must not target a cloud metadata or link-local address");
   }
   if (!options.allowPrivate && isPrivateHostname(url.hostname)) {
     throw new Error(
