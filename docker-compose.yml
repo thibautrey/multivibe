@@ -55,7 +55,11 @@ services:
       - V1_EDGE_MODELS_CACHE_PATH=/data/v1-edge-models-cache.json
       - REQUEST_BODY_LIMIT=${REQUEST_BODY_LIMIT:-500mb}
       - CHATGPT_BASE_URL=https://chatgpt.com
+      # The ChatGPT backend relay is opt-in; it forwards caller credentials and
+      # has no access control of its own.
+      - BACKEND_RELAY_ENABLED=${BACKEND_RELAY_ENABLED:-false}
       - BACKEND_RELAY_PORT=${BACKEND_RELAY_PORT:-1457}
+      - BACKEND_RELAY_HOST=${BACKEND_RELAY_HOST:-0.0.0.0}
       - BACKEND_RELAY_CERT=${BACKEND_RELAY_CERT:-/data/tls/server.pem}
       - BACKEND_RELAY_KEY=${BACKEND_RELAY_KEY:-/data/tls/server.key}
       - BACKEND_RELAY_CA=${BACKEND_RELAY_CA:-/data/tls/ca.pem}
@@ -92,8 +96,15 @@ services:
       - CODEX_SESSION_AFFINITY_TTL_MS=${CODEX_SESSION_AFFINITY_TTL_MS:-3600000}
       - CODEX_SESSION_AFFINITY_MAX_ENTRIES=${CODEX_SESSION_AFFINITY_MAX_ENTRIES:-10000}
       - EXCLUDED_PROVIDER_MODELS=openai-compatible:gpt-5.5,mistral:mistral-medium-latest
+      # The edge refuses to bind a public interface with the placeholder token.
+      # Set a strong ADMIN_TOKEN in .env before exposing this instance.
       - ADMIN_TOKEN=${ADMIN_TOKEN:-change-me}
+      # Required for public inference: with no key, the edge refuses to expose
+      # /v1 unless MULTIVIBE_ALLOW_ANONYMOUS=true is set for an isolated lab.
       - PROXY_API_KEY=${PROXY_API_KEY:-}
+      - PROXY_API_KEYS=${PROXY_API_KEYS:-}
+      - MULTIVIBE_ALLOW_INSECURE_ADMIN=${MULTIVIBE_ALLOW_INSECURE_ADMIN:-false}
+      - MULTIVIBE_ALLOW_ANONYMOUS=${MULTIVIBE_ALLOW_ANONYMOUS:-false}
       # Optional: let the admin mint/revoke Cloudflare Access service tokens
       # with dashboard API keys. Disabled unless explicitly opted in.
       - CLOUDFLARE_ACCESS_PROVISIONING=${CLOUDFLARE_ACCESS_PROVISIONING:-false}

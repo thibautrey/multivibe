@@ -32,6 +32,8 @@ export type SessionClaims = {
   userId?: string;
   role: UserRole;
   expiresAt: number;
+  /** The user's sessionVersion when the cookie was minted. */
+  sessionVersion?: number;
 };
 
 function scrypt(password: string, salt: Buffer): Promise<Buffer> {
@@ -526,7 +528,12 @@ function sessionMac(payload: string, secret: string): string {
 
 export function signSession(claims: SessionClaims, secret: string): string {
   const payload = Buffer.from(
-    JSON.stringify({ u: claims.userId, r: claims.role, e: claims.expiresAt }),
+    JSON.stringify({
+      u: claims.userId,
+      r: claims.role,
+      e: claims.expiresAt,
+      ...(claims.sessionVersion === undefined ? {} : { v: claims.sessionVersion }),
+    }),
   ).toString("base64url");
   return `${SESSION_VERSION}.${payload}.${sessionMac(payload, secret)}`;
 }
@@ -553,7 +560,7 @@ export function verifySession(value: string | undefined, secret: string): Sessio
   const [version, payload, mac, ...rest] = value.split(".");
   if (version !== SESSION_VERSION || !payload || !mac || rest.length) return null;
   if (!secret || !safeEqual(mac, sessionMac(payload, secret))) return null;
-  let claims: { u?: unknown; r?: unknown; e?: unknown };
+  let claims: { u?: unknown; r?: unknown; e?: unknown; v?: unknown };
   try {
     claims = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
   } catch {
@@ -563,5 +570,11 @@ export function verifySession(value: string | undefined, secret: string): Sessio
   const expiresAt = Number(claims.e);
   if (!role || !Number.isFinite(expiresAt) || expiresAt <= Date.now()) return null;
   const userId = typeof claims.u === "string" && claims.u.trim() ? claims.u.trim() : undefined;
-  return { ...(userId ? { userId } : {}), role, expiresAt };
+  const sessionVersion = Number(claims.v);
+  return {
+    ...(userId ? { userId } : {}),
+    role,
+    expiresAt,
+    ...(Number.isFinite(sessionVersion) ? { sessionVersion } : {}),
+  };
 }

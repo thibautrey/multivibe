@@ -25,6 +25,7 @@ import {
 } from "../../lib/runtimeCatalog";
 import { ExtensionImpact } from "../ExtensionImpact";
 import { Metric } from "../Metric";
+import { usePresence } from "../../lib/usePresence";
 import { TtftComparisonChart } from "../TtftComparisonChart";
 import { WidgetGrid } from "../WidgetGrid";
 import { TracingSessions } from "./TracingSessions";
@@ -260,6 +261,7 @@ function TracingTabContent(props: Props) {
     () => new Map(accounts.map((account) => [account.id, runtimeIdentityForAccount(account)])),
     [accounts],
   );
+  const traceRows = usePresence(traces, (trace) => trace.id);
   const formatTokenChartValue = (value: number | string | null | undefined) => formatTokenCount(value == null ? null : Number(value));
 
   const formatTooltipValue = (value: any) => formatTokenChartValue(value?.[0] ?? value);
@@ -711,7 +713,7 @@ function TracingTabContent(props: Props) {
               <table className="data-table trace-request-table">
                 <thead><tr><th>{t("Request")}</th><th>{t("Source")}</th><th>{t("Target")}</th><th>{t("Outcome")}</th><th>{t("Performance")}</th><th>{t("Usage")}</th><th><span className="sr-only">{t("Details")}</span></th></tr></thead>
                 <tbody>
-                  {traces.map((trace) => {
+                  {traceRows.map(({ item: trace, phase, index }) => {
                     const isExpanded = expandedTraceId === trace.id;
                     const rowCost = trace.costUsd;
                     const provider = trace.provider ?? (trace.accountId ? accounts.find((account) => account.id === trace.accountId)?.provider : undefined);
@@ -733,16 +735,20 @@ function TracingTabContent(props: Props) {
                           : t("Legacy trace");
                     return (
                       <React.Fragment key={trace.id}>
-                        <tr className={`trace-row${hasError ? " trace-row-error" : ""}`}>
+                        <tr
+                          className={`trace-row${phase === "entering" ? " trace-row-enter" : phase === "exiting" ? " trace-row-exit" : ""}${hasError ? " trace-row-error" : ""}`}
+                          style={{ "--trace-row-order": index } as React.CSSProperties}
+                          aria-hidden={phase === "exiting" || undefined}
+                        >
                           <td><div className="trace-cell-stack"><strong>{fmt(trace.at)}</strong><span className="mono">{routeLabel(trace.route)}</span><span className="muted">{traceKindLabel}</span></div></td>
                           <td><div className="trace-cell-stack"><strong className="mono">{trace.application ?? t("Unspecified app")}</strong><span className="mono">{trace.projectId ? sanitized ? t("Private project") : trace.projectName ?? trace.projectId : t("No project")}</span></div></td>
                           <td><div className="trace-cell-stack"><strong className="mono">{modelLabel}</strong><span className="trace-target-account">{(provider || runtimeIdentity) && <span className="provider-badge"><img className="provider-icon" src={targetIdentity.iconUrl} alt="" loading="lazy" />{targetIdentity.label}</span>}<span className="mono">{accountLabel}</span></span></div></td>
                           <td><div className="trace-cell-stack"><span><span className={`badge ${hasError ? "badge-warn" : "badge-live"}`}>{trace.status}</span></span><span className={hasError ? "trace-error-copy" : "muted"}>{trace.error?.slice(0, 72) ?? (hasError ? t("Request failed") : t("Completed"))}</span></div></td>
                           <td><div className="trace-cell-stack"><strong>{formatLatency(trace.latencyMs)} {t("total")}</strong><span>{typeof trace.ttftMs === "number" ? `${Math.round(trace.ttftMs)}ms TTFT` : t("TTFT not measured")}</span></div></td>
                           <td><div className="trace-cell-stack"><strong>{typeof (trace.tokensTotal ?? trace.usage?.total_tokens) === "number" ? formatTokenCount(trace.tokensTotal ?? trace.usage?.total_tokens) : "—"} {t("tokens")}</strong><span className="mono">{usd(rowCost)}</span></div></td>
-                          <td><button type="button" className="trace-expand-button" onClick={() => void toggleExpandedTrace(trace.id)} aria-expanded={isExpanded}>{isExpanded ? t("Hide") : t("Inspect")}</button></td>
+                          <td><button type="button" className="trace-expand-button" onClick={() => void toggleExpandedTrace(trace.id)} aria-expanded={isExpanded} disabled={phase === "exiting"}>{isExpanded ? t("Hide") : t("Inspect")}</button></td>
                         </tr>
-                        {isExpanded && (
+                        {phase !== "exiting" && isExpanded && (
                           <tr className="trace-expanded-row">
                             <td colSpan={7}>
                               <div className="expanded-trace">
@@ -762,7 +768,7 @@ function TracingTabContent(props: Props) {
                       </React.Fragment>
                     );
                   })}
-                  {!traces.length && <tr><td colSpan={7} className="trace-empty-state">{t("No traces recorded in this range.")}</td></tr>}
+                  {!traces.length && !traceRows.some((row) => row.phase === "exiting") && <tr><td colSpan={7} className="trace-empty-state">{t("No traces recorded in this range.")}</td></tr>}
                 </tbody>
               </table>
             </div>

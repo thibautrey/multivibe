@@ -1,4 +1,5 @@
 import React from "react";
+import { Skeleton } from "./Skeleton";
 
 type SparkProps = { values: number[] };
 
@@ -75,9 +76,20 @@ export function StatCell({ label, value, note, onClick, spark, accent = 1, loadi
       style={interactive ? undefined : { cursor: "default" }}
     >
       <span className="stat-label">{label}</span>
-      <span className="stat-value">{loading ? "—" : value}</span>
-      {spark && spark.length > 1 && !loading && <Sparkline values={spark} />}
-      {note && <span className="stat-note">{note}</span>}
+      <span className="stat-value">
+        {loading ? <Skeleton width="58%" height="1em" className="stat-skeleton-value" /> : value}
+      </span>
+      {loading && spark && (
+        <span className="stat-spark-placeholder" aria-hidden="true">
+          <Skeleton width="100%" height="26px" />
+        </span>
+      )}
+      {!loading && spark && spark.length > 1 && <Sparkline values={spark} />}
+      {note && (
+        <span className="stat-note">
+          {loading ? <Skeleton width="72%" height="1em" className="stat-skeleton-note" /> : note}
+        </span>
+      )}
     </button>
   );
 }

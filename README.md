@@ -76,10 +76,18 @@ proxies every dashboard route to it after session authentication.
 
 `ADMIN_TOKEN` protects the dashboard and must be set for any host reachable
 beyond your own machine. The Compose default (`change-me`) is a placeholder:
-while it is in effect the instance logs a startup warning and the admin boundary
-accepts a publicly known value. Set `ADMIN_TOKEN` in `.env` next to
-`docker-compose.yml`; local overrides belong in an untracked
-`docker-compose.override.yml`.
+the edge now refuses to bind a non-loopback interface while the token is empty
+or still `change-me`, instead of accepting a publicly known value. Set
+`ADMIN_TOKEN` in `.env` next to `docker-compose.yml`; local overrides belong in
+an untracked `docker-compose.override.yml`.
+
+Inference is protected independently by `PROXY_API_KEY` (one application) or
+`PROXY_API_KEYS` (a JSON object of application names to keys). With no key
+configured, the edge also refuses a non-loopback bind so a fresh instance cannot
+spend your provider accounts anonymously. For an isolated lab or a laptop-only
+development instance you can opt back into the open behaviour with
+`MULTIVIBE_ALLOW_INSECURE_ADMIN=true` and/or `MULTIVIBE_ALLOW_ANONYMOUS=true`;
+never set those on a reachable host.
 
 #### Users, quotas and plans
 
