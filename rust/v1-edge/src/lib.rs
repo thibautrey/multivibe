@@ -4859,7 +4859,11 @@ impl SseDecoder {
             for range in &mut self.data {
                 *range = range.start - drain_to..range.end - drain_to;
             }
-            self.event_start -= drain_to;
+            // A complete `event:` line may still be waiting for its `data:`
+            // line, so `event_start` can sit behind the drained prefix even
+            // though no data range points into the buffer. Clamp it instead of
+            // underflowing.
+            self.event_start = self.event_start.saturating_sub(drain_to);
             self.line_start = consumed - drain_to;
             self.scan = resume.saturating_sub(drain_to);
         } else {
@@ -30220,6 +30224,27 @@ data: {"object":"chat.completion.chunk","choices":[],"usage":{"prompt_tokens":12
         assert_eq!(events.len(), 1);
         let value: Value = serde_json::from_str(&events[0].data).unwrap();
         assert_eq!(value["delta"], "héllo 世界");
+    }
+
+    #[test]
+    fn sse_decoder_compacts_a_pending_event_name_without_data() {
+        // A chunk may end right after an `event:` line whose `data:` line is
+        // still missing. Compaction then drains past the pending event start
+        // while no data range points into the buffer yet.
+        let first = concat!(
+            "event: response.failed\r\n",
+            "data: {\"type\":\"response.failed\"}\r\n\r\n",
+            "event: error\r\n"
+        );
+        let rest = "data: {\"type\":\"error\"}";
+        let mut decoder = SseDecoder::new();
+        let mut events = decoder.push(first.as_bytes()).events;
+        events.extend(decoder.push(rest.as_bytes()).events);
+        events.extend(decoder.finish());
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].event.as_deref(), Some("response.failed"));
+        assert_eq!(events[1].event.as_deref(), Some("error"));
+        assert_eq!(events[1].payload.as_ref().unwrap()["type"], "error");
     }
 
     #[test]
