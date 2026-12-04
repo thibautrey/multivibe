@@ -53,6 +53,7 @@ services:
       - TRACE_FILE_PATH=/data/requests-trace.jsonl
       - V1_EDGE_JOBS_PATH=/data/v1-edge-jobs.json
       - V1_EDGE_MODELS_CACHE_PATH=/data/v1-edge-models-cache.json
+      - EDGE_SYSTEMONE_ENABLED=${EDGE_SYSTEMONE_ENABLED:-0}
       - REQUEST_BODY_LIMIT=${REQUEST_BODY_LIMIT:-500mb}
       - CHATGPT_BASE_URL=https://chatgpt.com
       # The ChatGPT backend relay is opt-in; it forwards caller credentials and
