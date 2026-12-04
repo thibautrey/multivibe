@@ -313,11 +313,30 @@ export type ModelBillingRate = {
  */
 export type AdminTokenLoginMode = "auto" | "enabled" | "disabled";
 
+/**
+ * Per-model System One profiles. `adapter` maps the contract onto the typed
+ * Decisions endpoint; `native` forwards to a complete System One endpoint
+ * configured on a `systemone` account.
+ */
+export type SystemOneModelProfile = {
+  enabled?: boolean;
+  mode?: "native" | "adapter";
+  upstreamModel?: string;
+  questionTypes?: Array<"noul" | "choice" | "score">;
+  maxQuestions?: number;
+};
+
+export type SystemOneSettings = {
+  models?: Record<string, SystemOneModelProfile>;
+};
+
 export type StoreSettings = {
   /** Legacy admin-token sign-in policy; absent means `auto`. */
   adminTokenLogin?: AdminTokenLoginMode;
   /** Billed model rates override the upstream estimate for usage and dashboards. */
   modelBilling?: Record<string, ModelBillingRate>;
+  /** System One profiles, read by the Rust edge. */
+  systemOne?: SystemOneSettings;
   /** Administrator-defined subscription plans, offered as presets on members. */
   subscriptionPlans?: SubscriptionPlan[];
   /** Optional weekly off-peak calendar, evaluated in its own timezone. */

@@ -21,6 +21,7 @@ mod model_billing;
 mod model_pricing;
 mod model_metadata;
 mod realtime_voice;
+mod systemone;
 mod token_refresh;
 mod backend_relay;
 
@@ -186,6 +187,9 @@ pub struct EdgeConfig {
     /// and the internal control endpoint keeps it up to date.
     pub headroom_state_path: Option<String>,
     pub confidential_inference_trust_policy: Option<String>,
+    /// Exposes `POST /v1/systemone` and `/systemone`. Off by default so the new
+    /// surface is opt-in per deployment; per-model profiles live in the store.
+    pub systemone_enabled: bool,
     pub job_worker_concurrency: usize,
     pub oauth_token_url: String,
     pub oauth_client_id: String,
@@ -295,6 +299,7 @@ impl Default for EdgeConfig {
             headroom: headroom::Config::default(),
             headroom_state_path: None,
             confidential_inference_trust_policy: None,
+            systemone_enabled: false,
             job_worker_concurrency: 16,
             oauth_token_url: "https://auth.openai.com/oauth/token".to_owned(),
             oauth_client_id: "app_EMoamEEZ73f0CkXaXp7hrann".to_owned(),
@@ -530,6 +535,9 @@ impl EdgeConfig {
             confidential_inference_trust_policy: env(
                 "MULTIVIBE_CONFIDENTIAL_INFERENCE_TRUST_POLICY",
             ),
+            systemone_enabled: env("EDGE_SYSTEMONE_ENABLED")
+                .map(|value| matches!(value.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+                .unwrap_or(defaults.systemone_enabled),
             job_worker_concurrency: env("JOB_WORKER_CONCURRENCY")
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or(defaults.job_worker_concurrency)
@@ -899,6 +907,11 @@ pub struct StoreSettings {
     pub voice_escalation_threshold: Option<f64>,
     #[serde(default)]
     pub voice_escalation_enabled: Option<bool>,
+    /// Operator-owned System One profiles, kept as opaque JSON so edge rewrites
+    /// never drop them. Shape: `{"models": {"<model>": {"enabled", "mode",
+    /// "upstreamModel", "questionTypes", "maxQuestions"}}}`.
+    #[serde(default, rename = "systemOne")]
+    pub systemone: Option<Value>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
@@ -2146,6 +2159,7 @@ fn normalize_provider(account: &Account) -> String {
         Some("ai-sdk") => "ai-sdk".to_owned(),
         Some("openai-compatible") => "openai-compatible".to_owned(),
         Some("opencode") => "opencode".to_owned(),
+        Some("systemone") => "systemone".to_owned(),
         Some("mistral") => "mistral".to_owned(),
         Some("zai") => "zai".to_owned(),
         Some("xai") => "xai".to_owned(),
@@ -2446,6 +2460,19 @@ fn account_supports_decisions(account: &Account) -> bool {
         && ((normalize_provider(account) == "ai-sdk"
             && account.sdk_provider.as_deref() == Some("openai"))
             || normalize_provider(account) == "openai-compatible")
+}
+
+/// Whether this account speaks the System One contract natively.
+///
+/// A `systemone` account carries the complete upstream endpoint in `base_url`
+/// (for example `https://api.typesafe.ai/v1/systemone`); it is never derived
+/// from a `/models` discovery URL. ChatGPT subscription, confidential and Cloud
+/// accounts stay excluded, and an OpenAI-compatible account is only eligible
+/// through the adapter path, not natively.
+fn account_supports_systemone(account: &Account) -> bool {
+    !account_is_confidential(account)
+        && account.multivibe_cloud != Some(true)
+        && normalize_provider(account) == "systemone"
 }
 
 fn usage_percent(window: Option<&UsageWindow>) -> Option<f64> {
@@ -2992,6 +3019,7 @@ fn account_base_url(account: &Account, config: &EdgeConfig) -> String {
                 .collect::<String>()
         ),
         "openai-compatible" => account.base_url.clone().unwrap_or_default(),
+        "systemone" => account.base_url.clone().unwrap_or_default(),
         "opencode" => account
             .base_url
             .clone()
@@ -8016,12 +8044,14 @@ impl TraceSink {
             entry["tokensOutput"] = output.into();
             entry["tokensReasoning"] = reasoning.into();
             entry["tokensTotal"] = total.into();
-            // Decisions pricing is endpoint-specific (including free output).
-            // Do not apply the model's text-generation pricing to these calls.
+            // Decisions and System One pricing is endpoint-specific (Decisions
+            // has free output); do not apply text-generation pricing.
+            let typed_decision_route = context.route.ends_with("/decisions")
+                || context.route.ends_with("/systemone");
             let operator_priced = context.billing.is_some()
-                && !context.route.ends_with("/decisions")
+                && !typed_decision_route
                 && !context.route.contains("/images/");
-            let cost = if context.route.ends_with("/decisions") {
+            let cost = if typed_decision_route {
                 None
             } else if context.route.contains("/images/") {
                 image_trace_cost(context.resolved_model.as_deref().or(context.model.as_deref()), usage)
@@ -8985,7 +9015,11 @@ fn prepared_payload(
     claude_code: bool,
     config: &EdgeConfig,
 ) -> Value {
-    if path.ends_with("/embeddings") || path.ends_with("/decisions") || images::is_image_path(path) {
+    if path.ends_with("/embeddings")
+        || path.ends_with("/decisions")
+        || path.ends_with("/systemone")
+        || images::is_image_path(path)
+    {
         let mut payload = body.into_owned();
         payload["model"] = Value::String(route.model.clone());
         return payload;
@@ -9555,7 +9589,7 @@ fn transform_for(
     client_stream: bool,
     content_type: &str,
 ) -> StreamTransform {
-    if images::is_image_path(path) || path.ends_with("/decisions") { return StreamTransform::None; }
+    if images::is_image_path(path) || path.ends_with("/decisions") || path.ends_with("/systemone") { return StreamTransform::None; }
     let client_chat = path.contains("chat/completions");
     let upstream_sse = content_type
         .to_ascii_lowercase()
@@ -9583,9 +9617,31 @@ fn transform_for(
     }
 }
 
+/// Which typed contract the request carries. The path alone cannot decide:
+/// System One is adapted onto the Decisions pipeline while keeping its own
+/// route, validation, errors and usage attribution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProxyContract {
+    Default,
+    Decisions,
+    SystemOneNative,
+    SystemOneAdapter,
+}
+
+impl ProxyContract {
+    fn is_decisions(self) -> bool {
+        matches!(self, Self::Decisions | Self::SystemOneAdapter)
+    }
+
+    fn is_systemone(self) -> bool {
+        matches!(self, Self::SystemOneNative | Self::SystemOneAdapter)
+    }
+}
+
 async fn proxy_inference(
     state: &EdgeState,
     path: &str,
+    contract: ProxyContract,
     headers: &HeaderMap,
     body: &Value,
     application: &str,
@@ -9627,8 +9683,9 @@ async fn proxy_inference(
     let catalog = exposed_models_shared(state, &store, false).await;
     let embeddings_route = path.ends_with("/embeddings");
     let image_route = images::is_image_path(path);
-    let decisions_route = path.ends_with("/decisions");
-    let routing_model = if embeddings_route || image_route || decisions_route {
+    let decisions_route = contract.is_decisions();
+    let systemone_route = contract.is_systemone();
+    let routing_model = if embeddings_route || image_route || decisions_route || systemone_route {
         routing_model
     } else {
         image_aware_routing_model(&store, catalog.as_slice(), body, &routing_model)
@@ -9642,7 +9699,7 @@ async fn proxy_inference(
     } else {
         default_model
     };
-    let billing = if decisions_route || image_route {
+    let billing = if decisions_route || systemone_route || image_route {
         None
     } else {
         model_billing::resolve(
@@ -9754,6 +9811,9 @@ async fn proxy_inference(
             }
             if decisions_route {
                 accounts.retain(|account| account_supports_decisions(account));
+            }
+            if matches!(contract, ProxyContract::SystemOneNative) {
+                accounts.retain(|account| account_supports_systemone(account));
             }
             if image_route {
                 accounts.retain(|account| {
@@ -9971,7 +10031,7 @@ async fn proxy_inference(
                         }
                     }
                 }
-                let sends_chat = !embeddings_route && !image_route && !decisions_route
+                let sends_chat = !embeddings_route && !image_route && !decisions_route && !systemone_route
                     && resolve_upstream_mode(
                         &account,
                         &route.model,
@@ -10025,6 +10085,7 @@ async fn proxy_inference(
                 let compression_eligible = !(image_route
                     || embeddings_route
                     || decisions_route
+                    || systemone_route
                     || image_upload.is_some()
                     || path.ends_with("/responses/compact")
                     || account.multivibe_cloud == Some(true));
@@ -10088,6 +10149,18 @@ async fn proxy_inference(
                 let url = if image_route {
                     format!("{}/images/{}", model_discovery_url(&account, &state.config).trim_end_matches("/models"),
                         if path.ends_with("/edits") { "edits" } else { "generations" })
+                } else if matches!(contract, ProxyContract::SystemOneNative) {
+                    // A native System One account stores the complete endpoint in
+                    // `base_url`; never derive it from the models discovery URL.
+                    let endpoint = account.base_url.clone().unwrap_or_default();
+                    if !(endpoint.starts_with("http://") || endpoint.starts_with("https://")) {
+                        return Err(error_response(
+                            StatusCode::BAD_GATEWAY,
+                            "The configured System One endpoint is invalid",
+                            "invalid_upstream_endpoint",
+                        ));
+                    }
+                    endpoint
                 } else if decisions_route {
                     format!("{}/decisions", model_discovery_url(&account, &state.config).trim_end_matches("/models"))
                 } else if embeddings_route {
@@ -10282,6 +10355,10 @@ async fn proxy_inference(
                     );
                     for (name, value) in &compression_headers {
                         set_header(&mut request_headers, name, value);
+                    }
+                    if contract.is_systemone() {
+                        // System One is synchronous JSON, never SSE.
+                        set_header(&mut request_headers, "accept", "application/json");
                     }
                     if image_upload.is_some() {
                         if let Some(content_type) = header_value(headers, "content-type") {
@@ -10849,7 +10926,7 @@ fn render_buffered_success(
     chat_tools: &chat_tools::ChatTools,
     billing: Option<&BillingRate>,
 ) -> BufferedReply {
-    if path.ends_with("/embeddings") || path.ends_with("/decisions") || images::is_image_path(path) {
+    if path.ends_with("/embeddings") || path.ends_with("/decisions") || path.ends_with("/systemone") || images::is_image_path(path) {
         return BufferedReply {
             status: StatusCode::OK,
             headers: upstream_headers,
@@ -14503,6 +14580,7 @@ async fn run_claimed_job(
     let execution = proxy_inference(
         &state,
         &running.route,
+        ProxyContract::Default,
         &headers,
         &running.request_body,
         &running.application,
@@ -15071,6 +15149,11 @@ async fn inference_handler(State(state): State<EdgeState>, req: Request<Body>) -
     let mut response = match proxy_inference(
         &state,
         &path,
+        if path.ends_with("/decisions") {
+            ProxyContract::Decisions
+        } else {
+            ProxyContract::Default
+        },
         &headers,
         &body,
         &auth.application,
@@ -15144,6 +15227,137 @@ async fn inference_handler(State(state): State<EdgeState>, req: Request<Body>) -
         );
     }
     response
+}
+
+async fn systemone_handler(State(state): State<EdgeState>, req: Request<Body>) -> Response {
+    let path = req.uri().path().to_owned();
+    if !state.config.systemone_enabled {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            "System One is not enabled on this deployment.",
+            "systemone_disabled",
+        );
+    }
+    let request_headers = req.headers().clone();
+    let store = match state.store.snapshot_shared().await {
+        Ok(store) => store,
+        Err(error) => {
+            return error_response(StatusCode::SERVICE_UNAVAILABLE, error, "store_unavailable");
+        }
+    };
+    let auth = match state.authorize(&request_headers, &path, &store) {
+        Ok(auth) => auth,
+        Err(response) => return response,
+    };
+    let (mut headers, body) = match read_json_body_with_threshold(
+        req,
+        state.config.request_body_limit,
+        false,
+        state.config.blocking_json_threshold_bytes,
+    )
+    .await
+    {
+        Ok((headers, body, _)) => (headers, body),
+        Err(response) => return response,
+    };
+    headers.remove("x-multivibe-internal-trace-redact");
+
+    let model = value_string(body.get("model")).unwrap_or_default();
+    apply_alias_defaults(&mut headers, &store, &model, auth.user_id.as_deref());
+    if let Err(response) = validate_routing_headers(&headers, &store, &auth.application) {
+        return response;
+    }
+    if header_value(&headers, "x-multivibe-execution").as_deref() == Some("defer") {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "System One is synchronous and cannot be deferred.",
+            "unsupported_parameter",
+        );
+    }
+
+    let profile = systemone::resolve_model_config(store.settings.systemone.as_ref(), &model);
+    let request = match systemone::validate_request(&body, &profile) {
+        Ok(request) => request,
+        Err(error) => return error.to_response(),
+    };
+
+    let (contract, upstream_body) = match profile.mode {
+        systemone::Mode::Native => (ProxyContract::SystemOneNative, body.clone()),
+        systemone::Mode::Adapter => {
+            let mut decisions = systemone::to_decisions(&request);
+            if let Some(upstream) = profile.upstream_model.as_deref() {
+                decisions["model"] = Value::String(upstream.to_owned());
+            }
+            (ProxyContract::SystemOneAdapter, decisions)
+        }
+    };
+
+    match proxy_inference(
+        &state,
+        &path,
+        contract,
+        &headers,
+        &upstream_body,
+        &auth.application,
+        auth.api_key.as_ref(),
+        auth.user_id.as_deref(),
+        Some(ActivityKind::Request),
+        None,
+    )
+    .await
+    {
+        Ok(ProxyResult::Buffered(reply)) => {
+            if !reply.status.is_success() {
+                // Provider errors keep their status and body so clients can
+                // distinguish quota, refusal and unavailability.
+                return response_from_buffer(reply);
+            }
+            let payload: Value = match serde_json::from_slice(&reply.body) {
+                Ok(payload) => payload,
+                Err(error) => {
+                    return systemone::ContractError {
+                        status: StatusCode::BAD_GATEWAY,
+                        code: "invalid_upstream_response".to_owned(),
+                        param: None,
+                        message: format!("The upstream response is not JSON: {error}"),
+                    }
+                    .to_response();
+                }
+            };
+            let value = match contract {
+                ProxyContract::SystemOneAdapter => {
+                    match systemone::decisions_to_systemone(&request, &payload) {
+                        Ok(value) => value,
+                        Err(error) => return error.to_response(),
+                    }
+                }
+                _ => {
+                    if let Err(error) = systemone::validate_native_response(&request, &payload) {
+                        return error.to_response();
+                    }
+                    payload
+                }
+            };
+            let mut response = json_response(reply.status, value);
+            for (name, value) in reply.headers {
+                if name.starts_with("x-multivibe-") || name == "retry-after" {
+                    if let (Ok(name), Ok(value)) = (
+                        HeaderName::try_from(name.as_str()),
+                        HeaderValue::from_str(&value),
+                    ) {
+                        response.headers_mut().insert(name, value);
+                    }
+                }
+            }
+            response
+        }
+        Ok(ProxyResult::Streaming(_)) => error_response(
+            StatusCode::BAD_GATEWAY,
+            "System One responses must be synchronous JSON.",
+            "invalid_upstream_response",
+        ),
+        Err(response) => response,
+    }
 }
 
 async fn method_not_allowed() -> Response {
@@ -15909,6 +16123,17 @@ async fn discover_account_models(
     account: &Account,
 ) -> Result<Vec<Value>, String> {
     let provider = normalize_provider(&account);
+    if provider == "systemone" {
+        // A System One endpoint has no model inventory. Reachability comes from
+        // the operator's aliases and static sdk_models; never probe `/models`.
+        return Ok(account
+            .sdk_models
+            .clone()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|id| model_entry_from_upstream(&id, "systemone", &account.id, &json!({})))
+            .collect());
+    }
     let url = model_discovery_url(&account, &state.config);
     let response = match timeout(
         Duration::from_secs(3),
@@ -19260,6 +19485,7 @@ async fn produce_ws_response(
     match proxy_inference(
         state,
         path,
+        ProxyContract::Default,
         headers,
         frame,
         application,
@@ -20360,6 +20586,7 @@ fn build_base_router(state: &EdgeState) -> Router<EdgeState> {
         .route("/images/generations", post(inference_handler))
         .route("/images/edits", post(inference_handler).layer(axum::extract::DefaultBodyLimit::max(state.config.request_body_limit)))
         .route("/decisions", post(inference_handler))
+        .route("/systemone", post(systemone_handler))
         .route("/embeddings", post(inference_handler))
         .route("/messages", post(inference_handler))
         .route("/realtime/calls", post(realtime_call_handler))
@@ -20388,6 +20615,7 @@ fn build_base_router(state: &EdgeState) -> Router<EdgeState> {
         .route("/v1/images/generations", post(inference_handler))
         .route("/v1/images/edits", post(inference_handler).layer(axum::extract::DefaultBodyLimit::max(state.config.request_body_limit)))
         .route("/v1/decisions", post(inference_handler))
+        .route("/v1/systemone", post(systemone_handler))
         .route("/v1/embeddings", post(inference_handler))
         .route("/v1/messages", post(inference_handler))
         .route("/v1/realtime/calls", post(realtime_call_handler))
@@ -20537,6 +20765,215 @@ mod tests {
         assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), expected_answer);
         runtime_task.abort(); edge_task.abort();
         let _ = fs::remove_file(store_path).await; let _ = fs::remove_file(jobs_path).await;
+    }
+
+    #[tokio::test]
+    async fn systemone_adapter_translates_to_decisions_and_back() {
+        let request = json!({
+            "model": "bigmama-decision",
+            "state": {"tool": "read", "result": "File not found"},
+            "questions": {
+                "retry": {"type": "noul", "instructions": "Can a retry fix this error?"},
+                "next": {"type": "choice", "criteria": {
+                    "search": "Find the correct path",
+                    "ask": "Ask for missing information"}},
+                "severity": {"type": "score", "criteria": ["minor", "moderate", "blocking"]}
+            }
+        });
+        let runtime = Router::new()
+            .route("/v1/models", get(|| async { Json(json!({"data":[{"id":"bigmama-decision"}]})) }))
+            .route("/v1/decisions", post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+                assert_eq!(headers["authorization"], "Bearer upstream-token");
+                assert_eq!(body["model"], "bigmama-decision");
+                assert_eq!(body["questions"].as_array().unwrap().len(), 3);
+                let by_name = |name: &str| {
+                    body["questions"].as_array().unwrap().iter()
+                        .find(|question| question["name"] == name).cloned().unwrap()
+                };
+                assert_eq!(by_name("retry")["type"], "predicate");
+                assert_eq!(by_name("next")["choices"][0]["value"], "ask");
+                assert_eq!(by_name("severity")["levels"].as_array().unwrap().len(), 3);
+                assert!(body["input"].as_str().unwrap().contains("File not found"));
+                Json(json!({
+                    "id": "dec_adapter", "object": "decision", "model": "deepseek-v4.1-flash-decision",
+                    "answers": [
+                        {"type":"predicate","name":"retry","probability":0.12},
+                        {"type":"choice","name":"next","choice":"search",
+                         "probabilities":[{"value":"search","probability":0.91},{"value":"ask","probability":0.09}],
+                         "confidence":0.91},
+                        {"type":"score","name":"severity","score":1.25,
+                         "probabilities":[{"value":0,"probability":0.10},{"value":1,"probability":0.55},{"value":2,"probability":0.35}],
+                         "confidence":0.70}
+                    ],
+                    "usage": {"input_tokens": 145, "output_tokens": 12}
+                }))
+            }));
+        let (runtime_url, runtime_task) = start_server(runtime).await;
+        let mut api = account("compatible");
+        api.provider = Some("openai-compatible".to_owned());
+        api.base_url = Some(format!("{runtime_url}/v1"));
+        let mut store = store_with_accounts(vec![api]);
+        store.settings.systemone = Some(json!({"models": {"bigmama-decision": {"mode": "adapter"}}}));
+        let store_path = temporary_path("systemone-adapter-store");
+        let jobs_path = temporary_path("systemone-adapter-jobs");
+        fs::write(&store_path, serde_json::to_vec(&store).unwrap()).await.unwrap();
+        let mut config = EdgeConfig::default();
+        config.store_path = store_path.clone();
+        config.jobs_path = jobs_path.clone();
+        config.configured_api_keys = vec![("test".to_owned(), "secret".to_owned())];
+        config.systemone_enabled = true;
+        let (url, edge_task) = start_server(build_router(EdgeState::new(config).await.unwrap())).await;
+        let client = reqwest::Client::new();
+        for path in ["/systemone", "/v1/systemone"] {
+            let result = client.post(format!("{url}{path}")).bearer_auth("secret").json(&request).send().await.unwrap();
+            let status = result.status();
+            let body = result.text().await.unwrap();
+            assert_eq!(status, StatusCode::OK, "unexpected body: {body}");
+            let body: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(body["answers"]["retry"]["noul"], 0.12);
+            assert_eq!(body["answers"]["next"]["choice"], "search");
+            assert_eq!(body["answers"]["next"]["probabilities"]["ask"], 0.09);
+            assert_eq!(body["answers"]["severity"]["score"], 1.25);
+            assert_eq!(body["answers"]["severity"]["legend"]["2"], "blocking");
+            assert_eq!(body["usage"]["input_tokens"], 145);
+        }
+
+        let mut unsupported = request.clone();
+        unsupported["questions"]["box"] = json!({"type": "box", "instructions": "locate"});
+        let error = client.post(format!("{url}/v1/systemone")).bearer_auth("secret").json(&unsupported).send().await.unwrap();
+        assert_eq!(error.status(), StatusCode::BAD_REQUEST);
+        let error: Value = error.json().await.unwrap();
+        assert_eq!(error["error"]["code"], "unsupported_question_type");
+        assert_eq!(error["error"]["param"], "questions.box.type");
+
+        runtime_task.abort();
+        edge_task.abort();
+        let _ = fs::remove_file(store_path).await;
+        let _ = fs::remove_file(jobs_path).await;
+    }
+
+    #[tokio::test]
+    async fn systemone_native_forwards_and_validates_the_upstream_contract() {
+        let request = json!({
+            "model": "native-decision",
+            "state": "",
+            "questions": {"done": {"type": "noul", "instructions": "Is it done?"}}
+        });
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let runtime = Router::new().route("/v1/systemone", post(move |headers: HeaderMap, Json(body): Json<Value>| {
+            let counter = counter.clone();
+            async move {
+                counter.fetch_add(1, AtomicOrdering::SeqCst);
+                assert_eq!(headers["authorization"], "Bearer native-token");
+                assert_eq!(headers["accept"], "application/json");
+                assert_eq!(body["model"], "native-upstream");
+                assert_eq!(body["questions"]["done"]["type"], "noul");
+                if body["state"] == "invalid" {
+                    return json_response(StatusCode::OK, json!({
+                        "model": "native-upstream",
+                        "answers": {"done": {"type": "noul", "noul": 1.4}}
+                    }));
+                }
+                json_response(StatusCode::OK, json!({
+                    "model": "native-upstream",
+                    "answers": {"done": {"type": "noul", "noul": 0.97}},
+                    "usage": {"input_tokens": 12, "output_tokens": 0}
+                }))
+            }
+        }));
+        let (runtime_url, runtime_task) = start_server(runtime).await;
+        let mut api = account("native");
+        api.provider = Some("systemone".to_owned());
+        api.access_token = "native-token".to_owned();
+        api.base_url = Some(format!("{runtime_url}/v1/systemone"));
+        let mut store = store_with_accounts(vec![api]);
+        store.model_aliases = vec![ModelAlias {
+            id: "native-decision".to_owned(),
+            enabled: true,
+            rules: vec![RoutingRule {
+                id: "native-route".to_owned(),
+                candidates: vec![RoutingCandidate {
+                    model: "native-upstream".to_owned(),
+                    provider: Some("systemone".to_owned()),
+                    account_ids: vec!["native".to_owned()],
+                }],
+            }],
+            ..Default::default()
+        }];
+        store.settings.systemone = Some(json!({"models": {"native-decision": {"mode": "native"}}}));
+        let store_path = temporary_path("systemone-native-store");
+        let jobs_path = temporary_path("systemone-native-jobs");
+        fs::write(&store_path, serde_json::to_vec(&store).unwrap()).await.unwrap();
+        let mut config = EdgeConfig::default();
+        config.store_path = store_path.clone();
+        config.jobs_path = jobs_path.clone();
+        config.configured_api_keys = vec![("test".to_owned(), "secret".to_owned())];
+        config.systemone_enabled = true;
+        let (url, edge_task) = start_server(build_router(EdgeState::new(config).await.unwrap())).await;
+        let client = reqwest::Client::new();
+        let result = client.post(format!("{url}/v1/systemone")).bearer_auth("secret").json(&request).send().await.unwrap();
+        let status = result.status();
+        let body = result.text().await.unwrap();
+        assert_eq!(status, StatusCode::OK, "unexpected body: {body}");
+        let body: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["answers"]["done"]["noul"], 0.97);
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 1);
+
+        let mut invalid = request.clone();
+        invalid["state"] = json!("invalid");
+        let result = client.post(format!("{url}/v1/systemone")).bearer_auth("secret").json(&invalid).send().await.unwrap();
+        assert_eq!(result.status(), StatusCode::BAD_GATEWAY);
+        let body: Value = result.json().await.unwrap();
+        assert_eq!(body["error"]["code"], "invalid_upstream_response");
+
+        runtime_task.abort();
+        edge_task.abort();
+        let _ = fs::remove_file(store_path).await;
+        let _ = fs::remove_file(jobs_path).await;
+    }
+
+    #[tokio::test]
+    async fn systemone_is_opt_in_and_rejects_malformed_requests() {
+        let store_path = temporary_path("systemone-disabled-store");
+        let jobs_path = temporary_path("systemone-disabled-jobs");
+        fs::write(&store_path, serde_json::to_vec(&store_with_accounts(vec![])).unwrap()).await.unwrap();
+        let mut config = EdgeConfig::default();
+        config.store_path = store_path.clone();
+        config.jobs_path = jobs_path.clone();
+        config.configured_api_keys = vec![("test".to_owned(), "secret".to_owned())];
+        let (url, edge_task) = start_server(build_router(EdgeState::new(config).await.unwrap())).await;
+        let client = reqwest::Client::new();
+        let payload = json!({"model": "m", "state": "s", "questions": {"q": {"type": "noul", "instructions": "?"}}});
+        let result = client.post(format!("{url}/v1/systemone")).bearer_auth("secret").json(&payload).send().await.unwrap();
+        assert_eq!(result.status(), StatusCode::NOT_FOUND);
+        edge_task.abort();
+
+        let jobs_path = temporary_path("systemone-validation-jobs");
+        let mut config = EdgeConfig::default();
+        config.store_path = store_path.clone();
+        config.jobs_path = jobs_path.clone();
+        config.configured_api_keys = vec![("test".to_owned(), "secret".to_owned())];
+        config.systemone_enabled = true;
+        let (url, edge_task) = start_server(build_router(EdgeState::new(config).await.unwrap())).await;
+        for (mutate, code, param) in [
+            (json!({"model": null}), "invalid_request_error", "model"),
+            (json!({"state": 4}), "invalid_request_error", "state"),
+            (json!({"questions": {}}), "invalid_request_error", "questions"),
+        ] {
+            let mut invalid = payload.clone();
+            for (key, value) in mutate.as_object().unwrap() {
+                invalid[key] = value.clone();
+            }
+            let result = client.post(format!("{url}/v1/systemone")).bearer_auth("secret").json(&invalid).send().await.unwrap();
+            assert_eq!(result.status(), StatusCode::BAD_REQUEST);
+            let body: Value = result.json().await.unwrap();
+            assert_eq!(body["error"]["code"], code);
+            assert_eq!(body["error"]["param"], param);
+        }
+        edge_task.abort();
+        let _ = fs::remove_file(store_path).await;
+        let _ = fs::remove_file(jobs_path).await;
     }
 
     #[tokio::test]
