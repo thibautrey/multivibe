@@ -2011,6 +2011,7 @@ async fn run_response_inner(
     let proxy = proxy_inference(
         state,
         "/v1/responses",
+        super::ProxyContract::Default,
         headers,
         &body,
         application,
