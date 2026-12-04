@@ -20,7 +20,7 @@ Without it, both routes answer `404 systemone_disabled`. Per-model profiles live
     "models": {
       "bigmama-decision": {
         "mode": "adapter",
-        "questionTypes": ["noul", "choice"],
+        "questionTypes": ["noul", "choice", "score"],
         "maxQuestions": 32
       },
       "native-decision": {
@@ -37,7 +37,7 @@ Without it, both routes answer `404 systemone_disabled`. Per-model profiles live
 
 Unknown fields are ignored. A model without a profile uses the adapter defaults (`noul`, `choice`, `score`, 32 questions).
 
-> **Score needs a distribution.** The adapter only accepts a `score` answer when the Decisions endpoint returns the per-level `probabilities` that System One requires. `bigmama-decision` currently returns a scalar `score` and `confidence` only, so its profile must list `["noul", "choice"]`; a score question is then rejected with `400 unsupported_question_type`. MultiVibe will not invent the missing distribution. Fix the upstream or declare the capability when it returns probabilities.
+> **Score needs a distribution.** The adapter only accepts a `score` answer when the Decisions endpoint returns the per-level `probabilities` that System One requires. The `bigmama-decision` middleware on Unraid now returns them with the probability-weighted level index (rebuilt 2026-12-04), so its profile enables all three primitives. For any backend that still returns only a scalar `score`, list `["noul", "choice"]` instead: a score question is then rejected with `400 unsupported_question_type`. MultiVibe never invents the missing distribution.
 
 ## Execution modes
 
