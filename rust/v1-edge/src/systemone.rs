@@ -1136,6 +1136,23 @@ mod tests {
     }
 
     #[test]
+    fn score_without_distribution_is_rejected() {
+        // bigmama-decision currently returns only score + confidence. System One
+        // requires legend and per-level probabilities, so this must not be
+        // converted into an invented distribution.
+        let request = validate_request(&sample(), &config()).unwrap();
+        let response = json!({"answers": [
+            {"type": "predicate", "name": "retry", "probability": 0.2},
+            {"type": "choice", "name": "next", "choice": "search",
+             "probabilities": [{"value": "search", "probability": 1.0},
+                               {"value": "ask", "probability": 0.0}], "confidence": 1.0},
+            {"type": "score", "name": "severity", "score": 0.1, "confidence": 0.8}
+        ]});
+        let error = decisions_to_systemone(&request, &response).unwrap_err();
+        assert_eq!(error.code, "invalid_upstream_response");
+    }
+
+    #[test]
     fn config_is_per_model_and_can_disable() {
         let settings = json!({"systemOne": {"models": {
             "native-decision": {"mode": "native", "maxQuestions": 4},

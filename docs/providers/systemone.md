@@ -18,7 +18,11 @@ Without it, both routes answer `404 systemone_disabled`. Per-model profiles live
 {
   "systemOne": {
     "models": {
-      "bigmama-decision": { "mode": "adapter", "maxQuestions": 32 },
+      "bigmama-decision": {
+        "mode": "adapter",
+        "questionTypes": ["noul", "choice"],
+        "maxQuestions": 32
+      },
       "native-decision": {
         "mode": "native",
         "upstreamModel": "jev-1.14",
@@ -32,6 +36,8 @@ Without it, both routes answer `404 systemone_disabled`. Per-model profiles live
 ```
 
 Unknown fields are ignored. A model without a profile uses the adapter defaults (`noul`, `choice`, `score`, 32 questions).
+
+> **Score needs a distribution.** The adapter only accepts a `score` answer when the Decisions endpoint returns the per-level `probabilities` that System One requires. `bigmama-decision` currently returns a scalar `score` and `confidence` only, so its profile must list `["noul", "choice"]`; a score question is then rejected with `400 unsupported_question_type`. MultiVibe will not invent the missing distribution. Fix the upstream or declare the capability when it returns probabilities.
 
 ## Execution modes
 
