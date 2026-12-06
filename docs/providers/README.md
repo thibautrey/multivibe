@@ -23,6 +23,13 @@ Quota refreshes use the existing cache and background monitor. Failed probes ret
 
 Provider metadata is maintained separately from the generated models.dev catalog, so catalog refreshes do not remove these integrations. Providers without a bundled icon use the generic provider mark.
 
+Clients that do not know a custom provider's private quota endpoint can read the
+same subscription, wallet and window data through the compatibility surface in
+[Quota and subscription surface](quota-surface.md): `quota-v1`, OpenRouter key
+and credits, Codex WHAM, Anthropic OAuth usage, DeepSeek balance, LiteLLM key
+info, Z.ai, Copilot and Gemini shapes, plus native `/v1/usage` and
+`/v1/subscription` views.
+
 The implementation is verified with mocked transports and source-based fixtures, plus API/web builds and repository tests. No authenticated customer inference or quota requests were made. Copilot and Qwen quota endpoints are internal interfaces; MiniMax and Mammouth response schemas partly rely on public client implementations. Account entitlements and those contracts require a live refresh after connecting.
 
 ## Additional gateways, inference services and cloud platforms

@@ -32,6 +32,19 @@ test("classifies inference and control-plane routes before router mounting", () 
     "GET /api/v1/models",
     "GET /api/tags",
     "GET /assets/index.js",
+    "GET /v1/quota",
+    "GET /v1/usage",
+    "GET /v1/subscription",
+    "GET /v1/key",
+    "GET /v1/credits",
+    "GET /backend-api/wham/usage",
+    "GET /api/oauth/usage",
+    "GET /user/balance",
+    "GET /key/info",
+    "GET /api/monitor/usage/quota/limit",
+    "GET /copilot_internal/user",
+    "POST /v1internal:retrieveUserQuota",
+    "GET /.well-known/llm-provider.json",
   ]) {
     assert.equal(isHiddenTraceRoute(route), true, route);
     assert.equal(isInferenceTraceRoute(route), false, route);

@@ -1639,7 +1639,22 @@ export function isHiddenTraceRoute(route: string | undefined): boolean {
     pathOnly === "/api/tags" ||
     pathOnly === "/version" ||
     pathOnly === "/props" ||
-    pathOnly === "/v1/props"
+    pathOnly === "/v1/props" ||
+    // Quota clients poll frequently; their reads must not fill recent traces
+    // or the stats history with diagnostic traffic.
+    pathOnly === "/v1/quota" ||
+    pathOnly === "/v1/usage" ||
+    pathOnly === "/v1/subscription" ||
+    pathOnly === "/v1/key" ||
+    pathOnly === "/v1/credits" ||
+    pathOnly === "/backend-api/wham/usage" ||
+    pathOnly === "/api/oauth/usage" ||
+    pathOnly === "/user/balance" ||
+    pathOnly === "/key/info" ||
+    pathOnly === "/api/monitor/usage/quota/limit" ||
+    pathOnly === "/copilot_internal/user" ||
+    pathOnly === "/v1internal:retrieveUserQuota" ||
+    pathOnly === "/.well-known/llm-provider.json"
   );
 }
 

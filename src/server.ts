@@ -186,6 +186,7 @@ import {
   identifyProxyApplication,
   parseProxyApiKeys,
 } from "./proxy-api-keys.js";
+import { createQuotaSurfaceRouter } from "./quota-surface-routes.js";
 import { CodexProjectRegistry } from "./codex-projects.js";
 import { anthropicErrorEnvelope } from "./anthropic-compat.js";
 import { CapacityTracker } from "./smart-routing.js";
@@ -784,6 +785,17 @@ function adminGuard(
 }
 
 app.use("/internal/ai-sdk", createSdkAdapterRouter({ store, internalToken: SDK_INTERNAL_TOKEN, liveModelCatalog, modelsDevCatalog }));
+
+// Usage, quota and subscription views for clients that expect a provider
+// accounting shape. Keys are validated here; the Rust edge forwards its known
+// `/v1/*` accounting paths to this router.
+app.use(
+  createQuotaSurfaceRouter({
+    store,
+    configuredKeys: configuredProxyApiKeys,
+    ...(ADMIN_TOKEN ? { adminToken: ADMIN_TOKEN } : {}),
+  }),
+);
 
 if (MULTIVIBE_CONTROL_PLANE) {
   app.use(
