@@ -70,6 +70,8 @@ export type ConnectAccount = {
   chargesEnabled: boolean;
   payoutsEnabled: boolean;
   requirementsDue: string[];
+  /** Stripe holds the file and is reviewing it; no admin action is pending. */
+  verificationPending?: boolean;
   country?: string;
   livemode: boolean;
   updatedAt: number;

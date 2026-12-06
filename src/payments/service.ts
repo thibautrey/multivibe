@@ -419,6 +419,7 @@ export class PaymentsService {
         chargesEnabled: false,
         payoutsEnabled: false,
         requirementsDue: [],
+        verificationPending: false,
         accountId: result.accountId,
         updatedAt: this.now(),
       },
@@ -441,6 +442,7 @@ export class PaymentsService {
         chargesEnabled: status.chargesEnabled,
         payoutsEnabled: status.payoutsEnabled,
         requirementsDue: status.requirementsDue,
+        verificationPending: status.verificationPending === true,
         ...(status.accountId ? { accountId: status.accountId } : {}),
         updatedAt: status.updatedAt ?? this.now(),
       },
@@ -621,6 +623,7 @@ export class PaymentsService {
             requirementsDue: Array.isArray(payload.requirementsDue)
               ? payload.requirementsDue.map(String)
               : [],
+            verificationPending: payload.verificationPending === true,
             updatedAt: this.now(),
           },
           ...(chargesEnabled ? { enabled: true } : {}),
@@ -818,6 +821,7 @@ export function emptyConnect(): BrokerConnectStatus {
     chargesEnabled: false,
     payoutsEnabled: false,
     requirementsDue: [],
+    verificationPending: false,
   };
 }
 

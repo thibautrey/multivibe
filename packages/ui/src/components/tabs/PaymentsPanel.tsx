@@ -349,7 +349,7 @@ export function PaymentsPanel({ api }: Props) {
     expiresAt: number;
   } | null>(null);
 
-  const load = async () => {
+  const load = async (): Promise<DashboardPaymentsOverview | null> => {
     setLoading(true);
     try {
       const [paymentResult, planResult] = await Promise.allSettled([
@@ -370,8 +370,10 @@ export function PaymentsPanel({ api }: Props) {
       // A reload must not lose a ticket that is still waiting for approval.
       setEnrollment(data.settings.pendingEnrollment ?? null);
       setError("");
+      return data;
     } catch (err) {
       setError(errorText(err, tr("The marketplace settings could not be loaded.")));
+      return null;
     } finally {
       setLoading(false);
     }
@@ -385,47 +387,46 @@ export function PaymentsPanel({ api }: Props) {
       url.searchParams.delete("connect");
       window.history.replaceState({}, "", url.toString());
     }
-    void load();
-    if (returned === "return") {
-      setNotice(tr("Stripe onboarding finished. Payout capabilities are updating."));
-      try {
-        window.sessionStorage.removeItem(STRIPE_REFRESH_GUARD);
-      } catch {
-        // Private modes can refuse storage; the guard is only an optimisation.
-      }
-      // Coming back from Stripe: pull the fresh capabilities so the admin does
-      // not have to press "refresh" right after finishing the hosted flow.
-      void (async () => {
+    void (async () => {
+      const data = await load();
+      if (returned === "return") {
+        setNotice(tr("Stripe onboarding finished. Payout capabilities are updating."));
+        try {
+          window.sessionStorage.removeItem(STRIPE_REFRESH_GUARD);
+        } catch {
+          // Private modes can refuse storage; the guard is only an optimisation.
+        }
+        // Coming back from Stripe: pull the fresh capabilities so the admin does
+        // not have to press "refresh" right after finishing the hosted flow.
         try {
           await api("payments/connect?refresh=1");
         } catch {
           // The manual refresh button stays available if Stripe is unreachable.
         }
         await load();
-      })();
-    }
-    if (returned === "refresh") {
-      // Stripe redirects here when a single-use link expired. Mint a new one and
-      // go straight back, once per minute so a broken account cannot bounce the
-      // browser between Stripe and the dashboard.
-      let lastAttempt = 0;
-      try {
-        lastAttempt = Number(window.sessionStorage.getItem(STRIPE_REFRESH_GUARD) ?? 0);
-      } catch {
-        lastAttempt = 0;
+        return;
       }
-      if (Date.now() - lastAttempt < 60_000) {
-        setNotice(
-          tr("The Stripe onboarding link expired. Start a new one with the Stripe button below."),
-        );
-      } else {
+      if (returned === "refresh") {
+        // Stripe redirects here when a single-use link expired. Mint a new one
+        // and go straight back, once per minute so a broken account cannot
+        // bounce the browser between Stripe and the dashboard.
+        let lastAttempt = 0;
         try {
-          window.sessionStorage.setItem(STRIPE_REFRESH_GUARD, String(Date.now()));
+          lastAttempt = Number(window.sessionStorage.getItem(STRIPE_REFRESH_GUARD) ?? 0);
         } catch {
-          // Ignore storage failures.
+          lastAttempt = 0;
         }
-        setNotice(tr("The Stripe onboarding link expired. Opening a new one…"));
-        void (async () => {
+        if (Date.now() - lastAttempt < 60_000) {
+          setNotice(
+            tr("The Stripe onboarding link expired. Start a new one with the Stripe button below."),
+          );
+        } else {
+          try {
+            window.sessionStorage.setItem(STRIPE_REFRESH_GUARD, String(Date.now()));
+          } catch {
+            // Ignore storage failures.
+          }
+          setNotice(tr("The Stripe onboarding link expired. Opening a new one…"));
           try {
             const result = (await api("payments/connect/onboarding", {
               method: "POST",
@@ -445,9 +446,23 @@ export function PaymentsPanel({ api }: Props) {
           setNotice(
             tr("The Stripe onboarding link expired. Start a new one with the Stripe button below."),
           );
-        })();
+        }
+        return;
       }
-    }
+      // Stripe verifies accounts asynchronously, often without another browser
+      // redirect. Refresh a non-active account on open so a completed account
+      // stops offering "Continue onboarding" (which only replays Stripe's
+      // "Review and confirm" page).
+      const connect = data?.settings?.connect;
+      if (connect?.accountId && connect.chargesEnabled !== true) {
+        try {
+          await api("payments/connect?refresh=1");
+          await load();
+        } catch {
+          // Keep the stored snapshot; the manual button stays available.
+        }
+      }
+    })();
     // `load` only depends on the stable api function.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -720,11 +735,12 @@ export function PaymentsPanel({ api }: Props) {
     : connect?.status === "restricted"
       ? "danger"
       : "warning";
+  const verificationPending = connect?.verificationPending === true && !connected;
   const connectionLabel = connected
     ? tr("Active")
     : connect?.status === "restricted"
       ? tr("Restricted")
-      : connect?.status === "pending"
+      : verificationPending
         ? tr("Pending review")
         : tr("Stripe not connected");
 
@@ -839,9 +855,15 @@ export function PaymentsPanel({ api }: Props) {
             ) : null}
 
             <div className="inline wrap">
-              <button className="btn" type="button" disabled={Boolean(busy)} onClick={() => void connectStripe()}>
-                {connect?.accountId ? tr("Continue Stripe onboarding") : tr("Connect Stripe")}
-              </button>
+              {connected ? null : verificationPending ? (
+                <p className="field-help">
+                  {tr("Stripe has received the information and is reviewing it. Charges turn on automatically once the account is approved; no further action is needed right now.")}
+                </p>
+              ) : (
+                <button className="btn" type="button" disabled={Boolean(busy)} onClick={() => void connectStripe()}>
+                  {connect?.accountId ? tr("Continue Stripe onboarding") : tr("Connect Stripe")}
+                </button>
+              )}
               <button className="btn secondary" type="button" disabled={Boolean(busy)} onClick={() => void refreshConnect()}>
                 {tr("Refresh Stripe status")}
               </button>

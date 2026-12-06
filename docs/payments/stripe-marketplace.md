@@ -214,7 +214,14 @@ broker can reuse that identity to pre-fill step 3.
   completion page.
 - `GET /v1/instances/{id}/connect` returns
   `{ status: not_connected | pending | restricted | active, chargesEnabled,
-  payoutsEnabled, requirementsDue, dashboardUrl? }`.
+  payoutsEnabled, requirementsDue, verificationPending, dashboardUrl? }`.
+- Requirement entries use the v2 fields `awaiting_action_from` and
+  `impact.restricts_capabilities`; `currently_due` and `past_due` entries the
+  admin must fill become `restricted`, while entries Stripe is itself reviewing
+  (`pending_verification`, `awaiting_action_from: stripe`) set
+  `verificationPending` and no longer reopen the hosted onboarding. An account
+  link opened on an already submitted account only shows Stripe's "Review and
+  confirm" page again, so the dashboard shows a review notice instead.
 - `account.updated` and capability events update the broker and emit a
   `connect.updated` event.
 - "Stripe dashboard" button: `accounts.createLoginLink` (Express) so the admin

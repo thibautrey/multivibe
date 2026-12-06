@@ -189,6 +189,7 @@ const catalog: Record<string, string> = {
   "Commission": "Commission",
   "Connect Stripe": "Connecter Stripe",
   "Continue Stripe onboarding": "Continuer l’intégration Stripe",
+  "Stripe has received the information and is reviewing it. Charges turn on automatically once the account is approved; no further action is needed right now.": "Stripe a reçu les informations et les vérifie. Les encaissements s’activeront automatiquement dès que le compte sera approuvé ; aucune action n’est nécessaire pour l’instant.",
   "Activate the marketplace": "Activer la place de marché",
   "Billing stays off until Stripe is connected. The marketplace keeps {rate} commission per payment.": "La facturation reste désactivée tant que Stripe n’est pas connecté. La place de marché retient {rate} de commission par paiement.",
   "One click joins this instance to the MultiVibe marketplace. You then connect your own Stripe account to get paid.": "Un clic suffit pour rejoindre la place de marché MultiVibe. Vous connectez ensuite votre propre compte Stripe pour être payé.",
