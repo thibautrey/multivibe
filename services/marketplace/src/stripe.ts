@@ -11,6 +11,8 @@ export type StripeAccount = {
   charges_enabled: boolean;
   payouts_enabled: boolean;
   requirements: { currently_due: string[] };
+  /** Stripe already holds the information and is reviewing it. */
+  verification_pending?: boolean;
   country?: string;
   livemode: boolean;
 };
@@ -150,6 +152,20 @@ function formBody(value: Record<string, unknown>): string {
   return output.toString();
 }
 
+/**
+ * Stripe v2 reads `include` as an indexed array in the query string. The
+ * `include[]=` shorthand is rejected with `invalid_fields`, which silently
+ * froze every account refresh and left completed accounts "pending".
+ */
+function includeQuery(fields: readonly string[]): string {
+  return fields
+    .map(
+      (field, index) =>
+        `${encodeURIComponent(`include[${index}]`)}=${encodeURIComponent(field)}`,
+    )
+    .join("&");
+}
+
 export type StripeClientOptions = {
   secretKey: string;
   apiVersion?: string;
@@ -223,13 +239,10 @@ export class StripeRestClient implements StripeGateway {
     // server-side in live mode, so it creates the account with the country only
     // and lets Stripe's hosted onboarding collect the legal entity. The instance
     // keeps the display name and email on its side.
-    const query = new URLSearchParams();
-    for (const include of ["configuration.merchant", "requirements"]) {
-      query.append("include[]", include);
-    }
+    const query = includeQuery(["configuration.merchant", "requirements"]);
     const payload = await this.request<Record<string, unknown>>(
       "POST",
-      `/v2/core/accounts?${query.toString()}`,
+      `/v2/core/accounts?${query}`,
       {
         idempotencyKey,
         body: {
@@ -293,9 +306,10 @@ export class StripeRestClient implements StripeGateway {
   }
 
   async retrieveAccount(accountId: string): Promise<StripeAccount> {
+    const query = includeQuery(["configuration.merchant", "requirements", "identity"]);
     const payload = await this.request<Record<string, unknown>>(
       "GET",
-      `/v2/core/accounts/${encodeURIComponent(accountId)}?include[]=configuration.merchant&include[]=requirements&include[]=identity`,
+      `/v2/core/accounts/${encodeURIComponent(accountId)}?${query}`,
     );
     return normalizeAccount(payload, Boolean(payload.livemode));
   }
@@ -440,34 +454,106 @@ function normalizeAccount(payload: Record<string, unknown>, fallbackLivemode: bo
   const merchant = (configuration.merchant ?? {}) as Record<string, unknown>;
   const capabilities = (merchant.capabilities ?? {}) as Record<string, unknown>;
   const card = (capabilities.card_payments ?? {}) as Record<string, unknown>;
+  const balance = (capabilities.stripe_balance ?? {}) as Record<string, unknown>;
+  const payouts = (balance.payouts ?? {}) as Record<string, unknown>;
+  const identity = (payload.identity ?? {}) as Record<string, unknown>;
   const requirements = (payload.requirements ?? {}) as Record<string, unknown>;
   const entries = Array.isArray(requirements.entries)
     ? (requirements.entries as Record<string, unknown>[])
     : [];
-  const due: string[] = [];
+  const due = new Set<string>();
+  let verificationPending = false;
   for (const entry of entries) {
-    const impacted = Array.isArray(entry.impacted_capabilities)
-      ? (entry.impacted_capabilities as unknown[]).map(String)
-      : [];
-    if (entry.awaiting_action && impacted.includes("card_payments")) {
-      due.push(String(entry.description ?? entry.code ?? "requirement"));
+    if (!requirementBlocksCardPayments(entry)) continue;
+    const status = requirementDeadlineStatus(entry);
+    // Stripe is still collecting the requirement: the admin has nothing to
+    // fill, and the account is awaiting verification.
+    if (status === "eventually_due") continue;
+    const awaitedByStripe =
+      entry.awaiting_action_from === "stripe" ||
+      entry.awaiting_action === false;
+    if (awaitedByStripe) {
+      verificationPending = true;
+      continue;
     }
+    if (status === "pending_verification") {
+      verificationPending = true;
+      continue;
+    }
+    if (status === undefined || status === "currently_due" || status === "past_due") {
+      due.add(String(entry.description ?? entry.code ?? "requirement"));
+    }
+  }
+  // Accounts v1 payloads list requirements as flat arrays.
+  if (Array.isArray(requirements.currently_due)) {
+    for (const key of requirements.currently_due as unknown[]) due.add(String(key));
+  }
+  if (
+    Array.isArray(requirements.pending_verification) &&
+    (requirements.pending_verification as unknown[]).length > 0
+  ) {
+    verificationPending = true;
   }
   const chargesEnabled =
     card.status === "active" ||
     (payload.charges_enabled === true);
+  // The identity block stays empty until the admin completes the hosted flow.
+  // Once Stripe holds a legal entity but card payments are not active yet and
+  // nothing is due, the account is under review rather than waiting for input.
+  const submitted =
+    typeof identity.entity_type === "string" && identity.entity_type.length > 0;
   return {
     id: String(payload.id ?? ""),
     charges_enabled: chargesEnabled,
-    payouts_enabled: Boolean(payload.payouts_enabled ?? meridianPayouts(card)),
-    requirements: { currently_due: due },
+    payouts_enabled:
+      payload.payouts_enabled === true ||
+      payouts.status === "active" ||
+      meridianPayouts(card),
+    requirements: { currently_due: [...due] },
+    verification_pending:
+      verificationPending || (submitted && !chargesEnabled && due.size === 0),
     ...(typeof payload.country === "string"
       ? { country: payload.country }
-      : typeof (payload.identity as Record<string, unknown> | undefined)?.country === "string"
-        ? { country: String((payload.identity as Record<string, unknown>).country) }
+      : typeof identity.country === "string"
+        ? { country: identity.country }
         : {}),
     livemode: Boolean(payload.livemode ?? fallbackLivemode),
   };
+}
+
+function requirementDeadlineStatus(entry: Record<string, unknown>): string | undefined {
+  const minimum = entry.minimum_deadline as Record<string, unknown> | undefined;
+  if (typeof minimum?.status === "string") return minimum.status;
+  const impact = entry.impact as Record<string, unknown> | undefined;
+  const restricts = impact?.restricts_capabilities;
+  if (Array.isArray(restricts)) {
+    for (const capability of restricts as Record<string, unknown>[]) {
+      const deadline = capability?.deadline as Record<string, unknown> | undefined;
+      if (typeof deadline?.status === "string") return deadline.status;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * A requirement blocks card payments when Stripe lists `card_payments` among
+ * the capabilities it restricts. Accounts v1 used a flat
+ * `impacted_capabilities` array; entries without impact metadata are kept
+ * because they still block the account.
+ */
+function requirementBlocksCardPayments(entry: Record<string, unknown>): boolean {
+  const impact = entry.impact as Record<string, unknown> | undefined;
+  const restricts = impact?.restricts_capabilities;
+  if (Array.isArray(restricts) && restricts.length > 0) {
+    return (restricts as Record<string, unknown>[]).some(
+      (capability) => String(capability?.capability ?? "") === "card_payments",
+    );
+  }
+  const legacy = entry.impacted_capabilities;
+  if (Array.isArray(legacy) && legacy.length > 0) {
+    return legacy.map(String).includes("card_payments");
+  }
+  return true;
 }
 
 /** v2 exposes payouts through the merchant configuration's status. */

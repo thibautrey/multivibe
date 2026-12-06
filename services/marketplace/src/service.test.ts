@@ -107,6 +107,21 @@ test("connect onboarding creates a direct-charge account and reuses it", async (
   assert.match(status.dashboardUrl ?? "", /dashboard\.stripe\.test/);
 });
 
+test("a submitted account reports verification instead of blocking onboarding", async () => {
+  const { broker, stripe } = setup();
+  const { instance } = await enrolled(broker);
+  const onboarding = await broker.connectOnboarding(instance, {});
+  const account = stripe.accounts.get(onboarding.accountId);
+  assert.ok(account);
+  account.requirements.currently_due = [];
+  account.verification_pending = true;
+
+  const status = await broker.connectStatus(instance, { refresh: true });
+  assert.equal(status.status, "pending");
+  assert.equal(status.verificationPending, true);
+  assert.deepEqual(status.requirementsDue, []);
+});
+
 test("checkout requires an onboarded account and charges the marketplace commission", async () => {
   const { broker, stripe } = setup();
   const { instance } = await enrolled(broker);

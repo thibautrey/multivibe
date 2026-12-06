@@ -75,6 +75,7 @@ export type ConnectStatus = {
   chargesEnabled: boolean;
   payoutsEnabled: boolean;
   requirementsDue: string[];
+  verificationPending?: boolean;
   accountId?: string;
   dashboardUrl?: string;
   updatedAt?: number;
@@ -361,6 +362,7 @@ export class MarketplaceBroker {
         chargesEnabled: created.charges_enabled,
         payoutsEnabled: created.payouts_enabled,
         requirementsDue: created.requirements.currently_due,
+        verificationPending: created.verification_pending === true,
         ...(created.country ? { country: created.country } : {}),
         livemode: instance.livemode,
         updatedAt: this.now(),
@@ -395,13 +397,20 @@ export class MarketplaceBroker {
           chargesEnabled: remote.charges_enabled,
           payoutsEnabled: remote.payouts_enabled,
           requirementsDue: remote.requirements.currently_due,
+          verificationPending: remote.verification_pending === true,
           ...(remote.country ? { country: remote.country } : {}),
           livemode: instance.livemode,
           updatedAt: this.now(),
         };
         await this.store.upsertAccount(account);
-      } catch {
+      } catch (error) {
         // Keep the last known state: a network blip must not revoke billing.
+        // Log it, though: a silently failing refresh used to freeze a fully
+        // onboarded account in "pending" forever.
+        console.warn(
+          "[marketplace] connect refresh failed:",
+          error instanceof Error ? error.message : String(error),
+        );
       }
     }
     if (!account) {
@@ -410,6 +419,7 @@ export class MarketplaceBroker {
         chargesEnabled: false,
         payoutsEnabled: false,
         requirementsDue: [],
+        verificationPending: false,
       };
     }
     let dashboardUrl: string | undefined;
@@ -429,6 +439,7 @@ export class MarketplaceBroker {
       chargesEnabled: account.chargesEnabled,
       payoutsEnabled: account.payoutsEnabled,
       requirementsDue: account.requirementsDue,
+      verificationPending: account.verificationPending === true,
       accountId: account.stripeAccountId,
       ...(dashboardUrl ? { dashboardUrl } : {}),
       updatedAt: account.updatedAt,
@@ -957,6 +968,7 @@ export class MarketplaceBroker {
             chargesEnabled,
             payoutsEnabled: updated.payoutsEnabled,
             requirementsDue: due,
+            verificationPending: updated.verificationPending === true,
           },
           id,
           this.now(),

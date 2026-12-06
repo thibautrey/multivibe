@@ -64,6 +64,7 @@ export type BrokerConnectStatus = {
   chargesEnabled: boolean;
   payoutsEnabled: boolean;
   requirementsDue: string[];
+  verificationPending?: boolean;
   accountId?: string;
   dashboardUrl?: string;
   updatedAt?: number;

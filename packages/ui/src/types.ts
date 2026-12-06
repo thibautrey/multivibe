@@ -828,6 +828,8 @@ export type DashboardConnectStatus = {
   chargesEnabled: boolean;
   payoutsEnabled: boolean;
   requirementsDue: string[];
+  /** Stripe received the file and is reviewing it. */
+  verificationPending?: boolean;
   accountId?: string;
   dashboardUrl?: string;
   updatedAt?: number;
