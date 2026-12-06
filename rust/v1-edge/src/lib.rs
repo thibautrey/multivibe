@@ -1619,7 +1619,31 @@ fn user_session_version(users: &[Value], user_id: &str) -> Option<u64> {
         .map(|user| user.get("sessionVersion").and_then(Value::as_u64).unwrap_or(0))
 }
 
+/// Accounting endpoints stay readable when the member's allowance is spent:
+/// a client cannot display why it is blocked if the quota probe itself returns
+/// 429. Suspension still closes them.
+fn quota_reporting_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/v1/quota"
+            | "/v1/subscription"
+            | "/v1/usage"
+            | "/v1/key"
+            | "/v1/credits"
+            | "/backend-api/wham/usage"
+            | "/api/oauth/usage"
+            | "/user/balance"
+            | "/key/info"
+            | "/api/monitor/usage/quota/limit"
+            | "/copilot_internal/user"
+            | "/v1internal:retrieveUserQuota"
+    )
+}
+
 fn user_access_denied(path: &str, access: UserAccess) -> Option<Response> {
+    if matches!(access, UserAccess::Exhausted) && quota_reporting_path(path) {
+        return None;
+    }
     let (status, message, code) = match access {
         UserAccess::Allowed => return None,
         UserAccess::Suspended => (
@@ -2484,6 +2508,110 @@ fn usage_percent(window: Option<&UsageWindow>) -> Option<f64> {
 
 fn remaining_percent(value: Option<&UsageWindow>) -> Option<f64> {
     usage_percent(value).map(|used| 100.0 - used)
+}
+
+/// Remaining share of one provider window across the accounts this caller may
+/// use. The minimum is the headroom routing itself would consider.
+fn quota_remaining_for(
+    store: &StoreFile,
+    user_id: Option<&str>,
+    window: for<'a> fn(&'a UsageSnapshot) -> Option<&'a UsageWindow>,
+) -> Option<(f64, Option<u64>)> {
+    store
+        .accounts
+        .iter()
+        .filter(|account| {
+            account.enabled
+                && account.local_runtime.is_none()
+                && account.multivibe_cloud != Some(true)
+                && (account.owner_id.is_none() || account.owner_id.as_deref() == user_id)
+        })
+        .filter_map(|account| {
+            let usage = account.usage.as_ref()?;
+            let window = window(usage)?;
+            let remaining = remaining_percent(Some(window))?;
+            Some((remaining, window.reset_at))
+        })
+        .min_by(|left, right| left.0.partial_cmp(&right.0).unwrap_or(Ordering::Equal))
+}
+
+/// Proprietary quota headers for every successful inference response. They
+/// describe the same snapshots the control plane serves; no limit is invented
+/// when a provider reports none, and OpenAI `x-ratelimit-*` headers stay absent
+/// because the edge does not impose a per-key request budget.
+fn apply_quota_surface_headers(
+    response: &mut Response,
+    store: &StoreFile,
+    user_id: Option<&str>,
+) {
+    // A provider response is copied verbatim by the transport. Remove any
+    // header that could impersonate the accounting surface before inserting
+    // the values MultiVibe actually owns.
+    let injected: Vec<HeaderName> = response
+        .headers()
+        .keys()
+        .filter(|name| {
+            name.as_str() == "x-multivibe-plan" || name.as_str().starts_with("x-multivibe-quota-")
+        })
+        .cloned()
+        .collect();
+    for name in injected {
+        response.headers_mut().remove(&name);
+    }
+    if !response.status().is_success() {
+        return;
+    }
+    let insert = |response: &mut Response, name: &'static str, value: String| {
+        if let Ok(value) = HeaderValue::from_str(&value) {
+            response
+                .headers_mut()
+                .insert(HeaderName::from_static(name), value);
+        }
+    };
+    if let Some(name) = user_id
+        .and_then(|id| {
+            store
+                .users
+                .iter()
+                .find(|user| user.get("id").and_then(Value::as_str) == Some(id))
+        })
+        .and_then(|user| user.get("plan"))
+        .and_then(|plan| plan.get("name"))
+        .and_then(Value::as_str)
+        .filter(|name| !name.trim().is_empty())
+    {
+        insert(response, "x-multivibe-plan", name.to_owned());
+    }
+    let windows: [(&'static str, for<'a> fn(&'a UsageSnapshot) -> Option<&'a UsageWindow>); 3] = [
+        ("5h", |usage| usage.primary.as_ref()),
+        ("weekly", |usage| usage.secondary.as_ref()),
+        ("monthly", |usage| usage.monthly.as_ref()),
+    ];
+    for (label, pick) in windows {
+        let Some((remaining, reset_at)) = quota_remaining_for(store, user_id, pick) else {
+            continue;
+        };
+        let header = match label {
+            "5h" => "x-multivibe-quota-5h-remaining-percent",
+            "weekly" => "x-multivibe-quota-weekly-remaining-percent",
+            _ => "x-multivibe-quota-monthly-remaining-percent",
+        };
+        insert(response, header, format!("{remaining:.2}"));
+        let reset_header = match label {
+            "5h" => "x-multivibe-quota-5h-reset",
+            "weekly" => "x-multivibe-quota-weekly-reset",
+            _ => "x-multivibe-quota-monthly-reset",
+        };
+        if let Some(reset_at) = reset_at
+            && let Some(instant) = DateTime::<Utc>::from_timestamp_millis(reset_at as i64)
+        {
+            insert(
+                response,
+                reset_header,
+                instant.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            );
+        }
+    }
 }
 
 fn account_headroom(account: &Account) -> Option<f64> {
@@ -15230,6 +15358,7 @@ async fn inference_handler(State(state): State<EdgeState>, req: Request<Body>) -
             HeaderName::from_static("x-should-retry"), HeaderValue::from_static("false"),
         );
     }
+    apply_quota_surface_headers(&mut response, &store, auth.user_id.as_deref());
     response
 }
 
@@ -20365,6 +20494,14 @@ async fn fallback_handler(State(state): State<EdgeState>, req: Request<Body>) ->
             _ => {}
         }
     }
+    forward_to_control_plane(&state, req).await
+}
+
+/// Forward a request to the loopback control plane, preserving its method,
+/// query, body and end-to-end headers. Used by the accounting compatibility
+/// routes and by the dashboard fallback; hop-by-hop headers never cross.
+async fn forward_to_control_plane(state: &EdgeState, req: Request<Body>) -> Response {
+    let path = req.uri().path().to_owned();
     let target = format!(
         "{}{}",
         trim_slashes(&state.config.node_control_plane_url),
@@ -20434,6 +20571,31 @@ async fn fallback_handler(State(state): State<EdgeState>, req: Request<Body>) ->
     response_builder
         .body(Body::from_stream(body))
         .unwrap_or_else(|_| Response::new(Body::empty()))
+}
+
+/// Compatibility accounting paths are served by the control plane, which owns
+/// the subscription, wallet and quota rules. The edge authorizes the API key
+/// first so an unknown path never reaches the loopback listener, then relays
+/// the response unchanged.
+async fn quota_surface_proxy(State(state): State<EdgeState>, req: Request<Body>) -> Response {
+    let path = req.uri().path().to_owned();
+    let headers = req.headers().clone();
+    let store = match state.store.snapshot_shared().await {
+        Ok(store) => store,
+        Err(error) => {
+            return error_response(StatusCode::SERVICE_UNAVAILABLE, error, "store_unavailable");
+        }
+    };
+    if let Err(mut response) = state.authorize(&headers, &path, &store) {
+        if response.status() == StatusCode::UNAUTHORIZED {
+            response.headers_mut().insert(
+                header::WWW_AUTHENTICATE,
+                HeaderValue::from_static("Bearer realm=\"multivibe\""),
+            );
+        }
+        return response;
+    }
+    forward_to_control_plane(&state, req).await
 }
 
 fn internal_control_authorized(headers: &HeaderMap, config: &EdgeConfig) -> bool {
@@ -20630,6 +20792,22 @@ fn build_base_router(state: &EdgeState) -> Router<EdgeState> {
         )
         .route("/v1/realtime/voices", get(realtime_voices_handler))
         .route("/v1/settings/voices", get(realtime_voices_handler))
+        // Accounting compatibility surface. Each shape is rendered by the
+        // control plane from one normalized quota snapshot.
+        .route("/v1/quota", get(quota_surface_proxy))
+        .route("/v1/subscription", get(quota_surface_proxy))
+        .route("/v1/usage", get(quota_surface_proxy))
+        .route("/v1/key", get(quota_surface_proxy))
+        .route("/v1/credits", get(quota_surface_proxy))
+        .route("/api/oauth/usage", get(quota_surface_proxy))
+        .route("/user/balance", get(quota_surface_proxy))
+        .route("/key/info", get(quota_surface_proxy))
+        .route("/api/monitor/usage/quota/limit", get(quota_surface_proxy))
+        .route("/copilot_internal/user", get(quota_surface_proxy))
+        .route(
+            "/v1internal:retrieveUserQuota",
+            get(quota_surface_proxy).post(quota_surface_proxy),
+        )
         .route("/v1/capacity", get(capacity_handler))
         .route("/v1/admission", post(admission_handler))
         .route("/v1/admission/{lease}", get(admission_lease_handler))
@@ -20660,11 +20838,18 @@ fn build_base_router(state: &EdgeState) -> Router<EdgeState> {
 /// Public HTTP router. The ChatGPT backend relay is intentionally absent here:
 /// it must only be exposed by the dedicated TLS listener (`build_relay_router`).
 pub fn build_router(state: EdgeState) -> Router {
-    build_base_router(&state).with_state(state)
+    build_base_router(&state)
+        // The public listener serves the aggregate quota snapshot here so
+        // clients that probe the Codex path have a chance to work. The TLS
+        // relay keeps its own pass-through route and is unaffected.
+        .route("/backend-api/wham/usage", get(quota_surface_proxy))
+        .with_state(state)
 }
 
-/// TLS router used by the optional backend relay listener. It serves the same
-/// routes as the public router plus the `/backend-api/*` pass-through.
+/// TLS router used by the optional backend relay listener. It serves the shared
+/// routes plus the `/backend-api/*` pass-through. The public-only aggregate
+/// `/backend-api/wham/usage` route is intentionally absent so the relay keeps
+/// forwarding Codex's real identity, plan and quota payload.
 pub fn build_relay_router(state: EdgeState) -> Router {
     build_base_router(&state)
         .route("/backend-api", any(backend_relay::backend_relay_handler))
@@ -20930,6 +21115,191 @@ mod tests {
         assert_eq!(result.status(), StatusCode::BAD_GATEWAY);
         let body: Value = result.json().await.unwrap();
         assert_eq!(body["error"]["code"], "invalid_upstream_response");
+
+        runtime_task.abort();
+        edge_task.abort();
+        let _ = fs::remove_file(store_path).await;
+        let _ = fs::remove_file(jobs_path).await;
+    }
+
+    #[test]
+    fn exhausted_members_can_still_read_the_accounting_surface() {
+        assert!(user_access_denied("/v1/quota", UserAccess::Exhausted).is_none());
+        assert!(user_access_denied("/v1/usage", UserAccess::Exhausted).is_none());
+        assert!(user_access_denied("/v1/chat/completions", UserAccess::Exhausted).is_some());
+        assert!(user_access_denied("/v1/quota", UserAccess::Suspended).is_some());
+    }
+
+    #[test]
+    fn quota_headers_report_the_binding_window_and_plan() {
+        let mut first = account("quota-first");
+        first.usage = Some(UsageSnapshot {
+            primary: Some(UsageWindow { used_percent: Some(30.0), reset_at: Some(1_800_000_000_000), window_seconds: Some(18_000) }),
+            secondary: Some(UsageWindow { used_percent: Some(60.0), reset_at: None, window_seconds: Some(604_800) }),
+            ..UsageSnapshot::default()
+        });
+        let mut other = account("quota-other");
+        other.owner_id = Some("usr_other".to_owned());
+        other.usage = Some(UsageSnapshot {
+            primary: Some(UsageWindow { used_percent: Some(99.0), reset_at: None, window_seconds: Some(18_000) }),
+            ..UsageSnapshot::default()
+        });
+        let mut store = store_with_accounts(vec![first, other]);
+        store.users = vec![json!({"id": "usr_member", "plan": {"name": "Pro"}})];
+        let mut response = Response::new(Body::empty());
+        response
+            .headers_mut()
+            .insert("x-multivibe-plan", HeaderValue::from_static("Impersonated"));
+        response.headers_mut().insert(
+            "x-multivibe-quota-5h-remaining-percent",
+            HeaderValue::from_static("100.00"),
+        );
+        apply_quota_surface_headers(&mut response, &store, Some("usr_member"));
+        assert_eq!(response.headers()["x-multivibe-plan"], "Pro");
+        assert_eq!(
+            response.headers()["x-multivibe-quota-5h-remaining-percent"],
+            "70.00"
+        );
+        assert_eq!(
+            response.headers()["x-multivibe-quota-weekly-remaining-percent"],
+            "40.00"
+        );
+        assert_eq!(
+            response.headers()["x-multivibe-quota-5h-reset"],
+            "2027-01-15T08:00:00Z"
+        );
+    }
+
+    #[tokio::test]
+    async fn relay_router_keeps_forwarding_wham_usage() {
+        let runtime = Router::new().route(
+            "/backend-api/wham/usage",
+            get(|| async {
+                Json(json!({
+                    "marker": "relay",
+                    "rate_limit": {"allowed": true, "limit_reached": false}
+                }))
+            }),
+        );
+        let (runtime_url, runtime_task) = start_server(runtime).await;
+        let store_path = temporary_path("relay-wham-store");
+        let jobs_path = temporary_path("relay-wham-jobs");
+        fs::write(&store_path, serde_json::to_vec(&store_with_accounts(vec![])).unwrap())
+            .await
+            .unwrap();
+        let mut config = EdgeConfig::default();
+        config.store_path = store_path.clone();
+        config.jobs_path = jobs_path.clone();
+        config.chatgpt_base_url = runtime_url;
+        let (url, edge_task) =
+            start_server(build_relay_router(EdgeState::new(config).await.unwrap())).await;
+        let response = reqwest::Client::new()
+            .get(format!("{url}/backend-api/wham/usage"))
+            .bearer_auth("chatgpt-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["marker"], "relay");
+        runtime_task.abort();
+        edge_task.abort();
+        let _ = fs::remove_file(store_path).await;
+        let _ = fs::remove_file(jobs_path).await;
+    }
+
+    #[tokio::test]
+    async fn quota_surface_routes_authorize_and_forward_to_the_control_plane() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let runtime = Router::new()
+            .route("/v1/quota", get(move |headers: HeaderMap| {
+                let counter = counter.clone();
+                async move {
+                    assert_eq!(headers["authorization"], "Bearer secret");
+                    counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Json(json!({
+                        "version": "quota-v1",
+                        "entries": [{
+                            "kind": "value", "name": "Quota", "resultType": "status", "value": "ok"
+                        }]
+                    }))
+                }
+            }))
+            .route("/backend-api/wham/usage", get(|| async {
+                Json(json!({"plan_type": "pro", "rate_limit": {"allowed": true}}))
+            }))
+            .route("/api/oauth/usage", get(|| async {
+                Json(json!({"five_hour": null, "seven_day": null}))
+            }))
+            .route("/v1internal:retrieveUserQuota", post(|| async {
+                Json(json!({"buckets": []}))
+            }));
+        let (runtime_url, runtime_task) = start_server(runtime).await;
+        let store_path = temporary_path("quota-surface-store");
+        let jobs_path = temporary_path("quota-surface-jobs");
+        fs::write(&store_path, serde_json::to_vec(&store_with_accounts(vec![])).unwrap())
+            .await
+            .unwrap();
+        let mut config = EdgeConfig::default();
+        config.store_path = store_path.clone();
+        config.jobs_path = jobs_path.clone();
+        config.node_control_plane_url = runtime_url;
+        config.configured_api_keys = vec![("test".to_owned(), "secret".to_owned())];
+        let (url, edge_task) = start_server(build_router(EdgeState::new(config).await.unwrap())).await;
+        let client = reqwest::Client::new();
+
+        let unauthorized = client.get(format!("{url}/v1/quota")).send().await.unwrap();
+        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            unauthorized.headers()["www-authenticate"],
+            "Bearer realm=\"multivibe\""
+        );
+
+        let quota = client
+            .get(format!("{url}/v1/quota"))
+            .bearer_auth("secret")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(quota.status(), StatusCode::OK);
+        assert_eq!(quota.json::<Value>().await.unwrap()["version"], "quota-v1");
+
+        let wham = client
+            .get(format!("{url}/backend-api/wham/usage"))
+            .bearer_auth("secret")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wham.status(), StatusCode::OK);
+        assert_eq!(wham.json::<Value>().await.unwrap()["plan_type"], "pro");
+
+        let anthropic = client
+            .get(format!("{url}/api/oauth/usage"))
+            .bearer_auth("secret")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(anthropic.status(), StatusCode::OK);
+
+        let gemini = client
+            .post(format!("{url}/v1internal:retrieveUserQuota"))
+            .bearer_auth("secret")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(gemini.status(), StatusCode::OK);
+
+        let unknown = client
+            .get(format!("{url}/v1/not-a-quota-route"))
+            .bearer_auth("secret")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+        // The unknown path is answered by the edge and never reaches the
+        // control plane, which saw exactly the two compatibility requests.
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 
         runtime_task.abort();
         edge_task.abort();

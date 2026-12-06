@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { AccountStore } from "./store.js";
+import { periodStartFor } from "./users.js";
 import type { Account, ModelAlias } from "./types.js";
 
 test("a mutation arriving during a flush is included before the flush resolves", async () => {
@@ -550,7 +551,7 @@ test("usage spends the period allowance before the prepaid wallet", async (t) =>
   t.after(() => fs.rm(directory, { recursive: true, force: true }));
   const store = new AccountStore(path.join(directory, "accounts.json"));
   await store.init();
-  const periodStart = "2026-11-01T00:00:00.000Z";
+  const periodStart = periodStartFor("month");
   await store.addUser({
     id: "usr_wallet",
     email: "wallet@example.com",
@@ -598,7 +599,7 @@ test("a replayed trace id is accounted once", async (t) => {
     role: "member",
     status: "active",
     quota: { period: "month" },
-    usage: { periodStart: "2026-11-01T00:00:00.000Z", requests: 0, tokens: 0, costUsd: 0 },
+    usage: { periodStart: periodStartFor("month"), requests: 0, tokens: 0, costUsd: 0 },
     walletUsd: 10,
     createdAt: 1,
     updatedAt: 1,
@@ -629,13 +630,14 @@ test("recorded usage keeps the input, cached and output split", async (t) => {
   t.after(() => fs.rm(directory, { recursive: true, force: true }));
   const store = new AccountStore(path.join(directory, "accounts.json"));
   await store.init();
+  const periodStart = periodStartFor("month");
   await store.addUser({
     id: "usr_split",
     email: "split@example.com",
     role: "member",
     status: "active",
     quota: { period: "month" },
-    usage: { periodStart: "2026-11-01T00:00:00.000Z", requests: 0, tokens: 0, costUsd: 0 },
+    usage: { periodStart, requests: 0, tokens: 0, costUsd: 0 },
     createdAt: 1,
     updatedAt: 1,
   });
@@ -645,7 +647,7 @@ test("recorded usage keeps the input, cached and output split", async (t) => {
     role: "member",
     status: "active",
     quota: { period: "month" },
-    usage: { periodStart: "2026-11-01T00:00:00.000Z", requests: 0, tokens: 0, costUsd: 0 },
+    usage: { periodStart, requests: 0, tokens: 0, costUsd: 0 },
     createdAt: 1,
     updatedAt: 1,
   });
@@ -689,7 +691,7 @@ test("a wallet-only account consumes the wallet and stops at zero", async (t) =>
     role: "member",
     status: "active",
     quota: { period: "month" },
-    usage: { periodStart: "2026-11-01T00:00:00.000Z", requests: 0, tokens: 0, costUsd: 0 },
+    usage: { periodStart: periodStartFor("month"), requests: 0, tokens: 0, costUsd: 0 },
     walletUsd: 1,
     createdAt: 1,
     updatedAt: 1,
@@ -715,7 +717,7 @@ test("a broker payment credits the wallet once and survives a ledger rotation", 
     role: "member",
     status: "active",
     quota: { period: "month" },
-    usage: { periodStart: "2026-11-01T00:00:00.000Z", requests: 0, tokens: 0, costUsd: 0 },
+    usage: { periodStart: periodStartFor("month"), requests: 0, tokens: 0, costUsd: 0 },
     createdAt: 1,
     updatedAt: 1,
   });
@@ -761,7 +763,7 @@ test("refunds are proportional, monotonic and can overdraw the wallet", async (t
     role: "member",
     status: "active",
     quota: { period: "month" },
-    usage: { periodStart: "2026-11-01T00:00:00.000Z", requests: 0, tokens: 0, costUsd: 0 },
+    usage: { periodStart: periodStartFor("month"), requests: 0, tokens: 0, costUsd: 0 },
     createdAt: 1,
     updatedAt: 1,
   });
