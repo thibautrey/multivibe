@@ -1,9 +1,35 @@
+import type { Account } from "./types.js";
 import type { TraceEntry } from "./traces.js";
 
 export type UserUsageQuery = (
   action: string,
   args: Record<string, unknown>,
 ) => Promise<unknown>;
+
+/** Minimal account view needed to resolve which member paid for an attempt. */
+export type UsageAccount = Pick<Account, "id" | "ownerId">;
+
+/**
+ * Whether the provider account that served this attempt belongs to the
+ * requesting member. Such usage runs on the member's own upstream credentials,
+ * so it must never consume their MultiVibe allowance or prepaid wallet.
+ *
+ * An absent `ownerId` is the shared pool, and an unknown `accountId` (deleted
+ * account, stale trace) is billed: only a positive match exempts usage, so a
+ * missing record can never turn shared inference into free inference.
+ */
+export function traceServedByOwnAccount(
+  trace: Pick<TraceEntry, "accountId" | "userId">,
+  accounts: Iterable<UsageAccount>,
+): boolean {
+  if (!trace.userId || !trace.accountId) return false;
+  for (const account of accounts) {
+    if (account.id === trace.accountId) {
+      return account.ownerId !== undefined && account.ownerId === trace.userId;
+    }
+  }
+  return false;
+}
 
 /**
  * Quota delta for one completed trace. Attempts carry the tokens and the
@@ -12,8 +38,15 @@ export type UserUsageQuery = (
  * `tokensInput` already includes the cached part; `tokensInputCached` is the
  * subset the provider served from its prompt cache, kept separately so the
  * dashboard can show where the volume came from.
+ *
+ * `billMember` is false when the attempt was served by the member's own
+ * provider account: the request and tokens remain observable, but no priced
+ * cost is recorded, so the allowance and wallet are not debited.
  */
-export function userUsageDelta(trace: TraceEntry): {
+export function userUsageDelta(
+  trace: TraceEntry,
+  options: { billMember?: boolean } = {},
+): {
   requests: number;
   tokens: number;
   tokensInput: number;
@@ -22,14 +55,29 @@ export function userUsageDelta(trace: TraceEntry): {
   costUsd: number;
 } {
   const isAttempt = !trace.traceKind || trace.traceKind === "upstream-attempt";
+  const billMember = options.billMember !== false;
   return {
     requests: trace.traceKind === "client-request" ? 1 : 0,
     tokens: isAttempt ? trace.tokensTotal ?? 0 : 0,
     tokensInput: isAttempt ? Math.max(0, trace.tokensInput ?? 0) : 0,
     tokensInputCached: isAttempt ? Math.max(0, trace.tokensInputCached ?? 0) : 0,
     tokensOutput: isAttempt ? Math.max(0, trace.tokensOutput ?? 0) : 0,
-    costUsd: isAttempt ? trace.costUsd ?? 0 : 0,
+    costUsd: isAttempt && billMember ? trace.costUsd ?? 0 : 0,
   };
+}
+
+/**
+ * Member accounting delta: bill only attempts served by the shared pool. A
+ * trace served by an account the member owns adds tokens and requests but no
+ * cost, which keeps their balance and period allowance untouched.
+ */
+export function memberUsageDelta(
+  trace: TraceEntry,
+  accounts: Iterable<UsageAccount>,
+): ReturnType<typeof userUsageDelta> {
+  return userUsageDelta(trace, {
+    billMember: !traceServedByOwnAccount(trace, accounts),
+  });
 }
 
 export type UserTokenBreakdown = {
