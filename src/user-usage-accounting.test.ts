@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import {
   backfillUserTokenBreakdown,
   drainUserUsage,
+  memberUsageDelta,
+  traceServedByOwnAccount,
   userUsageDelta,
 } from "./user-usage-accounting.js";
 import type { TraceEntry } from "./traces.js";
@@ -142,6 +144,44 @@ test("usage deltas keep attempts and client requests distinct", () => {
       tokensOutput: 3,
       costUsd: 0.01,
     },
+  );
+});
+
+test("usage served by the member's own provider account is never billed", () => {
+  const accounts = [
+    { id: "acct_own", ownerId: "usr_a" },
+    { id: "acct_shared" },
+    { id: "acct_peer", ownerId: "usr_b" },
+  ];
+  const attempt = trace("own", "usr_a", { accountId: "acct_own", costUsd: 0.42 });
+
+  assert.equal(traceServedByOwnAccount(attempt, accounts), true);
+  // Tokens and requests stay observable; only the priced cost is suppressed.
+  assert.deepEqual(memberUsageDelta(attempt, accounts), {
+    requests: 0,
+    tokens: 15,
+    tokensInput: 10,
+    tokensInputCached: 0,
+    tokensOutput: 5,
+    costUsd: 0,
+  });
+});
+
+test("shared, peer-owned and unknown accounts keep billing the member", () => {
+  const accounts = [{ id: "acct_shared" }, { id: "acct_peer", ownerId: "usr_b" }];
+  for (const [accountId, label] of [
+    ["acct_shared", "shared pool"],
+    ["acct_peer", "another member"],
+    ["acct_deleted", "deleted account"],
+  ] as const) {
+    const attempt = trace(label, "usr_a", { accountId, costUsd: 0.42 });
+    assert.equal(traceServedByOwnAccount(attempt, accounts), false, label);
+    assert.equal(memberUsageDelta(attempt, accounts).costUsd, 0.42, label);
+  }
+  // An unattributed trace cannot prove ownership either.
+  assert.equal(
+    traceServedByOwnAccount(trace("anonymous", undefined, { accountId: "acct_own" }), accounts),
+    false,
   );
 });
 

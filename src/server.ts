@@ -53,7 +53,7 @@ import { createTraceManager } from "./traces.js";
 import {
   backfillUserTokenBreakdown,
   drainUserUsage,
-  userUsageDelta,
+  memberUsageDelta,
 } from "./user-usage-accounting.js";
 import { MultivibeTeamSyncService } from "./team-sync.js";
 import { AccountStoreManagedEnrollmentInstaller, ManagedTeamEnrollmentService } from "./managed-team-enrollment.js";
@@ -382,7 +382,12 @@ const traceManager = createTraceManager({
     if (trace.userId) {
       // Quota accounting: one client request, and the provider attempt's tokens
       // and priced cost. Attempts carry the usage; client traces carry the count.
-      store.recordUserUsage(trace.userId, userUsageDelta(trace), trace.id);
+      // A member's own provider account pays upstream, so it is never billed.
+      store.recordUserUsage(
+        trace.userId,
+        memberUsageDelta(trace, store.getCachedAccounts()),
+        trace.id,
+      );
     }
     const principal = trace.application
       ? store.getCachedProxyApiKeys().find((entry) => entry.application === trace.application)?.principal
@@ -432,7 +437,13 @@ function reconcileUserUsage(): Promise<void> {
   userUsageSync = drainUserUsage({
     query,
     record: (trace) => {
-      if (trace.userId) store.recordUserUsage(trace.userId, userUsageDelta(trace), trace.id);
+      if (trace.userId) {
+        store.recordUserUsage(
+          trace.userId,
+          memberUsageDelta(trace, store.getCachedAccounts()),
+          trace.id,
+        );
+      }
     },
     flush: () => store.flushIfDirty(),
   })

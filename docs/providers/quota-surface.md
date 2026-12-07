@@ -159,6 +159,9 @@ wallet or provider credit.
   separate.
 - `spend` reports the caller's billed usage. A shared-pool view reports the
   provider-account spend snapshots instead; the two are never added together.
+  Usage served by an account the member owns is excluded: it runs on the
+  member's own upstream credentials, so it never debits their allowance or
+  prepaid wallet.
 
 A member key is scoped to ownerless shared accounts plus accounts that member
 owns, because shared accounts are what the router can use for that member. The
