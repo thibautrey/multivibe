@@ -132,7 +132,7 @@ English subject, an HTML alternative and a plain-text alternative.
 | `credit_added` | `{ amountUsd, balanceUsd?, note?, ctaUrl? }` | `Credit added to your MultiVibe account` |
 | `spend_limit_reached` | `{ limitUsd, spentUsd?, periodLabel?, ctaUrl? }` | `You reached your MultiVibe spend limit` |
 | `test_email` | `{ ctaUrl? }` | `Your MultiVibe email notifications are working` |
-| `onboarding_connect_provider` | `{ ctaUrl?, unsubscribeUrl? }` | `Connect your own AI provider accounts` |
+| `onboarding_connect_provider` | `{ ctaUrl?, unsubscribeUrl? }` | `One place for all your AI accounts` |
 | `onboarding_create_api_key` | `{ ctaUrl?, unsubscribeUrl? }` | `Create your first MultiVibe API key` |
 | `onboarding_first_request` | `{ ctaUrl?, unsubscribeUrl? }` | `Make your first request through MultiVibe` |
 | `onboarding_explore_features` | `{ ctaUrl?, unsubscribeUrl? }` | `Get more out of MultiVibe` |
