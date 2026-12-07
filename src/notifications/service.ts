@@ -11,6 +11,7 @@ import {
 import { renderNotification } from "./templates.js";
 import { createSmtpTransport } from "./transport.js";
 import { sendGmailMessage } from "./google.js";
+import { publishInApp } from "./in-app.js";
 import type {
   EmailMessage,
   EmailTransport,
@@ -120,6 +121,10 @@ export class NotificationService {
     userId: string,
     event: NotificationEvent,
   ): Promise<NotificationResult> {
+    // The in-app channel is independent of email: a member who never configured
+    // a mailbox still sees the warning in a connected client, and a skipped or
+    // failed email never hides it.
+    publishInApp(userId, event);
     const config = await this.config();
     const unavailable = unavailableReason(config);
     if (unavailable) {

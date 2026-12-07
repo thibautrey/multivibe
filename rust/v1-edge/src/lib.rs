@@ -1619,10 +1619,12 @@ fn user_session_version(users: &[Value], user_id: &str) -> Option<u64> {
         .map(|user| user.get("sessionVersion").and_then(Value::as_u64).unwrap_or(0))
 }
 
-/// Accounting endpoints stay readable when the member's allowance is spent:
-/// a client cannot display why it is blocked if the quota probe itself returns
-/// 429. Suspension still closes them.
-fn quota_reporting_path(path: &str) -> bool {
+/// Read-only account endpoints stay readable when the member's allowance is
+/// spent: a client cannot display why it is blocked if the quota probe itself
+/// returns 429, and it must still be able to fetch its provider config and
+/// receive the notification saying the quota ran out. Suspension still closes
+/// them.
+fn readable_when_exhausted(path: &str) -> bool {
     matches!(
         path,
         "/v1/quota"
@@ -1630,6 +1632,9 @@ fn quota_reporting_path(path: &str) -> bool {
             | "/v1/usage"
             | "/v1/key"
             | "/v1/credits"
+            | "/v1/opencode/config"
+            | "/v1/notifications"
+            | "/v1/notifications/stream"
             | "/backend-api/wham/usage"
             | "/api/oauth/usage"
             | "/user/balance"
@@ -1641,7 +1646,7 @@ fn quota_reporting_path(path: &str) -> bool {
 }
 
 fn user_access_denied(path: &str, access: UserAccess) -> Option<Response> {
-    if matches!(access, UserAccess::Exhausted) && quota_reporting_path(path) {
+    if matches!(access, UserAccess::Exhausted) && readable_when_exhausted(path) {
         return None;
     }
     let (status, message, code) = match access {
@@ -20799,6 +20804,11 @@ fn build_base_router(state: &EdgeState) -> Router<EdgeState> {
         .route("/v1/usage", get(quota_surface_proxy))
         .route("/v1/key", get(quota_surface_proxy))
         .route("/v1/credits", get(quota_surface_proxy))
+        // OpenCode provisioning and client notifications are rendered by the
+        // control plane; the edge only authorizes the key before relaying.
+        .route("/v1/opencode/config", get(quota_surface_proxy))
+        .route("/v1/notifications", get(quota_surface_proxy))
+        .route("/v1/notifications/stream", get(quota_surface_proxy))
         .route("/api/oauth/usage", get(quota_surface_proxy))
         .route("/user/balance", get(quota_surface_proxy))
         .route("/key/info", get(quota_surface_proxy))

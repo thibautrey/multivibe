@@ -1,0 +1,35 @@
+{
+  "name": "@multivibe/opencode",
+  "version": "0.1.0",
+  "description": "MultiVibe notifications for the OpenCode terminal UI.",
+  "type": "module",
+  "license": "Apache-2.0",
+  "exports": {
+    "./tui": "./tui.js"
+  },
+  "files": [
+    "tui.js",
+    "client.js",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "peerDependencies": {
+    "@opencode/plugin": ">=2.4.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/thibautrey/multivibe.git",
+    "directory": "plugins/opencode-multivibe"
+  },
+  "homepage": "https://github.com/thibautrey/multivibe/tree/main/plugins/opencode-multivibe",
+  "bugs": {
+    "url": "https://github.com/thibautrey/multivibe/issues"
+  },
+  "keywords": [
+    "opencode",
+    "multivibe",
+    "notifications"
+  ]
+}

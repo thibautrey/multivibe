@@ -30,6 +30,9 @@ and credits, Codex WHAM, Anthropic OAuth usage, DeepSeek balance, LiteLLM key
 info, Z.ai, Copilot and Gemini shapes, plus native `/v1/usage` and
 `/v1/subscription` views.
 
+OpenCode clients can also discover the instance and configure themselves: see
+[OpenCode plug-and-play provider](opencode-provisioning.md).
+
 The implementation is verified with mocked transports and source-based fixtures, plus API/web builds and repository tests. No authenticated customer inference or quota requests were made. Copilot and Qwen quota endpoints are internal interfaces; MiniMax and Mammouth response schemas partly rely on public client implementations. Account entitlements and those contracts require a live refresh after connecting.
 
 ## Additional gateways, inference services and cloud platforms
