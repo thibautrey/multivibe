@@ -1260,10 +1260,11 @@ export class AccountStore {
   private applyLowBalanceDecision(user: User, remainingUsd: number | undefined): void {
     const decision = lowBalanceDecision(user, remainingUsd);
     if (decision.action === "none") return;
-    // The server always installs a notifier, because the in-app channel is
-    // independent of email. The instance-wide kill switch is applied inside the
-    // notifier, so the crossing is consumed once and a later enable does not
-    // email a member whose balance never moved again.
+    // An embedder without a notifier cannot deliver anything, so the crossing
+    // stays unconsumed. The server always installs one because the in-app
+    // channel does not depend on email, and applies the instance-wide email
+    // kill switch inside it: the crossing is then consumed once, so a later
+    // enable does not email a member whose balance never moved again.
     if (decision.action === "notify" && !this.lowBalanceNotifier) return;
     const current = user.lowBalanceEmails ?? {};
     let notice: LowBalanceAlertNotice | undefined;

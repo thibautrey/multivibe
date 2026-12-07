@@ -145,6 +145,10 @@ test("device authorization is approved once and then refuses replay", () => {
   clock += 11 * 60 * 1000;
   assert.deepEqual(devices.poll(expiring.deviceCode), { status: "expired" });
   assert.equal(devices.approve(expiring.userCode, { apiKey: "mv_late" }), "expired");
+  assert.equal(devices.deny(expiring.userCode), "expired");
+
+  const stale = devices.create();
+  assert.equal(devices.deny(stale.userCode), "denied");
 
   const paced = devices.create();
   assert.deepEqual(devices.poll(paced.deviceCode), { status: "pending" });
@@ -189,6 +193,14 @@ test("public origin prefers the pinned value and never guesses the wrong scheme"
   // A local instance stays reachable without TLS.
   assert.equal(openCodeOriginFor(request({ host: "127.0.0.1:1455" }), {}), "http://127.0.0.1:1455");
   assert.equal(openCodeOriginFor(request({ host: "localhost:1455" }), {}), "http://localhost:1455");
+  assert.equal(openCodeOriginFor(request({ host: "[::1]:1455" }), {}), "http://[::1]:1455");
+  // Only http and https are honoured; anything else falls back to the heuristic.
+  for (const proto of ["javascript", "file", "https, http", ""]) {
+    assert.equal(
+      openCodeOriginFor(request({ host: "app.example.com", "x-forwarded-proto": proto }), {}),
+      "https://app.example.com",
+    );
+  }
   assert.throws(() => openCodeOriginFor(request({}), {}), /public origin/u);
 });
 
@@ -418,4 +430,33 @@ test("the approval page refuses to be framed", async (t) => {
   assert.equal(page.headers.get("x-frame-options"), "DENY");
   assert.match(page.headers.get("content-security-policy") ?? "", /frame-ancestors 'none'/u);
   assert.equal(page.headers.get("referrer-policy"), "no-referrer");
+});
+
+test("a denial of an expired code reports the expiry instead of a rejection", async (t) => {
+  const store = deviceStore();
+  let clock = NOW;
+  const devices = new OpenCodeDeviceAuthorizations({ now: () => clock, intervalSeconds: 1 });
+  const options = {
+    store,
+    edgeBaseUrl: "http://127.0.0.1:9",
+    publicOrigin: "https://app.example.com",
+    devices,
+    memberForRequest: () => ({ userId: "usr_member" }),
+    now: () => clock,
+  };
+  const app = express();
+  app.use(express.json());
+  app.use("/admin/opencode", createOpenCodeApprovalRouter(options));
+  const server = await listen(app);
+  t.after(server.close);
+
+  const authorization = devices.create();
+  clock += 11 * 60 * 1000;
+  const response = await fetch(`${server.base}/admin/opencode/device/deny`, {
+    method: "POST",
+    headers: { "content-type": "application/json", accept: "application/json" },
+    body: JSON.stringify({ code: authorization.userCode }),
+  });
+  assert.equal(response.status, 409);
+  assert.match(((await response.json()) as any).error, /expired/u);
 });

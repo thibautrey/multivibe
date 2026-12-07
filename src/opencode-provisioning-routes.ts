@@ -45,7 +45,7 @@ export type OpenCodeProvisioningOptions = {
       code: string,
       binding: { userId?: string; application?: string; apiKey: string },
     ): "approved" | "unknown" | "expired" | "already_resolved";
-    deny(code: string): "denied" | "unknown" | "already_resolved";
+    deny(code: string): "denied" | "unknown" | "expired" | "already_resolved";
     validate(code: string): "approvable" | "unknown" | "expired" | "already_resolved";
     poll(deviceCode: string):
       | { status: "pending" }
@@ -403,6 +403,15 @@ export function createOpenCodeApprovalRouter(
     }
     const outcome = options.devices.deny(code);
     res.setHeader("cache-control", "no-store");
+    if (outcome === "expired") {
+      res.status(409);
+      if (wantsHtml(req)) {
+        return res.type("html").send(
+          renderDeviceApprovalPage({ code, error: "This code expired. Nothing was approved.", signedIn: true }),
+        );
+      }
+      return res.json({ error: "This code expired." });
+    }
     if (outcome === "unknown") {
       res.status(404);
       if (wantsHtml(req)) {

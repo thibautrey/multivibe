@@ -141,6 +141,7 @@ export function startNotificationStream(input) {
     controller = new AbortController();
     let failure;
     let clean = false;
+    let openedAt = 0;
     try {
       const response = await fetchImpl(`${baseUrl}/v1/notifications/stream`, {
         headers: { authorization: `Bearer ${apiKey}`, accept: "text/event-stream" },
@@ -152,6 +153,7 @@ export function startNotificationStream(input) {
         throw error;
       }
       attempt = 0;
+      openedAt = Date.now();
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
       const parser = createSseParser();
@@ -189,9 +191,11 @@ export function startNotificationStream(input) {
       onError?.(failure);
       return;
     }
-    if (clean) {
+    if (clean && Date.now() - openedAt > 5_000) {
       // The server ends a stream at its lifetime so the client re-authenticates;
-      // reconnecting at once keeps the gap short without a hot loop.
+      // reconnecting at once keeps the gap short without a hot loop. An instant
+      // clean close is a broken endpoint, not a lifetime expiry, and falls
+      // through to the backoff so it cannot turn into one request per second.
       attempt = 0;
       schedule(1_000);
       return;
