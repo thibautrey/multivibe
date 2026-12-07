@@ -50,22 +50,22 @@ export function renderWeeklyDigestUnsubscribePage(input: {
   if (input.status === "invalid") {
     return page(
       "This link is no longer valid",
-      `<p style="margin:0;color:#c2d1cc;font-size:15px;line-height:24px;">This unsubscribe link is unknown or has expired. Sign in and open <a href="/?tab=notifications" style="color:#72f7b9;">Email preferences</a> to manage weekly recaps.</p>`,
+      `<p style="margin:0;color:#c2d1cc;font-size:15px;line-height:24px;">This unsubscribe link is unknown or has expired. Sign in and open <a href="/?tab=notifications" style="color:#72f7b9;">Email preferences</a> to manage usage recaps.</p>`,
     );
   }
   if (input.status === "done") {
     return page(
-      "You are unsubscribed from weekly recaps",
-      `<p style="margin:0;color:#c2d1cc;font-size:15px;line-height:24px;">MultiVibe will not send you any more weekly usage recaps. Account, security and billing emails about your membership are unaffected.</p>
-<p style="margin:14px 0 0;color:#91a59f;font-size:13px;line-height:20px;">You can turn weekly recaps back on in <a href="/?tab=notifications" style="color:#72f7b9;">Email preferences</a>.</p>`,
+      "You are unsubscribed from usage recaps",
+      `<p style="margin:0;color:#c2d1cc;font-size:15px;line-height:24px;">MultiVibe will not send you any more weekly or yearly usage recaps. Account, security and billing emails about your membership are unaffected.</p>
+<p style="margin:14px 0 0;color:#91a59f;font-size:13px;line-height:20px;">You can turn usage recaps back on in <a href="/?tab=notifications" style="color:#72f7b9;">Email preferences</a>.</p>`,
     );
   }
   return page(
-    "Unsubscribe from weekly recaps",
-    `<p style="margin:0 0 20px;color:#c2d1cc;font-size:15px;line-height:24px;">MultiVibe sends a short weekly email with your usage numbers. Account, security and billing emails about your membership are unaffected.</p>
+    "Unsubscribe from usage recaps",
+    `<p style="margin:0 0 20px;color:#c2d1cc;font-size:15px;line-height:24px;">MultiVibe sends a short weekly email with your usage numbers and a year-in-review email on December 24. Account, security and billing emails about your membership are unaffected.</p>
 <form method="post" action="/unsubscribe/weekly">
 <input type="hidden" name="token" value="${escapeHtml(input.token)}">
-<button type="submit" style="display:inline-block;border:0;cursor:pointer;background:#72f7b9;color:#091411;font:inherit;font-size:15px;line-height:20px;font-weight:700;padding:13px 22px;border-radius:10px;">Unsubscribe from weekly recaps</button>
+<button type="submit" style="display:inline-block;border:0;cursor:pointer;background:#72f7b9;color:#091411;font:inherit;font-size:15px;line-height:20px;font-weight:700;padding:13px 22px;border-radius:10px;">Unsubscribe from usage recaps</button>
 </form>`,
   );
 }

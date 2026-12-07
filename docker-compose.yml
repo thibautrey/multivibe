@@ -36,8 +36,10 @@ services:
       - SMTP_REPLY_TO=${SMTP_REPLY_TO:-}
       # Onboarding product-tip journey; enabled unless set to false.
       - MULTIVIBE_ONBOARDING_EMAILS=${MULTIVIBE_ONBOARDING_EMAILS:-}
-      # Weekly usage recap (Sunday 18:00, server timezone); enabled unless set to false.
+      # Weekly usage recap (Sunday 18:00) and annual review (December 24);
+      # enabled unless set to false.
       - MULTIVIBE_WEEKLY_DIGEST=${MULTIVIBE_WEEKLY_DIGEST:-}
+      - MULTIVIBE_YEARLY_RECAP=${MULTIVIBE_YEARLY_RECAP:-}
       # Low-balance email alert; enabled unless set to false.
       - MULTIVIBE_LOW_BALANCE_ALERTS=${MULTIVIBE_LOW_BALANCE_ALERTS:-}
       # Server timezone, used by the weekly recap schedule.

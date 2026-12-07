@@ -29,7 +29,7 @@ const catalog: Record<string, string> = {
   "Profile": "Profil",
   "Profile updated.": "Profil mis à jour.",
   "Remove this passkey? You will need another way to sign in.": "Supprimer cette clé d'accès ? Vous aurez besoin d'un autre moyen de connexion.",
-  "Requests, tokens and spend for the last seven days, every Sunday at 18:00.": "Requêtes, jetons et dépenses des sept derniers jours, chaque dimanche à 18 h.",
+  "Requests, tokens and spend for the last seven days, every Sunday at 18:00, plus a year in review on December 24.": "Requêtes, jetons et dépenses des sept derniers jours, chaque dimanche à 18 h, avec un bilan de l'année le 24 décembre.",
   "Privacy": "Confidentialité",
   "Save profile": "Enregistrer le profil",
   "Sharing preferences could not be saved.": "Les préférences de partage n'ont pas pu être enregistrées.",

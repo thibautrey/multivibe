@@ -423,6 +423,13 @@ export const MULTIVIBE_ONBOARDING_EMAILS =
 export const MULTIVIBE_WEEKLY_DIGEST =
   (process.env.MULTIVIBE_WEEKLY_DIGEST ?? "").trim().toLowerCase() !== "false";
 /**
+ * Annual usage review, sent on December 24 at 10:00 in the server timezone. It
+ * is on by default once account email is configured; set this to `false` to
+ * keep it off on this instance.
+ */
+export const MULTIVIBE_YEARLY_RECAP =
+  (process.env.MULTIVIBE_YEARLY_RECAP ?? "").trim().toLowerCase() !== "false";
+/**
  * Low-balance alert. It is on by default for every member with a credit limit;
  * set this to `false` to keep the sender off on this instance.
  */

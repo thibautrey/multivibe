@@ -3,10 +3,13 @@ import test from "node:test";
 import type { NotificationEvent, NotificationResult } from "../notifications/types.js";
 import type { User } from "../types.js";
 import {
+  DIGEST_RANK_MIN_PARTICIPANTS,
   WEEKLY_DIGEST_CATCH_UP_MS,
   digestStatsFromAnalytics,
   isWeeklyDigestDue,
+  monthToDateWindow,
   runWeeklyDigest,
+  tokenRanks,
   weeklyDigestLinks,
   weeklyDigestPeriodLabel,
   weeklyDigestSchedule,
@@ -51,15 +54,19 @@ function makeStore(users: User[]): { store: WeeklyDigestStore; users: User[] } {
 }
 
 function report(requests: number) {
+  return reportWithTokens(requests > 0 ? 1_000_000 : 0, requests);
+}
+
+function reportWithTokens(tokensTotal: number, requests = 12) {
   const bucket = new Date(2026, 10, 23, 10, 0, 0).getTime();
   return {
     stats: {
       totals: {
         requests,
         errors: requests > 0 ? 1 : 0,
-        tokensInput: 800_000,
-        tokensOutput: 200_000,
-        tokensTotal: 1_000_000,
+        tokensInput: Math.round(tokensTotal * 0.8),
+        tokensOutput: Math.round(tokensTotal * 0.2),
+        tokensTotal,
         costUsd: 2.5,
         latencyAvgMs: 900,
       },
@@ -74,16 +81,22 @@ async function run(input: {
   now?: number;
   send?: (user: User, event: NotificationEvent) => Promise<NotificationResult>;
   report?: (input: { userId: string; sinceMs: number; untilMs: number }) => Promise<unknown>;
+  monthlyReport?: (input: { userId: string; sinceMs: number; untilMs: number }) => Promise<unknown>;
   mailReady?: () => Promise<boolean>;
 }) {
   const { store, users } = makeStore(input.users);
   const sends: Send[] = [];
   const reportCalls: string[] = [];
+  const monthlyCalls: Array<{ userId: string; sinceMs: number; untilMs: number }> = [];
   const result = await runWeeklyDigest({
     store,
     now: input.now ?? SUNDAY,
     appUrl: "https://dash.example.test",
     ...(input.mailReady ? { mailReady: input.mailReady } : {}),
+    ...(input.monthlyReport ? { monthlyReport: async (args) => {
+      monthlyCalls.push(args);
+      return input.monthlyReport!(args);
+    } } : {}),
     report: async (args) => {
       reportCalls.push(args.userId);
       return input.report ? input.report(args) : report(12);
@@ -95,7 +108,7 @@ async function run(input: {
         : { status: "sent", type: event.type, to: user.email };
     },
   });
-  return { result, sends, reportCalls, store, users };
+  return { result, sends, reportCalls, monthlyCalls, store, users };
 }
 
 test("the schedule is the most recent Sunday 18:00 and the seven days before it", () => {
@@ -295,6 +308,157 @@ test("a disabled relay skips the run before any analytics query", async () => {
   assert.equal(result.skipped, "not_configured");
   assert.deepEqual(reportCalls, []);
   assert.equal(sends.length, 0);
+});
+
+test("token ranks leave out small cohorts, exclude zero-token members and share ties", () => {
+  assert.equal(DIGEST_RANK_MIN_PARTICIPANTS, 3);
+  assert.equal(
+    tokenRanks([
+      { userId: "a", tokensTotal: 10 },
+      { userId: "b", tokensTotal: 5 },
+    ]).size,
+    0,
+  );
+
+  const ranks = tokenRanks([
+    { userId: "usr_top", tokensTotal: 30 },
+    { userId: "usr_tied", tokensTotal: 30 },
+    { userId: "usr_low", tokensTotal: 5 },
+    { userId: "usr_zero", tokensTotal: 0 },
+  ]);
+  assert.deepEqual(ranks.get("usr_top"), {
+    rank: 1,
+    participants: 3,
+    aheadPercent: 100,
+  });
+  assert.deepEqual(ranks.get("usr_tied"), {
+    rank: 1,
+    participants: 3,
+    aheadPercent: 100,
+  });
+  assert.deepEqual(ranks.get("usr_low"), {
+    rank: 3,
+    participants: 3,
+    aheadPercent: 0,
+  });
+  assert.equal(ranks.has("usr_zero"), false);
+});
+
+test("the recap carries anonymous weekly and monthly token ranks", async () => {
+  const weekly: Record<string, number> = {
+    usr_a: 3_000_000,
+    usr_b: 2_000_000,
+    usr_c: 1_000_000,
+  };
+  const monthly: Record<string, number> = {
+    usr_a: 1_000_000,
+    usr_b: 2_000_000,
+    usr_c: 3_000_000,
+  };
+  const { result, sends, monthlyCalls } = await run({
+    users: [
+      makeUser({ id: "usr_a", email: "a@example.com" }),
+      makeUser({ id: "usr_b", email: "b@example.com" }),
+      makeUser({ id: "usr_c", email: "c@example.com" }),
+    ],
+    report: async ({ userId }) => reportWithTokens(weekly[userId]),
+    monthlyReport: async ({ userId }) => reportWithTokens(monthly[userId]),
+  });
+
+  assert.equal(result.sent.length, 3);
+  assert.equal(monthlyCalls.length, 3);
+  // The monthly rank covers the calendar month up to the send instant.
+  const expected = monthToDateWindow(SUNDAY);
+  for (const call of monthlyCalls) {
+    assert.equal(call.sinceMs, expected.sinceMs);
+    assert.equal(call.untilMs, expected.untilMs);
+  }
+
+  const events = new Map(
+    sends.map((send) => [
+      send.user.id,
+      send.event.data as Extract<
+        NotificationEvent,
+        { type: "weekly_digest" }
+      >["data"],
+    ]),
+  );
+  assert.deepEqual(events.get("usr_a")?.tokensRankWeek, {
+    rank: 1,
+    participants: 3,
+    aheadPercent: 100,
+  });
+  assert.deepEqual(events.get("usr_a")?.tokensRankMonth, {
+    rank: 3,
+    participants: 3,
+    aheadPercent: 0,
+  });
+  assert.deepEqual(events.get("usr_c")?.tokensRankWeek, {
+    rank: 3,
+    participants: 3,
+    aheadPercent: 0,
+  });
+  assert.deepEqual(events.get("usr_c")?.tokensRankMonth, {
+    rank: 1,
+    participants: 3,
+    aheadPercent: 100,
+  });
+
+  // A forwarded email can only ever show its recipient's own position.
+  const payload = JSON.stringify([...events.values()]);
+  assert.ok(!payload.includes("usr_"));
+  assert.ok(!payload.includes("3 000 000"));
+  assert.ok(!payload.includes("a@example.com"));
+});
+
+test("a two-member instance gets no token rank at all", async () => {
+  const { sends } = await run({
+    users: [
+      makeUser({ id: "usr_a" }),
+      makeUser({ id: "usr_b" }),
+    ],
+    monthlyReport: async () => reportWithTokens(1_000_000),
+  });
+  assert.equal(sends.length, 2);
+  for (const send of sends) {
+    const data = send.event.data as Record<string, unknown>;
+    assert.equal("tokensRankWeek" in data, false);
+    assert.equal("tokensRankMonth" in data, false);
+  }
+});
+
+test("a failed monthly report omits only the monthly rank", async () => {
+  const warnings: string[] = [];
+  const { store, users } = makeStore([
+    makeUser({ id: "usr_a" }),
+    makeUser({ id: "usr_b" }),
+    makeUser({ id: "usr_c" }),
+  ]);
+  const sends: Send[] = [];
+  const result = await runWeeklyDigest({
+    store,
+    now: SUNDAY,
+    report: async ({ userId }) =>
+      reportWithTokens(userId === "usr_a" ? 3 : userId === "usr_b" ? 2 : 1),
+    monthlyReport: async () => {
+      throw new Error("month rollup unavailable");
+    },
+    send: async (user, event) => {
+      sends.push({ user, event });
+      return { status: "sent", type: event.type, to: user.email };
+    },
+    logger: { warn: (message) => warnings.push(message) },
+  });
+
+  assert.equal(result.sent.length, 3);
+  assert.equal(result.failed.length, 0);
+  for (const send of sends) {
+    const data = send.event.data as Record<string, unknown>;
+    assert.ok("tokensRankWeek" in data);
+    assert.equal("tokensRankMonth" in data, false);
+  }
+  assert.ok(warnings.some((message) => message.includes("monthly report failed")));
+  assert.equal(users.length, 3);
 });
 
 test("links point at the member's own instance", () => {

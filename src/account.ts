@@ -26,7 +26,7 @@ export type AccountUpdateInput = {
   currentPassword?: unknown;
   /** Opt in or out of onboarding product tips. */
   productTips?: unknown;
-  /** Opt in or out of the weekly usage recap. */
+  /** Opt in or out of the weekly and yearly usage recaps. */
   weeklyRecap?: unknown;
   /**
    * Low-balance email alert. `enabled` toggles it and `thresholdUsd` moves the
