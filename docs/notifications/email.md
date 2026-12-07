@@ -127,7 +127,7 @@ English subject, an HTML alternative and a plain-text alternative.
 
 | Type | Payload | Subject |
 | --- | --- | --- |
-| `balance_low` | `{ balanceUsd, thresholdUsd?, ctaUrl? }` | `Your MultiVibe balance is low` |
+| `balance_low` | `{ remainingCreditUsd, thresholdUsd?, ctaUrl? }` | `Your MultiVibe credit is low` |
 | `topup_succeeded` | `{ amountUsd, balanceUsd?, ctaUrl? }` | `Your MultiVibe top-up succeeded` |
 | `credit_added` | `{ amountUsd, balanceUsd?, note?, ctaUrl? }` | `Credit added to your MultiVibe account` |
 | `spend_limit_reached` | `{ limitUsd, spentUsd?, periodLabel?, ctaUrl? }` | `You reached your MultiVibe spend limit` |
@@ -148,7 +148,8 @@ Amounts are rendered in USD with `Intl.NumberFormat("en-US", { style:
 a member's prepaid balance from **Users → Credit**. The call is fire-and-forget
 and its CTA opens the member's dashboard credit tab, using `MULTIVIBE_PUBLIC_URL`
 when configured and the request origin otherwise. Debits and direct quota edits
-send no email.
+send no credit email, but either can trip the low-balance alert described below
+when it leaves the remaining credit at or below the member's threshold.
 
 `member_invite` is sent when an administrator creates a user without a password
 or presses **Invite** for an existing member. The account is created either way,
@@ -242,6 +243,35 @@ unsubscribe control. Transactional account emails are unaffected.
 
 Disable the whole recap with `MULTIVIBE_WEEKLY_DIGEST=false`.
 
+### Low-balance alert
+
+`balance_low` is sent automatically while member usage is recorded. Every
+member has the alert **on at $5** by default; the amount and the on/off switch
+live on the member's **Credit** tab (`/?tab=billing`) and are stored as
+`user.lowBalanceEmails`. Nothing else needs to be configured: the alert follows
+the mailbox settings above.
+
+- Remaining credit is the figure the dashboard already shows: the period
+  allowance plus the prepaid wallet, less the current spend.
+- The email fires on the first balance movement that lands at or below the
+  threshold, and is not repeated while the balance stays low.
+- Climbing back above the threshold (top-up, allowance reset, administrator
+  credit) re-arms it, so the next drop alerts again. Changing the threshold or
+  re-enabling the alert re-evaluates the current balance right away.
+- A transport failure releases the marker for that attempt, so the next balance
+  movement retries instead of losing the warning for the whole low period. A
+  disabled or incomplete mailbox skips the send without blocking accounting.
+- Unlimited credit (no period allowance and no prepaid wallet) never alerts.
+- The stored amount is rounded to cents; `0` means "alert only once the balance
+  is actually empty".
+
+Disable the whole sender with `MULTIVIBE_LOW_BALANCE_ALERTS=false`; member
+preferences are kept and re-enabling resumes on the next low movement. While
+the mailbox is disabled or incomplete the send is skipped, and the alert is
+retried only after credit climbs back above the threshold and drops again. The
+marker is written before the send, so a crash in that window can duplicate one
+email: delivery is at-least-once, not exactly-once.
+
 ### Adding an event
 
 1. Add a key and payload to `NotificationPayloads` in
@@ -261,7 +291,7 @@ import { notifyUserEvent, sendNotification } from "./notifications/index.js";
 // Resolve the member by id, then send. This is the billing-hook entry point.
 const result = await notifyUserEvent(store, userId, {
   type: "balance_low",
-  data: { balanceUsd: 2.4, thresholdUsd: 5 },
+  data: { remainingCreditUsd: 2.4, thresholdUsd: 5 },
 });
 
 // Explicit recipient, when there is no user record.

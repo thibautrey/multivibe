@@ -306,6 +306,35 @@ chargeMode, expiresAt }`.
 - The instance shows a "payment being verified" state rather than a false
   success.
 
+### 7.5 Automatic top-up
+
+A member can ask the instance to buy a credit pack automatically when their
+available credit (period allowance plus prepaid wallet) reaches a threshold they
+choose on the Credit tab. The policy lives on the member record; the broker only
+executes the charge.
+
+- **Card on file.** Checkout runs on a Stripe customer created once per member
+  (`customer-{instanceId}-{userRef}` idempotency key) with
+  `payment_intent_data.setup_future_usage=off_session`. When the payment
+  succeeds, the broker records the customer and payment-method ids; the card
+  number never reaches the broker or the instance.
+- **Trigger.** The instance evaluates the policy after every balance movement.
+  It charges at most once per low period: the attempt marker is written before
+  the call and cleared when credit climbs back above the threshold (top-up,
+  allowance reset, administrator credit). A declined card therefore never
+  retries in a loop.
+- **Charge.** `POST /v1/auto-recharge` creates an off-session PaymentIntent
+  (`confirm=true`, `off_session=true`) on the same connected account and with
+  the same commission as a Checkout purchase. The resulting
+  `payment.succeeded` event credits the wallet through the exact idempotent
+  path used by a normal purchase.
+- **Authentication.** A card that requires 3-D Secure cannot open a challenge
+  off-session: the call returns `requires_action`, nothing is credited, and the
+  dashboard asks the member to buy credit manually. The payment stays open in
+  case Stripe later settles it.
+- **No card yet.** A member can enable auto top-up before buying anything; the
+  first purchase saves the card and the policy starts working from then on.
+
 ## 8. Events and reliability
 
 This is the point Toulousecraft is missing.
@@ -474,6 +503,8 @@ always derived from the secret, never read from the body.
 | POST | `/v1/connect/onboarding` | create the v2 account + link |
 | GET | `/v1/connect` | KYC status, capabilities, dashboard |
 | POST | `/v1/checkout` | create a Checkout session (on the connected account in direct mode) |
+| POST | `/v1/auto-recharge` | charge the member's saved card off-session |
+| GET | `/v1/payment-method?user_ref=` | whether a card is saved, with brand and last4 |
 | GET | `/v1/payments/{sessionId}` | verified status of a payment |
 | GET | `/v1/payments?since=&limit=` | reconciliation |
 | GET | `/v1/events?after=&limit=` | signed outbox |
@@ -503,6 +534,9 @@ Postgres recommended; SQLite acceptable in single-instance mode.
   payment_intent_id, amount_cents, fee_cents, currency, credit_usd, user_ref,
   pack_id, charge_mode, livemode, status, idempotency_key UNIQUE, created_at,
   paid_at)`
+- `saved_payment_methods(instance_id, user_ref, stripe_customer_id,
+  payment_method_id, brand, last4, livemode, created_at, updated_at,
+  PRIMARY KEY (instance_id, user_ref))`
 - `stripe_events(stripe_event_id PK, type, payload JSONB, received_at,
   processed_at)`
 - `instance_events(id BIGSERIAL, instance_id, seq, type, payload JSONB,

@@ -8,12 +8,17 @@ import {
   sha256,
 } from "./crypto.js";
 import { MarketplaceStore, newId } from "./store.js";
-import type { StripeGateway, StripeCheckoutSession } from "./stripe.js";
+import type {
+  StripeGateway,
+  StripeCheckoutSession,
+  StripePaymentIntent,
+} from "./stripe.js";
 import type {
   ConnectAccount,
   Enrollment,
   Instance,
   InstanceView,
+  Mandate,
   Payment,
   PaymentKind,
   StripeEventRecord,
@@ -518,6 +523,25 @@ export class MarketplaceBroker {
     const cancelUrl = clampText(body.cancelUrl, 500) ?? successUrl;
     const paymentId = newId("pay");
     const feeCents = round((amountCents * instance.commissionBps) / 10_000);
+    const accountId =
+      instance.chargeMode === "direct" ? account.stripeAccountId : undefined;
+    // One Stripe customer per member, so Checkout can keep the card for the
+    // auto top-up. The deterministic idempotency key makes a retried checkout
+    // reuse the customer Stripe already created for this member.
+    const customerId =
+      this.store.findMandate(instance.id, userRef, instance.livemode)?.stripeCustomerId ??
+      (
+        await this.stripe.createCustomer(
+          {
+            ...(clampText(body.customerEmail, 200)
+              ? { email: clampText(body.customerEmail, 200) }
+              : {}),
+            metadata: { instance_id: instance.id, user_ref: userRef },
+          },
+          accountId,
+          `customer-${instance.id}-${userRef}`,
+        )
+      ).id;
     const payment: Payment = {
       id: paymentId,
       instanceId: instance.id,
@@ -528,6 +552,7 @@ export class MarketplaceBroker {
       currency,
       ...(creditUsd !== undefined ? { creditUsd } : {}),
       userRef,
+      customerId,
       ...(planRef ? { planRef } : {}),
       ...(kind === "subscription" ? { interval } : {}),
       ...(clampText(body.packId, 120) ? { packId: clampText(body.packId, 120) } : {}),
@@ -555,9 +580,8 @@ export class MarketplaceBroker {
           kind,
           ...(kind === "subscription" ? { interval } : {}),
           userRef,
-          ...(clampText(body.customerEmail, 200)
-            ? { customerEmail: clampText(body.customerEmail, 200) }
-            : {}),
+          customerId,
+          savePaymentMethod: kind === "topup",
           successUrl: `${this.publicUrl}/checkout/return?session_id={CHECKOUT_SESSION_ID}`,
           cancelUrl: `${this.publicUrl}/checkout/cancel?session_id={CHECKOUT_SESSION_ID}`,
           ...(kind === "subscription"
@@ -572,7 +596,7 @@ export class MarketplaceBroker {
             ...(planRef ? { plan_ref: planRef } : {}),
           },
         },
-        instance.chargeMode === "direct" ? account.stripeAccountId : undefined,
+        accountId,
         `checkout-${paymentId}`,
       );
     } catch (error) {
@@ -598,6 +622,220 @@ export class MarketplaceBroker {
       throw new BrokerError(404, "payment_not_found", "Unknown payment.");
     }
     return payment;
+  }
+
+  /** Saved card summary for one member; never exposes Stripe ids. */
+  paymentMethod(
+    instance: Instance,
+    userRef: string,
+  ): { saved: boolean; brand?: string; last4?: string } {
+    const mandate = this.store.findMandate(instance.id, userRef, instance.livemode);
+    if (!mandate) return { saved: false };
+    return {
+      saved: true,
+      ...(mandate.brand ? { brand: mandate.brand } : {}),
+      ...(mandate.last4 ? { last4: mandate.last4 } : {}),
+    };
+  }
+
+  /**
+   * Charge the member's saved card when their credit runs low.
+   *
+   * The instance decides when and how much; the broker only executes the
+   * off-session payment. A card that needs 3-D Secure comes back as
+   * `requires_action` instead of opening a browser challenge: the instance asks
+   * the member to pay manually. The same `payment.succeeded` event as a
+   * Checkout purchase credits the wallet.
+   */
+  async autoRecharge(
+    instance: Instance,
+    input: unknown,
+  ): Promise<{
+    paymentId: string;
+    paymentIntentId?: string;
+    status: "succeeded" | "processing" | "requires_action" | "failed";
+    amountCents: number;
+    creditUsd: number;
+    currency: string;
+  }> {
+    const body = (input ?? {}) as Record<string, unknown>;
+    const account = this.requireChargesEnabled(instance);
+    const userRef = clampText(body.userRef, 120);
+    if (!userRef) throw new BrokerError(400, "invalid_user", "A member reference is required.");
+    const amountCents = Number(body.amountCents);
+    if (
+      !Number.isInteger(amountCents) ||
+      amountCents < MIN_TOPUP_CENTS ||
+      amountCents > MAX_TOPUP_CENTS
+    ) {
+      throw new BrokerError(
+        400,
+        "invalid_amount",
+        `Amount must be an integer between ${MIN_TOPUP_CENTS} and ${MAX_TOPUP_CENTS} cents.`,
+      );
+    }
+    const currency = String(body.currency ?? instance.currency).toUpperCase();
+    if (currency !== instance.currency.toUpperCase()) {
+      throw new BrokerError(400, "invalid_currency", "This instance sells in another currency.");
+    }
+    const creditUsd = Number(body.creditUsd);
+    if (
+      !Number.isFinite(creditUsd) ||
+      creditUsd <= 0 ||
+      creditUsd > MAX_CREDIT_USD
+    ) {
+      throw new BrokerError(400, "invalid_credit", "Credit must be a positive amount.");
+    }
+    const mandate = this.store.findMandate(instance.id, userRef, instance.livemode);
+    if (!mandate) {
+      throw new BrokerError(
+        409,
+        "no_payment_method",
+        "This member has no saved payment method yet.",
+      );
+    }
+    const accountId =
+      instance.chargeMode === "direct" ? account.stripeAccountId : undefined;
+    const paymentId = newId("pay");
+    const feeCents = round((amountCents * instance.commissionBps) / 10_000);
+    const payment: Payment = {
+      id: paymentId,
+      instanceId: instance.id,
+      kind: "topup",
+      status: "open",
+      amountCents,
+      feeCents,
+      currency,
+      creditUsd,
+      userRef,
+      customerId: mandate.stripeCustomerId,
+      ...(clampText(body.packId, 120) ? { packId: clampText(body.packId, 120) } : {}),
+      idempotencyKey: `auto-${paymentId}`,
+      livemode: instance.livemode,
+      createdAt: this.now(),
+    };
+    await this.store.createPayment(payment);
+    let intent: StripePaymentIntent;
+    try {
+      intent = await this.stripe.createPaymentIntent(
+        {
+          amountCents,
+          currency,
+          customerId: mandate.stripeCustomerId,
+          paymentMethodId: mandate.paymentMethodId,
+          feeCents,
+          metadata: {
+            instance_id: instance.id,
+            payment_id: paymentId,
+            user_ref: userRef,
+            kind: "topup",
+            credit_usd: String(creditUsd),
+            auto_recharge: "1",
+          },
+          description: clampText(body.productName, 200) ?? "MultiVibe credit",
+          ...(clampText(body.customerEmail, 200)
+            ? { receiptEmail: clampText(body.customerEmail, 200) }
+            : {}),
+        },
+        accountId,
+        `auto-${paymentId}`,
+      );
+    } catch (error) {
+      const failed = await this.store.updatePayment(paymentId, { status: "failed" });
+      await this.emitPaymentFailed(payment, failed, "stripe_error");
+      throw error;
+    }
+    await this.store.updatePayment(paymentId, { paymentIntentId: intent.id });
+    if (intent.status === "succeeded") {
+      await this.markPaidFromIntent(payment, intent);
+      return {
+        paymentId,
+        paymentIntentId: intent.id,
+        status: "succeeded",
+        amountCents,
+        creditUsd,
+        currency,
+      };
+    }
+    if (intent.status === "processing") {
+      return {
+        paymentId,
+        paymentIntentId: intent.id,
+        status: "processing",
+        amountCents,
+        creditUsd,
+        currency,
+      };
+    }
+    if (intent.status === "requires_action") {
+      // Keep the payment open: the member can still authenticate, and the
+      // webhook will settle it. No failure event, only the synchronous answer.
+      return {
+        paymentId,
+        paymentIntentId: intent.id,
+        status: "requires_action",
+        amountCents,
+        creditUsd,
+        currency,
+      };
+    }
+    const failed = await this.store.updatePayment(paymentId, { status: "failed" });
+    await this.emitPaymentFailed(
+      payment,
+      failed,
+      intent.last_payment_error?.code ?? "declined",
+    );
+    return {
+      paymentId,
+      paymentIntentId: intent.id,
+      status: "failed",
+      amountCents,
+      creditUsd,
+      currency,
+    };
+  }
+
+  private async markPaidFromIntent(
+    payment: Payment,
+    intent: StripePaymentIntent,
+  ): Promise<Payment | undefined> {
+    // A timeout can make the synchronous call look failed while Stripe actually
+    // captured the card. The authoritative succeeded event must still credit it.
+    if (payment.status !== "open" && payment.status !== "failed") return payment;
+    const now = this.now();
+    const updated = await this.store.updatePayment(payment.id, {
+      status: "paid",
+      paidAt: now,
+      paymentIntentId: intent.id,
+    });
+    if (!updated) return undefined;
+    await this.store.appendEvent(
+      payment.instanceId,
+      "payment.succeeded",
+      { ...paymentView(updated), paymentIntentId: intent.id },
+      undefined,
+      now,
+    );
+    return updated;
+  }
+
+  private async emitPaymentFailed(
+    payment: Payment,
+    updated: Payment | undefined,
+    reason: string,
+  ): Promise<void> {
+    const current = updated ?? payment;
+    await this.store.appendEvent(
+      payment.instanceId,
+      "payment.failed",
+      {
+        ...paymentView(current),
+        ...(current.paymentIntentId ? { paymentIntentId: current.paymentIntentId } : {}),
+        reason,
+      },
+      undefined,
+      this.now(),
+    );
   }
 
   /**
@@ -672,7 +910,36 @@ export class MarketplaceBroker {
       session.id,
       now,
     );
+    // Checkout asked Stripe to keep the card; record the mandate so a low
+    // balance can be topped up without another browser round-trip.
+    await this.rememberMandate(updated).catch(() => undefined);
     return updated;
+  }
+
+  private async rememberMandate(payment: Payment): Promise<void> {
+    if (!payment.customerId || !payment.paymentIntentId) return;
+    const account = this.store.findAccountByInstance(payment.instanceId);
+    const accountId =
+      this.store.findInstance(payment.instanceId)?.chargeMode === "direct"
+        ? account?.stripeAccountId
+        : undefined;
+    const intent = await this.stripe.retrievePaymentIntent(
+      payment.paymentIntentId,
+      accountId,
+    );
+    if (intent.status !== "succeeded" || !intent.payment_method) return;
+    const now = this.now();
+    await this.store.upsertMandate({
+      instanceId: payment.instanceId,
+      userRef: payment.userRef,
+      stripeCustomerId: intent.customer ?? payment.customerId,
+      paymentMethodId: intent.payment_method,
+      ...(intent.cardBrand ? { brand: intent.cardBrand } : {}),
+      ...(intent.cardLast4 ? { last4: intent.cardLast4 } : {}),
+      livemode: payment.livemode,
+      createdAt: now,
+      updatedAt: now,
+    });
   }
 
   private async markExpired(payment: Payment): Promise<Payment | undefined> {
@@ -903,6 +1170,37 @@ export class MarketplaceBroker {
         const payment = this.store.findPaymentBySession(String(object.id ?? ""));
         if (!payment) return { handled: false, duplicate: false, reason: "unknown_session" };
         await this.markExpired(payment);
+        return { handled: true, duplicate: false };
+      }
+      case "payment_intent.succeeded": {
+        // The synchronous auto-recharge call settles most payments; this event
+        // also covers a delayed confirmation or a requires_action that the
+        // member completed later.
+        const intent = String(object.id ?? "");
+        const payment = intent ? this.store.findPaymentByIntent(intent) : undefined;
+        if (!payment) return { handled: false, duplicate: false, reason: "unknown_payment" };
+        await this.markPaidFromIntent(payment, {
+          id: intent,
+          status: "succeeded",
+          ...(typeof object.customer === "string" ? { customer: object.customer } : {}),
+          ...(typeof object.payment_method === "string"
+            ? { payment_method: object.payment_method }
+            : {}),
+        });
+        return { handled: true, duplicate: false };
+      }
+      case "payment_intent.payment_failed": {
+        const intent = String(object.id ?? "");
+        const payment = intent ? this.store.findPaymentByIntent(intent) : undefined;
+        if (!payment) return { handled: false, duplicate: false, reason: "unknown_payment" };
+        if (payment.status !== "open") return { handled: true, duplicate: false };
+        const error = (object.last_payment_error ?? {}) as Record<string, unknown>;
+        const updated = await this.store.updatePayment(payment.id, { status: "failed" });
+        await this.emitPaymentFailed(
+          payment,
+          updated,
+          typeof error.code === "string" ? error.code : "declined",
+        );
         return { handled: true, duplicate: false };
       }
       case "charge.refunded":

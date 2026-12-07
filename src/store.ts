@@ -17,7 +17,9 @@ import type {
 } from "./types.js";
 import { ACCOUNT_FLUSH_INTERVAL_MS } from "./config.js";
 import { inferAccountLocation, migrateModelAlias } from "./smart-routing.js";
-import { grantedCostOf, normalizeEmail, rollUsagePeriod, rollUserWindows } from "./users.js";
+import { grantedCostOf, normalizeEmail, quotaState, rollUsagePeriod, rollUserWindows } from "./users.js";
+import { lowBalanceDecision } from "./low-balance.js";
+import { autoRechargeDecision } from "./auto-recharge.js";
 
 const DEFAULT_FILE: StoreFile = {
   accounts: [],
@@ -52,6 +54,38 @@ type AccountedTraceIndex = {
   queue: string[];
   head: number;
   dirty: boolean;
+};
+
+/**
+ * A low-balance email the store decided to send after a balance movement.
+ *
+ * The store owns the crossing state (`lowBalanceEmails.lastNotifiedAt`) and the
+ * notifier owns delivery, so the account file stays free of transport details
+ * and a test can observe the alert without an SMTP server.
+ */
+export type LowBalanceAlertNotice = {
+  userId: string;
+  /** Credit the member sees: period allowance plus prepaid balance. */
+  remainingUsd: number;
+  thresholdUsd: number;
+  /** Marker written for this attempt, used to release it on a failed send. */
+  notifiedAt: number;
+};
+
+/** A charge the store decided to attempt on the member's saved card. */
+export type AutoRechargeNotice = {
+  userId: string;
+  remainingUsd: number;
+  thresholdUsd: number;
+  packId: string;
+  /** Marker written for this attempt, used to match the async outcome. */
+  attemptedAt: number;
+};
+
+export type AutoRechargeOutcome = {
+  status: "pending" | "succeeded" | "failed";
+  paymentId?: string;
+  reason?: string;
 };
 
 function appendCreditEntry(
@@ -199,6 +233,10 @@ export class AccountStore {
   // invalidates the snapshot.
   private usersSnapshot: { revision: number; users: User[] } | null = null;
   private accountedTraces = new Map<string, AccountedTraceIndex>();
+  private lowBalanceNotifier: ((notice: LowBalanceAlertNotice) => void) | undefined;
+  private autoRechargeNotifier:
+    | ((notice: AutoRechargeNotice) => Promise<AutoRechargeOutcome> | AutoRechargeOutcome)
+    | undefined;
   // Persistence writes use their own generation so a mutation that arrives
   // during a flush cannot be lost.
   private revision = 0;
@@ -1023,8 +1061,24 @@ export class AccountStore {
     const user = this.userById.get(userId);
     if (!user) return false;
     if (traceId && !this.recordAccountedTrace(user, traceId)) return false;
-    rollUsagePeriod(user);
-    rollUserWindows(user);
+    const rolled = rollUsagePeriod(user) || rollUserWindows(user);
+    if (rolled) {
+      // A new period re-arms both balance reactions: the allowance reset
+      // changes what "low" means, so a drop in the new period must alert (and
+      // may auto top up) even if the previous period ended low.
+      if (user.lowBalanceEmails?.lastNotifiedAt !== undefined) {
+        const next = { ...user.lowBalanceEmails };
+        delete next.lastNotifiedAt;
+        user.lowBalanceEmails = next;
+      }
+      if (user.autoRecharge?.lastAttemptAt !== undefined) {
+        const next = { ...user.autoRecharge };
+        delete next.lastAttemptAt;
+        delete next.lastAttemptStatus;
+        delete next.lastAttemptPaymentId;
+        user.autoRecharge = next;
+      }
+    }
     const cost = roundUsd(Math.max(0, delta.costUsd ?? 0));
     if (cost > 0) {
       const allowance =
@@ -1083,10 +1137,211 @@ export class AccountStore {
         record.updatedAt = Date.now();
       }
     }
+    this.applyBalanceDecisions(user);
     this.dirty = true;
     this.revision += 1;
     this.scheduleFlush();
     return true;
+  }
+
+  /**
+   * Register the delivery sink for the low-balance email. The server wires it
+   * to the notification service; tests pass a spy and no background run ever
+   * throws into quota accounting.
+   */
+  setLowBalanceNotifier(
+    notifier: ((notice: LowBalanceAlertNotice) => void) | undefined,
+  ): void {
+    this.lowBalanceNotifier = notifier;
+  }
+
+  /**
+   * Re-evaluate the alert after the preference itself changed, so raising the
+   * threshold above the current balance confirms the setting right away.
+   */
+  evaluateLowBalance(userId: string): void {
+    const user = this.userById.get(userId);
+    if (!user) return;
+    const remaining = quotaState(user, this.clock()).remaining.creditUsd;
+    this.applyLowBalanceDecision(user, remaining);
+  }
+
+  /**
+   * Register the auto top-up sink. The server wires it to the payments service;
+   * the store never talks to Stripe and a test can resolve the attempt itself.
+   */
+  setAutoRechargeNotifier(
+    notifier:
+      | ((notice: AutoRechargeNotice) => Promise<AutoRechargeOutcome> | AutoRechargeOutcome)
+      | undefined,
+  ): void {
+    this.autoRechargeNotifier = notifier;
+  }
+
+  /**
+   * Re-evaluate the auto top-up after the policy changed. Enabling it while the
+   * balance is already low charges once, which is what the member asked for.
+   */
+  evaluateAutoRecharge(userId: string): void {
+    const user = this.userById.get(userId);
+    if (!user) return;
+    const remaining = quotaState(user, this.clock()).remaining.creditUsd;
+    this.applyAutoRechargeDecision(user, remaining);
+  }
+
+  /**
+   * Record the delivery outcome for one attempt. Matching the attempt marker
+   * keeps a late failure from overwriting a newer charge.
+   */
+  recordAutoRechargeOutcome(
+    userId: string,
+    attemptedAt: number,
+    outcome: AutoRechargeOutcome,
+  ): void {
+    const user = this.userById.get(userId);
+    if (user?.autoRecharge?.lastAttemptAt !== attemptedAt) return;
+    user.autoRecharge = {
+      ...user.autoRecharge,
+      lastAttemptStatus: outcome.status,
+      ...(outcome.paymentId ? { lastAttemptPaymentId: outcome.paymentId } : {}),
+    };
+    this.dirty = true;
+    this.revision += 1;
+    this.scheduleFlush();
+  }
+
+  /**
+   * Settle the last auto top-up from the broker event stream. The payment id
+   * match keeps an unrelated purchase from rewriting the attempt state.
+   */
+  markAutoRechargePayment(
+    userId: string,
+    paymentId: string,
+    status: "succeeded" | "failed",
+  ): void {
+    const user = this.userById.get(userId);
+    if (user?.autoRecharge?.lastAttemptPaymentId !== paymentId) return;
+    if (user.autoRecharge.lastAttemptStatus === status) return;
+    user.autoRecharge = { ...user.autoRecharge, lastAttemptStatus: status };
+    this.dirty = true;
+    this.revision += 1;
+    this.scheduleFlush();
+  }
+
+  /**
+   * Release the marker of one failed delivery attempt. Matching the timestamp
+   * keeps a later successful alert from being forgotten by an older failure.
+   */
+  clearLowBalanceNotified(userId: string, notifiedAt: number): void {
+    const user = this.userById.get(userId);
+    if (user?.lowBalanceEmails?.lastNotifiedAt !== notifiedAt) return;
+    const next = { ...user.lowBalanceEmails };
+    delete next.lastNotifiedAt;
+    user.lowBalanceEmails = next;
+    this.dirty = true;
+    this.revision += 1;
+    this.scheduleFlush();
+  }
+
+  /**
+   * Both member-facing balance reactions share one remaining-credit read.
+   * Remaining credit is what the member sees: period allowance plus wallet.
+   */
+  private applyBalanceDecisions(user: User): void {
+    const remainingUsd = quotaState(user, this.clock()).remaining.creditUsd;
+    this.applyLowBalanceDecision(user, remainingUsd);
+    this.applyAutoRechargeDecision(user, remainingUsd);
+  }
+
+  /**
+   * Persist the one email per low period and notify on the downward crossing.
+   */
+  private applyLowBalanceDecision(user: User, remainingUsd: number | undefined): void {
+    const decision = lowBalanceDecision(user, remainingUsd);
+    if (decision.action === "none") return;
+    // The instance-wide kill switch leaves no notifier; do not consume the
+    // crossing, so enabling it later still warns on the next low movement.
+    if (decision.action === "notify" && !this.lowBalanceNotifier) return;
+    const current = user.lowBalanceEmails ?? {};
+    let notice: LowBalanceAlertNotice | undefined;
+    if (decision.action === "rearm") {
+      if (current.lastNotifiedAt === undefined) return;
+      const next = { ...current };
+      delete next.lastNotifiedAt;
+      user.lowBalanceEmails = next;
+    } else {
+      const notifiedAt = this.clock().getTime();
+      user.lowBalanceEmails = { ...current, lastNotifiedAt: notifiedAt };
+      notice = {
+        userId: user.id,
+        remainingUsd: decision.remainingUsd,
+        thresholdUsd: decision.thresholdUsd,
+        notifiedAt,
+      };
+    }
+    this.dirty = true;
+    this.revision += 1;
+    this.scheduleFlush();
+    if (notice) this.lowBalanceNotifier?.(notice);
+  }
+
+  /**
+   * Charge the saved card at most once per low period. The attempt marker is
+   * written before the asynchronous charge, so concurrent traces cannot start
+   * two payments for the same drop.
+   */
+  private applyAutoRechargeDecision(
+    user: User,
+    remainingUsd: number | undefined,
+  ): void {
+    const decision = autoRechargeDecision(user, remainingUsd);
+    if (decision.action === "none") return;
+    const current = user.autoRecharge ?? {};
+    let notice: AutoRechargeNotice | undefined;
+    if (decision.action === "rearm") {
+      if (current.lastAttemptAt === undefined) return;
+      const next = { ...current };
+      delete next.lastAttemptAt;
+      delete next.lastAttemptStatus;
+      delete next.lastAttemptPaymentId;
+      user.autoRecharge = next;
+    } else {
+      const attemptedAt = this.clock().getTime();
+      user.autoRecharge = {
+        ...current,
+        lastAttemptAt: attemptedAt,
+        lastAttemptStatus: "pending",
+      };
+      delete user.autoRecharge.lastAttemptPaymentId;
+      notice = {
+        userId: user.id,
+        remainingUsd: decision.remainingUsd,
+        thresholdUsd: decision.thresholdUsd,
+        packId: decision.packId,
+        attemptedAt,
+      };
+    }
+    this.dirty = true;
+    this.revision += 1;
+    this.scheduleFlush();
+    if (!notice) return;
+    const attempt = notice;
+    const pending = this.autoRechargeNotifier?.(attempt);
+    if (!pending) {
+      this.recordAutoRechargeOutcome(user.id, attempt.attemptedAt, {
+        status: "failed",
+        reason: "notifier_unavailable",
+      });
+      return;
+    }
+    void Promise.resolve(pending).then(
+      (outcome) => this.recordAutoRechargeOutcome(user.id, attempt.attemptedAt, outcome),
+      () =>
+        this.recordAutoRechargeOutcome(user.id, attempt.attemptedAt, {
+          status: "failed",
+          reason: "notifier_error",
+        }),
+    );
   }
 
   /**
@@ -1113,6 +1368,7 @@ export class AccountStore {
       ...(options.actor ? { actor: options.actor } : {}),
       ...(options.note ? { note: options.note } : {}),
     });
+    this.applyBalanceDecisions(user);
     this.dirty = true;
     this.revision += 1;
     await this.flushIfDirty();
@@ -1153,6 +1409,7 @@ export class AccountStore {
       ...(options.note ? { note: options.note } : {}),
       ...(options.paymentId ? { paymentId: options.paymentId } : {}),
     });
+    this.applyBalanceDecisions(user);
     this.dirty = true;
     this.revision += 1;
     await this.flushIfDirty();
@@ -1197,6 +1454,7 @@ export class AccountStore {
       ...(input.note ? { note: input.note } : {}),
       paymentId: input.paymentId,
     });
+    this.applyBalanceDecisions(user);
     this.dirty = true;
     this.revision += 1;
     await this.flushIfDirty();
@@ -1252,6 +1510,7 @@ export class AccountStore {
       ...(input.note ? { note: input.note } : {}),
       paymentId: input.paymentId,
     });
+    this.applyBalanceDecisions(user);
     this.dirty = true;
     this.revision += 1;
     await this.flushIfDirty();
@@ -1259,7 +1518,7 @@ export class AccountStore {
   }
 
   async resetUserUsage(id: string): Promise<User | null> {
-    return this.patchUser(id, {
+    const updated = await this.patchUser(id, {
       usage: {
         periodStart: undefined,
         requests: 0,
@@ -1273,6 +1532,9 @@ export class AccountStore {
       },
       windowUsage: {},
     });
+    // A reset raises the remaining allowance, which re-arms a past alert.
+    if (updated) this.evaluateLowBalance(id);
+    return updated;
   }
 
   getCachedProxyApiKeys(): StoredProxyApiKey[] {

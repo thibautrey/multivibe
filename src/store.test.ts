@@ -798,3 +798,247 @@ test("refunds are proportional, monotonic and can overdraw the wallet", async (t
   assert.equal(dispute?.amountUsd, 9);
   assert.equal((await store.findUser("usr_refund"))?.walletUsd, -11);
 });
+
+test("a low-balance alert fires once on the $5 default and re-arms after a top-up", async (t) => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "multivibe-store-"));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const store = new AccountStore(path.join(directory, "accounts.json"));
+  await store.init();
+  const notices: Array<{ userId: string; remainingUsd: number; thresholdUsd: number }> = [];
+  store.setLowBalanceNotifier((notice) => notices.push(notice));
+  await store.addUser({
+    id: "usr_low",
+    email: "low@example.com",
+    role: "member",
+    status: "active",
+    quota: { period: "total" },
+    usage: { requests: 0, tokens: 0, costUsd: 0 },
+    walletUsd: 10,
+    createdAt: 1,
+    updatedAt: 1,
+  });
+
+  store.recordUserUsage("usr_low", { requests: 1, tokens: 10, costUsd: 3 });
+  assert.equal(notices.length, 0);
+
+  store.recordUserUsage("usr_low", { requests: 1, tokens: 10, costUsd: 3 });
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0].userId, "usr_low");
+  assert.equal(notices[0].remainingUsd, 4);
+  assert.equal(notices[0].thresholdUsd, 5);
+
+  // Still low: the member is not emailed again for the same drop.
+  store.recordUserUsage("usr_low", { requests: 1, tokens: 10, costUsd: 1 });
+  assert.equal(notices.length, 1);
+
+  // A top-up above the threshold clears the marker ...
+  await store.adjustUserWallet("usr_low", 10, { kind: "topup" });
+  assert.equal((await store.findUser("usr_low"))?.lowBalanceEmails?.lastNotifiedAt, undefined);
+
+  // ... so the next drop alerts again.
+  store.recordUserUsage("usr_low", { requests: 1, tokens: 10, costUsd: 9 });
+  assert.equal(notices.length, 2);
+  assert.equal(notices[1].remainingUsd, 4);
+});
+
+test("a custom threshold applies and an opt-out mutes the alert until re-enabled", async (t) => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "multivibe-store-"));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const store = new AccountStore(path.join(directory, "accounts.json"));
+  await store.init();
+  const notices: string[] = [];
+  store.setLowBalanceNotifier((notice) => notices.push(notice.userId));
+  await store.addUser({
+    id: "usr_custom",
+    email: "custom@example.com",
+    role: "member",
+    status: "active",
+    quota: { period: "total" },
+    usage: { requests: 0, tokens: 0, costUsd: 0 },
+    walletUsd: 30,
+    lowBalanceEmails: { optedOutAt: 5, thresholdUsd: 20 },
+    createdAt: 1,
+    updatedAt: 1,
+  });
+
+  store.recordUserUsage("usr_custom", { requests: 1, tokens: 10, costUsd: 15 });
+  assert.deepEqual(notices, []);
+
+  // Turning it back on re-evaluates the current balance immediately.
+  await store.patchUser("usr_custom", { lowBalanceEmails: { thresholdUsd: 20 } });
+  store.evaluateLowBalance("usr_custom");
+  assert.deepEqual(notices, ["usr_custom"]);
+});
+
+test("a failed delivery releases its marker so the next movement retries", async (t) => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "multivibe-store-"));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const store = new AccountStore(path.join(directory, "accounts.json"));
+  await store.init();
+  let attempts = 0;
+  store.setLowBalanceNotifier((notice) => {
+    attempts += 1;
+    store.clearLowBalanceNotified(notice.userId, notice.notifiedAt);
+  });
+  await store.addUser({
+    id: "usr_retry",
+    email: "retry@example.com",
+    role: "member",
+    status: "active",
+    quota: { period: "total" },
+    usage: { requests: 0, tokens: 0, costUsd: 0 },
+    walletUsd: 10,
+    createdAt: 1,
+    updatedAt: 1,
+  });
+
+  store.recordUserUsage("usr_retry", { requests: 1, tokens: 10, costUsd: 6 });
+  assert.equal(attempts, 1);
+  store.recordUserUsage("usr_retry", { requests: 1, tokens: 10, costUsd: 0.5 });
+  assert.equal(attempts, 2);
+});
+
+test("unlimited credit never triggers a low-balance alert", async (t) => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "multivibe-store-"));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const store = new AccountStore(path.join(directory, "accounts.json"));
+  await store.init();
+  const notices: string[] = [];
+  store.setLowBalanceNotifier((notice) => notices.push(notice.userId));
+  await store.addUser({
+    id: "usr_unlimited",
+    email: "unlimited@example.com",
+    role: "member",
+    status: "active",
+    quota: { period: "month" },
+    usage: { requests: 0, tokens: 0, costUsd: 0 },
+    createdAt: 1,
+    updatedAt: 1,
+  });
+
+  store.recordUserUsage("usr_unlimited", { requests: 1, tokens: 10, costUsd: 100 });
+  assert.deepEqual(notices, []);
+});
+
+test("auto top-up charges once per low period and re-arms above the threshold", async (t) => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "multivibe-store-"));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const store = new AccountStore(path.join(directory, "accounts.json"));
+  await store.init();
+  const notices: Array<{ userId: string; packId: string; thresholdUsd: number }> = [];
+  store.setAutoRechargeNotifier((notice) => {
+    notices.push(notice);
+    return { status: "succeeded", paymentId: `pay_${notices.length}` };
+  });
+  await store.addUser({
+    id: "usr_auto",
+    email: "auto@example.com",
+    role: "member",
+    status: "active",
+    quota: { period: "total" },
+    usage: { requests: 0, tokens: 0, costUsd: 0 },
+    walletUsd: 10,
+    autoRecharge: { enabled: true, thresholdUsd: 5, packId: "pack_10" },
+    createdAt: 1,
+    updatedAt: 1,
+  });
+
+  store.recordUserUsage("usr_auto", { requests: 1, tokens: 10, costUsd: 3 });
+  assert.equal(notices.length, 0);
+
+  store.recordUserUsage("usr_auto", { requests: 1, tokens: 10, costUsd: 3 });
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0].packId, "pack_10");
+  assert.equal(notices[0].thresholdUsd, 5);
+
+  // One attempt per drop: another low movement does not charge twice.
+  store.recordUserUsage("usr_auto", { requests: 1, tokens: 10, costUsd: 1 });
+  assert.equal(notices.length, 1);
+
+  // A top-up above the threshold re-arms the next drop.
+  await store.adjustUserWallet("usr_auto", 10, { kind: "topup" });
+  assert.equal((await store.findUser("usr_auto"))?.autoRecharge?.lastAttemptAt, undefined);
+
+  store.recordUserUsage("usr_auto", { requests: 1, tokens: 10, costUsd: 8 });
+  assert.equal(notices.length, 2);
+
+  // The notifier outcome lands on the member record.
+  await Promise.resolve();
+  const user = await store.findUser("usr_auto");
+  assert.equal(user?.autoRecharge?.lastAttemptStatus, "succeeded");
+  assert.equal(user?.autoRecharge?.lastAttemptPaymentId, "pay_2");
+});
+
+test("a declined auto top-up does not retry for the same low period", async (t) => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "multivibe-store-"));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const store = new AccountStore(path.join(directory, "accounts.json"));
+  await store.init();
+  let attempts = 0;
+  store.setAutoRechargeNotifier(() => {
+    attempts += 1;
+    return { status: "failed", reason: "card_declined" };
+  });
+  await store.addUser({
+    id: "usr_declined",
+    email: "declined@example.com",
+    role: "member",
+    status: "active",
+    quota: { period: "total" },
+    usage: { requests: 0, tokens: 0, costUsd: 0 },
+    walletUsd: 10,
+    autoRecharge: { enabled: true, thresholdUsd: 5, packId: "pack_10" },
+    createdAt: 1,
+    updatedAt: 1,
+  });
+
+  store.recordUserUsage("usr_declined", { requests: 1, tokens: 10, costUsd: 6 });
+  store.recordUserUsage("usr_declined", { requests: 1, tokens: 10, costUsd: 1 });
+  assert.equal(attempts, 1);
+  await Promise.resolve();
+  assert.equal(
+    (await store.findUser("usr_declined"))?.autoRecharge?.lastAttemptStatus,
+    "failed",
+  );
+});
+
+test("a new quota period re-arms the low-balance alert and the auto top-up", async (t) => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "multivibe-store-"));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const store = new AccountStore(path.join(directory, "accounts.json"));
+  await store.init();
+  const alerts: string[] = [];
+  const charges: string[] = [];
+  store.setLowBalanceNotifier((notice) => alerts.push(notice.userId));
+  store.setAutoRechargeNotifier((notice) => {
+    charges.push(notice.userId);
+    return { status: "succeeded", paymentId: "pay_rollover" };
+  });
+  const previousMonth = new Date();
+  previousMonth.setUTCMonth(previousMonth.getUTCMonth() - 1);
+  await store.addUser({
+    id: "usr_rollover",
+    email: "rollover@example.com",
+    role: "member",
+    status: "active",
+    quota: { period: "month", creditUsd: 5 },
+    usage: { periodStart: periodStartFor("month", previousMonth), requests: 1, tokens: 1, costUsd: 5, grantedCostUsd: 5 },
+    walletUsd: 0,
+    lowBalanceEmails: { lastNotifiedAt: 1 },
+    autoRecharge: {
+      enabled: true,
+      thresholdUsd: 5,
+      packId: "pack_10",
+      lastAttemptAt: 1,
+    },
+    createdAt: 1,
+    updatedAt: 1,
+  });
+
+  // The month has rolled since the stored period start: the allowance is back,
+  // so the first request of the new period opens a fresh low period instead of
+  // inheriting last month's markers.
+  store.recordUserUsage("usr_rollover", { requests: 1, tokens: 10, costUsd: 4.5 });
+  assert.deepEqual(alerts, ["usr_rollover"]);
+  assert.deepEqual(charges, ["usr_rollover"]);
+});

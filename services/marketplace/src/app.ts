@@ -351,6 +351,22 @@ export function createMarketplaceApp(options: MarketplaceAppOptions): express.Ex
     }
   });
 
+  instanceRouter.post("/auto-recharge", idempotency, async (req, res) => {
+    try {
+      const result = await broker.autoRecharge(req.instance as Instance, req.body);
+      res.json(result);
+    } catch (error) {
+      return sendError(res, error);
+    }
+  });
+
+  instanceRouter.get("/payment-method", (req, res) => {
+    const userRef = typeof req.query.user_ref === "string" ? req.query.user_ref.trim() : "";
+    if (!userRef) return res.status(400).json({ error: "invalid_user" });
+    res.setHeader("cache-control", "no-store");
+    res.json(broker.paymentMethod(req.instance as Instance, userRef));
+  });
+
   instanceRouter.get("/payments", (req, res) => {
     const since = Number(req.query.since ?? 0);
     const limit = Number(req.query.limit ?? 100);

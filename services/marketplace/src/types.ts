@@ -78,7 +78,35 @@ export type ConnectAccount = {
 };
 
 export type PaymentKind = "topup" | "subscription";
-export type PaymentStatus = "open" | "paid" | "expired" | "refunded" | "disputed";
+export type PaymentStatus =
+  | "open"
+  | "paid"
+  | "expired"
+  | "refunded"
+  | "disputed"
+  /** An off-session auto top-up the card issuer refused. */
+  | "failed";
+
+/**
+ * Saved card for one member of one instance.
+ *
+ * The broker never sees the member's card: Stripe keeps it and the broker only
+ * stores the customer and payment-method ids needed for an off-session
+ * auto top-up. One mandate per `(instanceId, userRef)`; a later purchase
+ * replaces it.
+ */
+export type Mandate = {
+  instanceId: string;
+  userRef: string;
+  stripeCustomerId: string;
+  paymentMethodId: string;
+  /** Card label for the dashboard, when Stripe returned it. */
+  brand?: string;
+  last4?: string;
+  livemode: boolean;
+  createdAt: number;
+  updatedAt: number;
+};
 
 export type Payment = {
   id: string;
@@ -101,6 +129,8 @@ export type Payment = {
   interval?: "month" | "year";
   /** Opaque pack reference, for the instance's own reconciliation. */
   packId?: string;
+  /** Stripe customer used for an auto top-up; never an instance-facing value. */
+  customerId?: string;
   /** Where the broker redirects the browser once Stripe is done. */
   successUrl?: string;
   cancelUrl?: string;
@@ -158,6 +188,7 @@ export type MarketplaceData = {
   enrollments: Enrollment[];
   accounts: ConnectAccount[];
   payments: Payment[];
+  mandates: Mandate[];
   refunds: RefundRecord[];
   outbox: OutboxEvent[];
   stripeEvents: StripeEventRecord[];
@@ -173,6 +204,7 @@ export function emptyData(): MarketplaceData {
     enrollments: [],
     accounts: [],
     payments: [],
+    mandates: [],
     refunds: [],
     outbox: [],
     stripeEvents: [],

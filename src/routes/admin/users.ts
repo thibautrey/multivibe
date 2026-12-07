@@ -362,6 +362,11 @@ export function createAdminUsersRouter({
 
     const updated = await store.patchUser(id, patch);
     if (!updated) return res.status(404).json({ error: "not_found" });
+    // A quota, plan or status edit can push the remaining credit below the
+    // member's thresholds without moving the wallet, so re-evaluate both
+    // balance reactions (alert email and automatic top-up).
+    store.evaluateLowBalance(id);
+    store.evaluateAutoRecharge(id);
     res.json({ user: publicUser(updated) });
   });
 

@@ -379,3 +379,82 @@ test("the poller applies events and can be stopped", async () => {
     await harness.cleanup();
   }
 });
+
+test("auto top-up uses the saved card and the selected pack", async () => {
+  const harness = await setup();
+  try {
+    await harness.store.patchUser("usr_1", {
+      autoRecharge: { enabled: true, thresholdUsd: 5, packId: "pack_10" },
+    });
+
+    const refused = await harness.service.autoRecharge("usr_1", "attempt-1");
+    assert.deepEqual(refused.status, "failed");
+    assert.equal(refused.reason, "no_payment_method");
+    // The broker saw the request but refused it: no payment exists.
+    assert.equal(harness.broker.payments.size, 0);
+
+    harness.broker.markCardSaved();
+    const result = await harness.service.autoRecharge("usr_1", "attempt-2");
+    assert.equal(result.status, "succeeded");
+    const call = harness.broker.autoRechargeCalls.at(-1);
+    assert.equal(call?.packId, "pack_10");
+    assert.equal(call?.creditUsd, 10);
+    assert.equal(call?.amountCents, 1000);
+
+    // The broker emits the same payment.succeeded event as a normal purchase.
+    await harness.service.syncEvents();
+    assert.equal(walletOf(harness.store, "usr_1"), 10);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("a card that needs authentication is reported without credit", async () => {
+  const harness = await setup();
+  try {
+    await harness.store.patchUser("usr_1", {
+      autoRecharge: { enabled: true, thresholdUsd: 5, packId: "pack_10" },
+    });
+    harness.broker.markCardSaved();
+    harness.broker.autoRechargeStatus = "requires_action";
+    const result = await harness.service.autoRecharge("usr_1", "attempt-3");
+    assert.equal(result.status, "failed");
+    assert.equal(result.reason, "authentication_required");
+    await harness.service.syncEvents();
+    assert.equal(walletOf(harness.store, "usr_1"), 0);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("auto top-up with a removed pack fails without touching the broker", async () => {
+  const harness = await setup();
+  try {
+    await harness.store.patchUser("usr_1", {
+      autoRecharge: { enabled: true, thresholdUsd: 5, packId: "pack_gone" },
+    });
+    harness.broker.markCardSaved();
+    const result = await harness.service.autoRecharge("usr_1", "attempt-4");
+    assert.deepEqual(result, { status: "failed", reason: "pack_not_found" });
+    assert.equal(harness.broker.autoRechargeCalls.length, 0);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("member billing reports the saved card used by auto top-up", async () => {
+  const harness = await setup();
+  try {
+    const before = await harness.service.memberBilling(
+      (await harness.store.findUser("usr_1"))!,
+    );
+    assert.equal(before.paymentMethod.saved, false);
+    harness.broker.markCardSaved();
+    const after = await harness.service.memberBilling(
+      (await harness.store.findUser("usr_1"))!,
+    );
+    assert.deepEqual(after.paymentMethod, { saved: true, brand: "visa", last4: "4242" });
+  } finally {
+    await harness.cleanup();
+  }
+});

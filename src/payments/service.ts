@@ -27,6 +27,7 @@ import {
 } from "./credentials.js";
 import { MARKETPLACE_POLL_INTERVAL_MS, MARKETPLACE_REQUEST_TIMEOUT_MS } from "../config.js";
 import { trimTrailingSlashes } from "../string-utils.js";
+import { autoRechargeSettings } from "../auto-recharge.js";
 
 export class PaymentsError extends Error {
   constructor(
@@ -79,6 +80,8 @@ export type MemberBilling = {
   packs: PaymentPack[];
   payments: PublicPayment[];
   connect: BrokerConnectStatus;
+  /** Card the broker keeps for an off-session auto top-up, when known. */
+  paymentMethod: { saved: boolean; brand?: string; last4?: string };
 };
 
 const DEFAULT_PACKS: PaymentPack[] = [];
@@ -578,7 +581,7 @@ export class PaymentsService {
         if (!userId || !paymentId || !Number.isFinite(creditUsd) || creditUsd <= 0) return;
         const user = await this.store.findUser(userId);
         if (!user) return;
-        await this.store.creditWalletFromPayment(userId, {
+        const applied = await this.store.creditWalletFromPayment(userId, {
           paymentId,
           creditUsd,
           actor: "stripe",
@@ -587,6 +590,18 @@ export class PaymentsService {
             currency: String(payload.currency ?? "EUR"),
           }),
         });
+        // Settle the dashboard state of the auto top-up this payment funded.
+        if (applied?.applied) {
+          this.store.markAutoRechargePayment(userId, paymentId, "succeeded");
+        }
+        return;
+      }
+      case "payment.failed": {
+        const userId = String(payload.userRef ?? "");
+        const paymentId = String(payload.paymentId ?? "");
+        if (userId && paymentId) {
+          this.store.markAutoRechargePayment(userId, paymentId, "failed");
+        }
         return;
       }
       case "payment.refunded":
@@ -702,7 +717,86 @@ export class PaymentsService {
       packs: settings.enabled ? await this.listPacks() : [],
       payments: await this.history(user.id).catch(() => []),
       connect: settings.connect ?? emptyConnect(),
+      paymentMethod: await this.savedPaymentMethod(user.id),
     };
+  }
+
+  /** Dashboard hint only: a Stripe hiccup must not break the credit page. */
+  async savedPaymentMethod(
+    userId: string,
+  ): Promise<{ saved: boolean; brand?: string; last4?: string }> {
+    try {
+      const client = await this.client();
+      return await client.paymentMethod(userId);
+    } catch {
+      return { saved: false };
+    }
+  }
+
+  /**
+   * Charge the member's saved card for the pack their policy selected.
+   *
+   * Called by the account store when credit crosses the member's threshold.
+   * Every failure is reported as a value, never thrown: a declined card must
+   * not break quota accounting or retry on every request.
+   */
+  async autoRecharge(
+    userId: string,
+    attemptId: string,
+  ): Promise<{ status: "pending" | "succeeded" | "failed"; paymentId?: string; reason?: string }> {
+    const settings = await this.settings();
+    if (!settings.enabled) return { status: "failed", reason: "payments_disabled" };
+    const user = await this.store.findUser(userId);
+    if (!user || user.status !== "active") {
+      return { status: "failed", reason: "inactive_user" };
+    }
+    const policy = autoRechargeSettings(user);
+    if (!policy.enabled || !policy.packId) {
+      return { status: "failed", reason: "not_configured" };
+    }
+    const pack = (settings.packs ?? []).find(
+      (candidate) => candidate.id === policy.packId && candidate.enabled !== false,
+    );
+    if (!pack) return { status: "failed", reason: "pack_not_found" };
+    if (
+      !Number.isInteger(pack.amountCents) ||
+      pack.amountCents < 50 ||
+      pack.amountCents > 1_000_000 ||
+      !Number.isFinite(pack.creditUsd) ||
+      pack.creditUsd <= 0
+    ) {
+      return { status: "failed", reason: "invalid_pack" };
+    }
+    try {
+      const client = await this.client();
+      const result = await client.autoRecharge({
+        attemptId,
+        packId: pack.id,
+        amountCents: pack.amountCents,
+        currency: (pack.currency || settings.currency || "EUR").toUpperCase(),
+        creditUsd: pack.creditUsd + (pack.bonusUsd ?? 0),
+        userRef: user.id,
+        ...(user.email ? { customerEmail: user.email } : {}),
+        productName: pack.label || `${pack.creditUsd.toFixed(2)} USD credit`,
+      });
+      if (result.status === "succeeded") {
+        return { status: "succeeded", paymentId: result.paymentId };
+      }
+      if (result.status === "processing") {
+        return { status: "pending", paymentId: result.paymentId };
+      }
+      return {
+        status: "failed",
+        paymentId: result.paymentId,
+        reason:
+          result.status === "requires_action" ? "authentication_required" : "declined",
+      };
+    } catch (error) {
+      if (error instanceof BrokerClientError) {
+        return { status: "failed", reason: error.code };
+      }
+      return { status: "failed", reason: "broker_unavailable" };
+    }
   }
 
   // --- Admin operations ----------------------------------------------------

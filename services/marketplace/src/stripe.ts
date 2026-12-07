@@ -31,10 +31,44 @@ export type StripeCheckoutSession = {
   status?: "open" | "complete" | "expired";
   payment_intent?: string;
   subscription?: string;
+  /** Customer Checkout created or reused, needed to save the card. */
+  customer?: string;
   /** Invoice created by Checkout for this payment or the first subscription invoice. */
   invoice?: string;
   live_mode?: boolean;
   livemode?: boolean;
+};
+
+export type StripePaymentIntent = {
+  id: string;
+  status: string;
+  customer?: string;
+  payment_method?: string;
+  amount?: number;
+  currency?: string;
+  /** Present when the retrieve call expands `payment_method`. */
+  cardBrand?: string;
+  cardLast4?: string;
+  last_payment_error?: { code?: string; message?: string };
+};
+
+export type StripeCustomer = { id: string };
+
+export type CreateCustomerInput = {
+  email?: string;
+  name?: string;
+  metadata: Record<string, string>;
+};
+
+export type CreatePaymentIntentInput = {
+  amountCents: number;
+  currency: string;
+  customerId: string;
+  paymentMethodId?: string;
+  feeCents: number;
+  metadata: Record<string, string>;
+  description?: string;
+  receiptEmail?: string;
 };
 
 export type StripeInvoice = {
@@ -74,6 +108,10 @@ export type CreateCheckoutInput = {
   interval?: "month" | "year";
   userRef: string;
   customerEmail?: string;
+  /** Existing Stripe customer; Checkout creates one when absent and asked. */
+  customerId?: string;
+  /** Ask Stripe to keep the card for an off-session auto top-up. */
+  savePaymentMethod?: boolean;
   successUrl: string;
   cancelUrl: string;
   applicationFeePercent?: number;
@@ -96,11 +134,25 @@ export interface StripeGateway {
   ): Promise<StripeAccountLink>;
   createLoginLink(accountId: string): Promise<{ url: string }>;
   retrieveAccount(accountId: string): Promise<StripeAccount>;
+  createCustomer(
+    input: CreateCustomerInput,
+    stripeAccountId: string | undefined,
+    idempotencyKey: string,
+  ): Promise<StripeCustomer>;
   createCheckoutSession(
     input: CreateCheckoutInput,
     stripeAccountId: string | undefined,
     idempotencyKey: string,
   ): Promise<StripeCheckoutSession>;
+  createPaymentIntent(
+    input: CreatePaymentIntentInput,
+    stripeAccountId: string | undefined,
+    idempotencyKey: string,
+  ): Promise<StripePaymentIntent>;
+  retrievePaymentIntent(
+    paymentIntentId: string,
+    stripeAccountId?: string,
+  ): Promise<StripePaymentIntent>;
   retrieveCheckoutSession(
     sessionId: string,
     stripeAccountId?: string,
@@ -314,6 +366,23 @@ export class StripeRestClient implements StripeGateway {
     return normalizeAccount(payload, Boolean(payload.livemode));
   }
 
+  async createCustomer(
+    input: CreateCustomerInput,
+    stripeAccountId: string | undefined,
+    idempotencyKey: string,
+  ): Promise<StripeCustomer> {
+    const payload = await this.request<Record<string, unknown>>("POST", "/v1/customers", {
+      stripeAccount: stripeAccountId,
+      idempotencyKey,
+      body: {
+        metadata: input.metadata,
+        ...(input.email ? { email: input.email } : {}),
+        ...(input.name ? { name: input.name.slice(0, 200) } : {}),
+      },
+    });
+    return { id: String(payload.id ?? "") };
+  }
+
   async createCheckoutSession(
     input: CreateCheckoutInput,
     stripeAccountId: string | undefined,
@@ -343,7 +412,12 @@ export class StripeRestClient implements StripeGateway {
       cancel_url: input.cancelUrl,
       client_reference_id: input.userRef,
       metadata,
-      ...(input.customerEmail ? { customer_email: input.customerEmail } : {}),
+      ...(input.customerId
+        ? { customer: input.customerId }
+        : input.customerEmail
+          ? { customer_email: input.customerEmail }
+          : {}),
+      ...(!input.customerId && input.savePaymentMethod ? { customer_creation: "always" } : {}),
     };
     if (input.kind === "subscription") {
       body.subscription_data = {
@@ -356,6 +430,9 @@ export class StripeRestClient implements StripeGateway {
       body.payment_intent_data = {
         metadata,
         ...(input.feeCents > 0 ? { application_fee_amount: input.feeCents } : {}),
+        // Keep the card on file so a low balance can be topped up later
+        // without sending the member back through Checkout.
+        ...(input.savePaymentMethod ? { setup_future_usage: "off_session" } : {}),
       };
       // Ask Stripe for a customer-facing invoice so members can download
       // their receipt without an instance-side document store.
@@ -367,6 +444,49 @@ export class StripeRestClient implements StripeGateway {
       { body, stripeAccount: stripeAccountId, idempotencyKey },
     );
     return normalizeSession(payload);
+  }
+
+  async createPaymentIntent(
+    input: CreatePaymentIntentInput,
+    stripeAccountId: string | undefined,
+    idempotencyKey: string,
+  ): Promise<StripePaymentIntent> {
+    const payload = await this.request<Record<string, unknown>>(
+      "POST",
+      "/v1/payment_intents",
+      {
+        stripeAccount: stripeAccountId,
+        idempotencyKey,
+        body: {
+          amount: input.amountCents,
+          currency: input.currency.toLowerCase(),
+          customer: input.customerId,
+          ...(input.paymentMethodId ? { payment_method: input.paymentMethodId } : {}),
+          // Off-session means the member is not in the browser: a card that
+          // needs 3-D Secure comes back as `requires_action` instead of opening
+          // a challenge, and the instance asks the member to pay manually.
+          confirm: true,
+          off_session: true,
+          metadata: input.metadata,
+          ...(input.feeCents > 0 ? { application_fee_amount: input.feeCents } : {}),
+          ...(input.description ? { description: input.description.slice(0, 500) } : {}),
+          ...(input.receiptEmail ? { receipt_email: input.receiptEmail } : {}),
+        },
+      },
+    );
+    return normalizePaymentIntent(payload);
+  }
+
+  async retrievePaymentIntent(
+    paymentIntentId: string,
+    stripeAccountId?: string,
+  ): Promise<StripePaymentIntent> {
+    const payload = await this.request<Record<string, unknown>>(
+      "GET",
+      `/v1/payment_intents/${encodeURIComponent(paymentIntentId)}?expand[]=payment_method`,
+      { stripeAccount: stripeAccountId },
+    );
+    return normalizePaymentIntent(payload);
   }
 
   async retrieveCheckoutSession(
@@ -430,6 +550,38 @@ export class StripeRestClient implements StripeGateway {
   }
 }
 
+function normalizePaymentIntent(payload: Record<string, unknown>): StripePaymentIntent {
+  // The retrieve call expands `payment_method`; a plain id arrives otherwise.
+  const method = payload.payment_method;
+  const card =
+    method && typeof method === "object"
+      ? ((method as Record<string, unknown>).card as Record<string, unknown> | undefined)
+      : undefined;
+  const error = payload.last_payment_error as Record<string, unknown> | undefined;
+  return {
+    id: String(payload.id ?? ""),
+    status: String(payload.status ?? "unknown"),
+    ...(typeof payload.customer === "string" ? { customer: payload.customer } : {}),
+    ...(typeof method === "string"
+      ? { payment_method: method }
+      : method && typeof method === "object" && typeof (method as Record<string, unknown>).id === "string"
+        ? { payment_method: String((method as Record<string, unknown>).id) }
+        : {}),
+    ...(typeof payload.amount === "number" ? { amount: payload.amount } : {}),
+    ...(typeof payload.currency === "string" ? { currency: payload.currency } : {}),
+    ...(typeof card?.brand === "string" ? { cardBrand: card.brand } : {}),
+    ...(typeof card?.last4 === "string" ? { cardLast4: card.last4 } : {}),
+    ...(error
+      ? {
+          last_payment_error: {
+            ...(typeof error.code === "string" ? { code: error.code } : {}),
+            ...(typeof error.message === "string" ? { message: error.message } : {}),
+          },
+        }
+      : {}),
+  };
+}
+
 function normalizeSession(payload: Record<string, unknown>): StripeCheckoutSession {
   return {
     id: String(payload.id ?? ""),
@@ -444,6 +596,7 @@ function normalizeSession(payload: Record<string, unknown>): StripeCheckoutSessi
       ? { payment_intent: payload.payment_intent }
       : {}),
     ...(typeof payload.subscription === "string" ? { subscription: payload.subscription } : {}),
+    ...(typeof payload.customer === "string" ? { customer: payload.customer } : {}),
     ...(typeof payload.invoice === "string" ? { invoice: payload.invoice } : {}),
     livemode: Boolean(payload.livemode),
   };

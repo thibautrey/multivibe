@@ -124,7 +124,10 @@ its windows onto the member, where the same reset and enforcement apply; custom
 windows remain available.
 
 A user can also hold a **prepaid balance** (`walletUsd`), credited by an admin
-from the **Users** tab or, later, by a Stripe top-up. It never resets with the
+from the **Users** tab or by a card through the **Credit** tab. Members can also
+schedule an automatic top-up: when their available credit reaches the threshold
+they chose, the instance charges the saved card for the credit pack they chose,
+at most once per drop. It never resets with the
 quota period: a request spends the period allowance first, then the prepaid
 balance, and the account is blocked once both are exhausted. Each movement is
 recorded in a bounded audit trail (allowance grant, top-up, adjustment, refund,
@@ -143,7 +146,10 @@ An instance can also let members buy that prepaid balance by card. The
 Stripe Connect v2 onboarding link in one click, and edits the credit packs the
 **Credit** tab sells. The admin stays the merchant of record: the charge is a
 direct charge on the admin's own Stripe account, MultiVibe keeps a per-instance
-commission (5% by default), and refunds are issued from the same panel.
+commission (5% by default), and refunds are issued from the same panel. The
+broker keeps the member's card on the instance's Stripe customer after a
+purchase, which is what the optional auto top-up charges off-session; the card
+number never reaches the instance.
 
 The marketplace broker is a separate service in `services/marketplace`; see its
 README for deployment. The default broker is
@@ -210,10 +216,13 @@ works; behind a proxy set `MULTIVIBE_PUBLIC_ORIGIN` as the fallback, and
 (for example to share a passkey across subdomains).
 
 Transactional account emails (low balance, successful top-up and spend limit)
-are opt-in over SMTP. Set `MULTIVIBE_SMTP_ENABLED=true` plus `SMTP_HOST`, and
-see [`docs/notifications/email.md`](./docs/notifications/email.md) and
-[`.env.example`](./.env.example) for the full configuration, event API and
-security notes. A disabled or incomplete configuration is a silent no-op.
+are sent over SMTP once configured. Set `MULTIVIBE_SMTP_ENABLED=true` plus
+`SMTP_HOST`, and see [`docs/notifications/email.md`](./docs/notifications/email.md)
+and [`.env.example`](./.env.example) for the full configuration, event API and
+security notes. The low-balance alert is on by default at 5 USD per member and
+can be changed or disabled on the **Credit** tab; set
+`MULTIVIBE_LOW_BALANCE_ALERTS=false` to keep the sender off instance-wide. A
+disabled or incomplete configuration is a silent no-op.
 
 With email configured, new members also receive a short onboarding journey that
 reads their account state: connect a provider account after three days without

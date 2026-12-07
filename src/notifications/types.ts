@@ -8,9 +8,13 @@ import type { AccountStore } from "../store.js";
  * rejects a new event type until it has a template.
  */
 export type NotificationPayloads = {
-  /** Prepaid wallet fell at or below the configured low-balance threshold. */
+  /**
+   * Remaining credit (period allowance plus prepaid wallet) fell to the
+   * member's low-balance threshold.
+   */
   balance_low: {
-    balanceUsd: number;
+    /** Remaining credit: period allowance plus prepaid wallet. */
+    remainingCreditUsd: number;
     thresholdUsd?: number;
     /** Absolute http(s) link override; defaults to `<appUrl>/billing`. */
     ctaUrl?: string;

@@ -7,6 +7,7 @@ import type {
   Enrollment,
   IdempotencyRecord,
   Instance,
+  Mandate,
   MarketplaceData,
   OutboxEvent,
   Payment,
@@ -54,6 +55,7 @@ export class MarketplaceStore {
         enrollments: parsed.enrollments ?? [],
         accounts: parsed.accounts ?? [],
         payments: parsed.payments ?? [],
+        mandates: parsed.mandates ?? [],
         refunds: parsed.refunds ?? [],
         outbox: parsed.outbox ?? [],
         stripeEvents: parsed.stripeEvents ?? [],
@@ -229,6 +231,39 @@ export class MarketplaceStore {
     this.data.payments[index] = { ...this.data.payments[index], ...patch, id };
     await this.commit();
     return clone(this.data.payments[index]);
+  }
+
+  // --- Saved cards ---------------------------------------------------------
+
+  findMandate(
+    instanceId: string,
+    userRef: string,
+    livemode?: boolean,
+  ): Mandate | undefined {
+    const found = this.data.mandates.find(
+      (candidate) =>
+        candidate.instanceId === instanceId &&
+        candidate.userRef === userRef &&
+        (livemode === undefined || candidate.livemode === livemode),
+    );
+    return found ? clone(found) : undefined;
+  }
+
+  async upsertMandate(mandate: Mandate): Promise<Mandate> {
+    const index = this.data.mandates.findIndex(
+      (candidate) =>
+        candidate.instanceId === mandate.instanceId && candidate.userRef === mandate.userRef,
+    );
+    if (index === -1) this.data.mandates.push(clone(mandate));
+    else {
+      this.data.mandates[index] = {
+        ...this.data.mandates[index],
+        ...mandate,
+        createdAt: this.data.mandates[index].createdAt,
+      };
+    }
+    await this.commit();
+    return clone(mandate);
   }
 
   // --- Refunds -------------------------------------------------------------
