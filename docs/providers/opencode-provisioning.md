@@ -44,7 +44,7 @@ CLI also ships Node.
 | `GET /.well-known/opencode` | none | Discovery manifest: `auth` command and the `remote_config` URL |
 | `POST /.well-known/opencode/device` | none, rate limited | Starts a device authorization |
 | `POST /.well-known/opencode/device/token` | none, rate limited | Polls it; returns the API key exactly once |
-| `GET /opencode/device` | dashboard session for approval | Browser page that approves or rejects a pending login |
+| `GET /opencode/device` | none (the page itself) | Browser page that approves or rejects a pending login |
 | `POST /admin/opencode/device/approve` | dashboard session | Issues the key and binds it to the pending login |
 | `POST /admin/opencode/device/deny` | dashboard session | Rejects the pending login |
 | `GET /v1/opencode/config` | MultiVibe API key | The provider configuration OpenCode merges |
@@ -53,6 +53,11 @@ The manifest is public on purpose: a client must be able to discover how to
 authenticate before it has a credential. It carries no secret, and the
 credential reference it names (`{env:MULTIVIBE_API_KEY}`) is substituted by
 OpenCode from the stored connection.
+
+Device creation and polling have separate budgets, and a pending code is polled
+at most once per declared interval. Requests are counted globally rather than
+per client address, because the control plane only ever sees its loopback peer
+and cannot trust a forwarded address for authentication-adjacent limits.
 
 `GET /v1/opencode/config` rebuilds the document on every request:
 
@@ -66,9 +71,13 @@ OpenCode from the stored connection.
 - context and output limits, reasoning support, tool support and modalities are
   copied from the catalog metadata when the upstream account reports them.
 
-Set `MULTIVIBE_OPENCODE_ORIGIN` to pin the advertised origin when the instance
-sits behind a proxy that rewrites `Host`. Without it, the request's forwarded
-origin is used.
+The advertised origin follows the request: `X-Forwarded-Proto` when a proxy
+reports the scheme, `http` for a loopback host, and `https` for any public host,
+because the control plane itself is always reached over loopback and would
+otherwise report `http` for a public HTTPS instance. Pin
+`MULTIVIBE_OPENCODE_ORIGIN` when the instance sits behind a proxy that rewrites
+`Host`, or when it is served over plain HTTP on a non-loopback name (a LAN
+hostname, for example).
 
 ## Provider precedence
 
@@ -111,13 +120,19 @@ The default model is not part of the accepted subset either. A member chooses it
 once in OpenCode, or the instance documents a recommended one; the provider
 cannot set it silently.
 
+The provider package name, the `providers` document shape and the remote-config
+allow-list were verified against OpenCode 2.4.3: a real `opencode auth login`
+completed the flow and `opencode models` listed the delivered models.
+
 ## Tests
 
 ```sh
 npx tsx --test src/opencode-provisioning.test.ts
 ```
 
-The tests cover the manifest shape, the generated auth command, the device
-authorization lifecycle (pending, approved once, replayed, expired, denied), the
-projection of catalog entries onto OpenCode model fields, key ownership, and an
-end-to-end run of the generated command against a local instance.
+The tests cover the manifest shape, the chosen scheme and origin, the generated
+auth command, the device authorization lifecycle (pending, paced polling,
+approved once, replayed, expired, denied), the projection of catalog entries onto
+OpenCode model fields, key ownership, an anonymous approval, a denial that mints
+nothing, the anti-framing headers, and an end-to-end run of the generated
+command against a local instance.

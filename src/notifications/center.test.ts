@@ -114,3 +114,41 @@ test("service announcements reach every subscriber and every channel view", () =
   // The announcement is stored once, not per member.
   assert.equal(center.channelCount, 2);
 });
+
+test("a sweep drops channels that have been silent for a month", () => {
+  let clock = NOW;
+  const center = new NotificationCenter({ now: () => clock });
+  center.publish({ channel: "usr_old", type: "t", severity: "info", title: "T", message: "old" });
+  center.publish({ channel: "usr_new", type: "t", severity: "info", title: "T", message: "new" });
+  clock += 31 * 24 * 60 * 60 * 1000;
+  center.publish({ channel: "usr_new", type: "t", severity: "info", title: "T", message: "fresh" });
+  assert.equal(center.sweep(30 * 24 * 60 * 60 * 1000), 1);
+  assert.equal(center.channelCount, 1);
+  assert.deepEqual(center.list("usr_old"), []);
+});
+
+test("a repeated in-app entry from a retried email does not stack", () => {
+  const center = new NotificationCenter({ now: () => NOW, idFactory: (() => {
+    let index = 0;
+    return () => `retry-${++index}`;
+  })() });
+  const event: NotificationEvent = {
+    type: "balance_low",
+    data: { remainingCreditUsd: 2, thresholdUsd: 5 },
+  };
+  publishInApp("usr_retry", event, { center, now: () => NOW });
+  publishInApp("usr_retry", event, { center, now: () => NOW + 60_000 });
+  assert.equal(center.list("usr_retry").length, 1);
+
+  // A different amount is a different warning and is kept.
+  publishInApp(
+    "usr_retry",
+    { type: "balance_low", data: { remainingCreditUsd: 1, thresholdUsd: 5 } },
+    { center, now: () => NOW + 90_000 },
+  );
+  assert.equal(center.list("usr_retry").length, 2);
+
+  // Outside the window the same message is delivered again.
+  publishInApp("usr_retry", event, { center, now: () => NOW + 3 * 60_000 });
+  assert.equal(center.list("usr_retry").length, 3);
+});

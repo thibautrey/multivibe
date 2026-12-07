@@ -145,6 +145,12 @@ test("device authorization is approved once and then refuses replay", () => {
   clock += 11 * 60 * 1000;
   assert.deepEqual(devices.poll(expiring.deviceCode), { status: "expired" });
   assert.equal(devices.approve(expiring.userCode, { apiKey: "mv_late" }), "expired");
+
+  const paced = devices.create();
+  assert.deepEqual(devices.poll(paced.deviceCode), { status: "pending" });
+  assert.deepEqual(devices.poll(paced.deviceCode), { status: "slow_down", intervalSeconds: 1 });
+  clock += 1_000;
+  assert.deepEqual(devices.poll(paced.deviceCode), { status: "pending" });
 });
 
 test("approval page escapes the code and asks signed-out visitors to sign in", () => {
@@ -157,18 +163,33 @@ test("approval page escapes the code and asks signed-out visitors to sign in", (
   assert.match(signedIn, /value="ABCD-EFGH"/u);
 });
 
-test("public origin prefers the pinned value over the forwarded header", () => {
-  const request = {
-    header: (name: string) =>
-      name === "x-forwarded-host" ? "spoofed.example.com" : name === "x-forwarded-proto" ? "https" : undefined,
-    protocol: "http",
-  } as any;
-  assert.equal(openCodeOriginFor(request, { publicOrigin: "https://app.example.com" }), "https://app.example.com");
-  assert.equal(openCodeOriginFor(request, {}), "https://spoofed.example.com");
-  assert.throws(
-    () => openCodeOriginFor({ header: () => undefined, protocol: "https" } as any, {}),
-    /public origin/u,
+test("public origin prefers the pinned value and never guesses the wrong scheme", () => {
+  const request = (headers: Record<string, string>, protocol = "http") =>
+    ({
+      header: (name: string) => headers[name],
+      protocol,
+    }) as any;
+
+  assert.equal(
+    openCodeOriginFor(request({ "x-forwarded-host": "spoofed.example.com", "x-forwarded-proto": "https" }), {
+      publicOrigin: "https://app.example.com",
+    }),
+    "https://app.example.com",
   );
+  // The control plane is reached over loopback, so a missing forwarded scheme
+  // on a public host means the proxy terminated TLS.
+  assert.equal(
+    openCodeOriginFor(request({ "x-forwarded-host": "app.example.com" }), {}),
+    "https://app.example.com",
+  );
+  assert.equal(
+    openCodeOriginFor(request({ host: "app.example.com", "x-forwarded-proto": "http" }), {}),
+    "http://app.example.com",
+  );
+  // A local instance stays reachable without TLS.
+  assert.equal(openCodeOriginFor(request({ host: "127.0.0.1:1455" }), {}), "http://127.0.0.1:1455");
+  assert.equal(openCodeOriginFor(request({ host: "localhost:1455" }), {}), "http://localhost:1455");
+  assert.throws(() => openCodeOriginFor(request({}), {}), /public origin/u);
 });
 
 test("device flow mints one member key and the config endpoint requires it", async (t) => {
@@ -320,4 +341,81 @@ test("the generated auth command prints the key and stores it for plugins", asyn
   assert.deepEqual(stored, { baseUrl: server.base, apiKey: store.keys[0]!.key });
   const mode = (await fs.stat(`${configHome}/multivibe/opencode.json`)).mode & 0o777;
   assert.equal(mode, 0o600);
+});
+
+test("approval and denial require a member and denial never mints a key", async (t) => {
+  const store = deviceStore();
+  const devices = new OpenCodeDeviceAuthorizations({ now: () => NOW, intervalSeconds: 1 });
+  let signedIn = false;
+  const options = {
+    store,
+    edgeBaseUrl: "http://127.0.0.1:9",
+    publicOrigin: "https://app.example.com",
+    devices,
+    memberForRequest: () => (signedIn ? { userId: "usr_member" } : null),
+    now: () => NOW,
+  };
+  const app = express();
+  app.use(express.json());
+  app.use("/admin/opencode", createOpenCodeApprovalRouter(options));
+  const server = await listen(app);
+  t.after(server.close);
+
+  const authorization = devices.create();
+  const anonymous = await fetch(`${server.base}/admin/opencode/device/approve`, {
+    method: "POST",
+    headers: { "content-type": "application/json", accept: "application/json" },
+    body: JSON.stringify({ code: authorization.userCode }),
+  });
+  assert.equal(anonymous.status, 401);
+  assert.equal(store.keys.length, 0);
+
+  signedIn = true;
+  const denied = await fetch(`${server.base}/admin/opencode/device/deny`, {
+    method: "POST",
+    headers: { "content-type": "application/json", accept: "application/json" },
+    body: JSON.stringify({ code: authorization.userCode }),
+  });
+  assert.equal(denied.status, 200);
+  assert.deepEqual(devices.poll(authorization.deviceCode), { status: "denied" });
+  assert.equal(store.keys.length, 0);
+
+  const second = devices.create();
+  const approved = await fetch(`${server.base}/admin/opencode/device/approve`, {
+    method: "POST",
+    headers: { "content-type": "application/json", accept: "application/json" },
+    body: JSON.stringify({ code: second.userCode }),
+  });
+  assert.equal(approved.status, 201);
+  assert.equal(store.keys.length, 1);
+
+  const lateDeny = await fetch(`${server.base}/admin/opencode/device/deny`, {
+    method: "POST",
+    headers: { "content-type": "application/json", accept: "application/json" },
+    body: JSON.stringify({ code: second.userCode }),
+  });
+  assert.equal(lateDeny.status, 409);
+  assert.equal(store.keys.length, 1, "a live key is not revoked by a late denial");
+});
+
+test("the approval page refuses to be framed", async (t) => {
+  const store = deviceStore();
+  const devices = new OpenCodeDeviceAuthorizations({ now: () => NOW });
+  const options = {
+    store,
+    edgeBaseUrl: "http://127.0.0.1:9",
+    publicOrigin: "https://app.example.com",
+    devices,
+    memberForRequest: () => ({ userId: "usr_member" }),
+    now: () => NOW,
+  };
+  const app = express();
+  app.use(createOpenCodeProvisioningRouter(options));
+  const server = await listen(app);
+  t.after(server.close);
+
+  const page = await fetch(`${server.base}/opencode/device`);
+  assert.equal(page.headers.get("x-frame-options"), "DENY");
+  assert.match(page.headers.get("content-security-policy") ?? "", /frame-ancestors 'none'/u);
+  assert.equal(page.headers.get("referrer-policy"), "no-referrer");
 });

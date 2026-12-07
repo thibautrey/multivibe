@@ -51,6 +51,7 @@ export class NotificationCenter {
   private readonly now: () => number;
   private readonly maxPerChannel: number;
   private readonly idFactory: () => string;
+  private publishes = 0;
 
   constructor(
     options: {
@@ -81,6 +82,8 @@ export class NotificationCenter {
       current.splice(0, current.length - this.maxPerChannel);
     }
     this.channels.set(input.channel, current);
+    this.publishes += 1;
+    if (this.publishes % 100 === 0) this.sweep();
     const targets =
       input.channel === BROADCAST_CHANNEL
         ? [...this.listeners.values()]
@@ -123,6 +126,23 @@ export class NotificationCenter {
   /** Drops one channel's history; used when a member is deleted. */
   clear(channel: string): void {
     this.channels.delete(channel);
+  }
+
+  /**
+   * Drops channels whose newest entry is older than `maxAgeMs`. Called
+   * opportunistically while publishing, so the per-member rings of members who
+   * were notified once do not accumulate forever.
+   */
+  sweep(maxAgeMs = 30 * 24 * 60 * 60 * 1000): number {
+    const cutoff = this.now() - maxAgeMs;
+    let removed = 0;
+    for (const [channel, entries] of this.channels) {
+      const newest = entries[entries.length - 1];
+      if (newest && newest.createdAt >= cutoff) continue;
+      this.channels.delete(channel);
+      removed += 1;
+    }
+    return removed;
   }
 
   get channelCount(): number {

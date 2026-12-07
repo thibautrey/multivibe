@@ -146,7 +146,11 @@ export function startNotificationStream(input) {
         headers: { authorization: `Bearer ${apiKey}`, accept: "text/event-stream" },
         signal: controller.signal,
       });
-      if (!response.ok) throw new Error(`MultiVibe notifications returned ${response.status}`);
+      if (!response.ok) {
+        const error = new Error(`MultiVibe notifications returned ${response.status}`);
+        error.status = response.status;
+        throw error;
+      }
       attempt = 0;
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
@@ -179,6 +183,12 @@ export function startNotificationStream(input) {
       failure = error;
     }
     if (stopped) return;
+    if (failure?.status === 401 || failure?.status === 403) {
+      // A revoked or expired key will never recover by retrying; stop polling
+      // the instance and let the plugin be reloaded after a new login.
+      onError?.(failure);
+      return;
+    }
     if (clean) {
       // The server ends a stream at its lifetime so the client re-authenticates;
       // reconnecting at once keeps the gap short without a hot loop.

@@ -60,8 +60,10 @@ export type OpenCodeProvisioningOptions = {
   memberForRequest?: (req: express.Request) => OpenCodeMember | null;
   fetchImpl?: typeof fetch;
   now?: () => number;
-  /** Applied to the unauthenticated device routes. */
+  /** Applied to token polling, where every client is expected to call. */
   rateLimit?: RequestHandler;
+  /** Applied to device creation, which no legitimate client does in a loop. */
+  createRateLimit?: RequestHandler;
   /** Test seam: returns the models the key may use. */
   loadModels?: (apiKey: string) => Promise<OpenCodeModel[]>;
 };
@@ -74,17 +76,36 @@ function tokenFromRequest(req: express.Request): string | undefined {
   return authorization.match(/^Bearer\s+(.+)$/i)?.[1];
 }
 
-function forwardedOrigin(req: express.Request): string | undefined {
-  const proto = (req.header("x-forwarded-proto") ?? req.protocol ?? "https")
-    .split(",")[0]
-    .trim()
+function isLoopbackHost(host: string): boolean {
+  const name = host
+    .replace(/:\d+$/u, "")
+    .replace(/^\[|\]$/gu, "")
     .toLowerCase();
+  return name === "localhost" || name === "127.0.0.1" || name === "::1" || name.endsWith(".localhost");
+}
+
+/**
+ * The scheme the client used.
+ *
+ * The control plane is always reached over loopback, so `req.protocol` says
+ * `http` even when the public hop was HTTPS. A proxy that terminates TLS
+ * reports it in `x-forwarded-proto`; when that header is absent, a loopback host
+ * is a local instance and everything else is assumed to be served over HTTPS.
+ * A plain-HTTP deployment on a LAN name must pin `MULTIVIBE_OPENCODE_ORIGIN`.
+ */
+function requestScheme(req: express.Request, host: string): "http" | "https" {
+  const forwarded = (req.header("x-forwarded-proto") ?? "").split(",")[0].trim().toLowerCase();
+  if (forwarded === "http" || forwarded === "https") return forwarded;
+  return isLoopbackHost(host) ? "http" : "https";
+}
+
+function forwardedOrigin(req: express.Request): string | undefined {
   const host = (req.header("x-forwarded-host") ?? req.header("host") ?? "")
     .split(",")[0]
     .trim();
   if (!host || !/^[a-z0-9.:\[\]-]+$/iu.test(host)) return undefined;
   try {
-    return normalizeOrigin(`${proto === "http" ? "http" : "https"}://${host}`);
+    return normalizeOrigin(`${requestScheme(req, host)}://${host}`);
   } catch {
     return undefined;
   }
@@ -100,6 +121,20 @@ function unauthorized(res: express.Response, message = "A MultiVibe proxy API ke
 function deviceError(res: express.Response, status: number, error: string, description: string): void {
   res.setHeader("cache-control", "no-store");
   res.status(status).json({ error, error_description: description });
+}
+
+/**
+ * Headers for the approval page and its POSTs. The page must never be framed:
+ * a framed approval is the standard device-flow clickjacking vector.
+ */
+function approvalHeaders(res: express.Response): void {
+  res.setHeader("cache-control", "no-store");
+  res.setHeader("referrer-policy", "no-referrer");
+  res.setHeader("x-frame-options", "DENY");
+  res.setHeader(
+    "content-security-policy",
+    "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+  );
 }
 
 function newProxyApiKey(): { id: string; key: string } {
@@ -141,6 +176,7 @@ export function createOpenCodeProvisioningRouter(
   const now = options.now ?? Date.now;
   const fetchImpl = options.fetchImpl ?? fetch;
   const limiter = options.rateLimit ?? ((_req, _res, next) => next());
+  const createLimiter = options.createRateLimit ?? limiter;
 
   const loadModels =
     options.loadModels ??
@@ -168,11 +204,11 @@ export function createOpenCodeProvisioningRouter(
     const member = options.memberForRequest?.(req) ?? null;
     // The code is never taken from the URL. A prefilled code would let a link
     // get an attacker's pending login approved by a signed-in member.
-    res.setHeader("cache-control", "no-store");
+    approvalHeaders(res);
     res.type("html").send(renderDeviceApprovalPage({ signedIn: Boolean(member) }));
   });
 
-  router.post(OPENCODE_DEVICE_PATH, limiter, (req, res) => {
+  router.post(OPENCODE_DEVICE_PATH, createLimiter, (req, res) => {
     const authorization = options.devices.create();
     const origin = (() => {
       try {
@@ -267,6 +303,7 @@ export function createOpenCodeApprovalRouter(
     req.header("content-type")?.includes("form-urlencoded") === true;
 
   router.post("/device/approve", body, async (req, res) => {
+    approvalHeaders(res);
     const member = options.memberForRequest?.(req) ?? null;
     const code = typeof req.body?.code === "string" ? req.body.code : "";
     if (!member) {
@@ -352,6 +389,7 @@ export function createOpenCodeApprovalRouter(
   });
 
   router.post("/device/deny", body, (req, res) => {
+    approvalHeaders(res);
     const member = options.memberForRequest?.(req) ?? null;
     const code = typeof req.body?.code === "string" ? req.body.code : "";
     if (!member) {
@@ -374,6 +412,19 @@ export function createOpenCodeApprovalRouter(
       }
       return res.json({ error: "Unknown code." });
     }
+    if (outcome === "already_resolved") {
+      res.status(409);
+      if (wantsHtml(req)) {
+        return res.type("html").send(
+          renderDeviceApprovalPage({
+            code,
+            error: "This code was already approved and its key is active. Revoke it from the dashboard instead.",
+            signedIn: true,
+          }),
+        );
+      }
+      return res.json({ error: "This code was already approved." });
+    }
     if (wantsHtml(req)) {
       return res.type("html").send(
         renderDeviceApprovalPage({
@@ -382,7 +433,7 @@ export function createOpenCodeApprovalRouter(
         }),
       );
     }
-    res.json({ denied: outcome === "denied" });
+    res.json({ denied: true });
   });
 
   return router;

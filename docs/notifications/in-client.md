@@ -44,6 +44,12 @@ The stream sends:
 - one `notification` event per new entry, with the entry id as the SSE `id`;
 - a comment heartbeat every 25 seconds, so proxies keep the connection open.
 
+Each stream ends after 30 minutes and the client reconnects, so a revoked key
+stops receiving without waiting for a restart. A channel may hold eight streams
+at once (a ninth gets `429`); the OpenCode plugin opens exactly one. The
+notification rings are bounded (50 entries per channel) and channels that have
+been silent for 30 days are swept.
+
 Notifications are held in a bounded in-process ring (50 entries per channel).
 They are hints, not a durable ledger: after a control-plane restart the history
 is empty, while the facts behind it (balance, quota, subscription) stay readable
@@ -55,7 +61,8 @@ The in-app channel mirrors the account events that already trigger email
 (`balance_low`, `credit_added`, `topup_succeeded`, `spend_limit_reached`) in
 `src/notifications/in-app.ts`. Publishing happens before email delivery, so a
 member who never configured a mailbox still sees the warning in a connected
-client.
+client. An email retry republishes the same intent, so an identical entry inside
+a two-minute window is collapsed instead of stacking.
 
 The low-balance notifier is installed unconditionally for this reason;
 `MULTIVIBE_LOW_BALANCE_ALERTS` now only gates the email, not the in-app entry.

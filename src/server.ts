@@ -848,10 +848,12 @@ const openCodeProvisioning = {
     const auth = resolveAuth(req);
     return auth ? { ...(auth.userId ? { userId: auth.userId } : {}) } : null;
   },
-  // One client polls every five seconds (12 requests a minute), so the shared
-  // budget covers a room full of concurrent logins while still bounding how
-  // many pending authorizations a flood can create.
-  rateLimit: createAuthRateLimiter({ limit: 300 }),
+  // The control plane is reached over loopback, so these budgets are global by
+  // design: a forwarded header cannot be trusted to key them. Polling has its
+  // own, larger budget, while creation (which no legitimate client loops) is
+  // tightly bounded so a flood cannot fill the pending-authorization table.
+  rateLimit: createAuthRateLimiter({ limit: 600 }),
+  createRateLimit: createAuthRateLimiter({ limit: 60 }),
 };
 app.use(createOpenCodeProvisioningRouter(openCodeProvisioning));
 

@@ -42,7 +42,7 @@ function store() {
 async function withServer<T>(
   center: NotificationCenter,
   run: (base: string) => Promise<T>,
-  extra: { maxConnectionMs?: number } = {},
+  extra: { maxConnectionMs?: number; maxStreamsPerChannel?: number } = {},
 ): Promise<T> {
   const app = express();
   app.use(
@@ -154,5 +154,33 @@ test("a stream ends after its lifetime so a revoked key stops receiving", async 
       await reader.cancel().catch(() => undefined);
     },
     { maxConnectionMs: 200 },
+  );
+});
+
+test("one account cannot open unbounded streams", async () => {
+  const center = new NotificationCenter();
+  await withServer(
+    center,
+    async (base) => {
+      const controller = new AbortController();
+      const first = await fetch(`${base}/v1/notifications/stream`, {
+        headers: { authorization: "Bearer member-key" },
+        signal: controller.signal,
+      });
+      assert.equal(first.status, 200);
+      const second = await fetch(`${base}/v1/notifications/stream`, {
+        headers: { authorization: "Bearer member-key" },
+      });
+      assert.equal(second.status, 429);
+      // Another account keeps its own budget.
+      const other = await fetch(`${base}/v1/notifications/stream`, {
+        headers: { authorization: "Bearer pool-key" },
+      });
+      assert.equal(other.status, 200);
+      controller.abort();
+      await first.body?.cancel().catch(() => undefined);
+      await other.body?.cancel().catch(() => undefined);
+    },
+    { maxStreamsPerChannel: 1 },
   );
 });
