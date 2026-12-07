@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import express from "express";
 import type { AccountStore } from "./store.js";
+import { bearerTokenFromAuthorization } from "./string-utils.js";
 import type { User } from "./types.js";
 import {
   buildQuotaSurface,
@@ -44,9 +45,7 @@ function safeEqual(left: string, right: string): boolean {
 function tokenFromRequest(req: express.Request): string | undefined {
   const direct = req.header("x-api-key");
   if (direct) return direct;
-  const authorization = req.header("authorization");
-  if (!authorization) return undefined;
-  return authorization.match(/^Bearer\s+(.+)$/i)?.[1];
+  return bearerTokenFromAuthorization(req.header("authorization"));
 }
 
 /**
