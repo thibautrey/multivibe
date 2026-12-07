@@ -212,6 +212,15 @@ test("device flow mints one member key and the config endpoint requires it", asy
   assert.equal(pending.status, 400);
   assert.equal(((await pending.json()) as any).error, "authorization_pending");
 
+  const guessed = await fetch(`${server.base}/admin/opencode/device/approve`, {
+    method: "POST",
+    headers: { "content-type": "application/json", accept: "application/json" },
+    body: JSON.stringify({ code: "ZZZZ-ZZZZ" }),
+  });
+  assert.equal(guessed.status, 404);
+  // A rejected code never mints a credential that would then be revoked.
+  assert.equal(store.keys.length, 0);
+
   const approved = await fetch(`${server.base}/admin/opencode/device/approve`, {
     method: "POST",
     headers: { "content-type": "application/json", accept: "application/json" },

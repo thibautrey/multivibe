@@ -848,9 +848,10 @@ const openCodeProvisioning = {
     const auth = resolveAuth(req);
     return auth ? { ...(auth.userId ? { userId: auth.userId } : {}) } : null;
   },
-  // Five-second polling means one client costs 12 requests a minute; the
-  // budget leaves room for several concurrent logins without throttling them.
-  rateLimit: createAuthRateLimiter({ limit: 120 }),
+  // One client polls every five seconds (12 requests a minute), so the shared
+  // budget covers a room full of concurrent logins while still bounding how
+  // many pending authorizations a flood can create.
+  rateLimit: createAuthRateLimiter({ limit: 300 }),
 };
 app.use(createOpenCodeProvisioningRouter(openCodeProvisioning));
 

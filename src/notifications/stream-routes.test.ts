@@ -42,9 +42,12 @@ function store() {
 async function withServer<T>(
   center: NotificationCenter,
   run: (base: string) => Promise<T>,
+  extra: { maxConnectionMs?: number } = {},
 ): Promise<T> {
   const app = express();
-  app.use(createNotificationStreamRouter({ store: store(), center, heartbeatMs: 0 }));
+  app.use(
+    createNotificationStreamRouter({ store: store(), center, heartbeatMs: 0, ...extra }),
+  );
   const server = app.listen(0);
   await once(server, "listening");
   try {
@@ -124,4 +127,32 @@ test("the stream sends a snapshot then live notifications", async () => {
     controller.abort();
     await reader.cancel().catch(() => undefined);
   });
+});
+
+test("a stream ends after its lifetime so a revoked key stops receiving", async () => {
+  const center = new NotificationCenter();
+  await withServer(
+    center,
+    async (base) => {
+      const response = await fetch(`${base}/v1/notifications/stream`, {
+        headers: { authorization: "Bearer member-key" },
+      });
+      assert.equal(response.status, 200);
+      const reader = response.body!.getReader();
+      const started = Date.now();
+      let ended = false;
+      for (;;) {
+        const chunk = await reader.read();
+        if (chunk.done) {
+          ended = true;
+          break;
+        }
+        if (Date.now() - started > 3_000) break;
+      }
+      assert.equal(ended, true, "the server closed the stream at its lifetime");
+      assert.ok(Date.now() - started < 3_000);
+      await reader.cancel().catch(() => undefined);
+    },
+    { maxConnectionMs: 200 },
+  );
 });

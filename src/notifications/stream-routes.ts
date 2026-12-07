@@ -19,6 +19,11 @@ export type NotificationStreamOptions = {
   center?: NotificationCenter;
   /** Keep-alive comment interval; 0 disables heartbeats (tests). */
   heartbeatMs?: number;
+  /**
+   * Longest lifetime of one stream. The client reconnects and re-authenticates,
+   * which bounds how long a revoked or expired key keeps receiving events.
+   */
+  maxConnectionMs?: number;
   now?: () => number;
 };
 
@@ -55,6 +60,7 @@ export function createNotificationStreamRouter(
   const router = express.Router();
   const center = options.center ?? defaultCenter;
   const heartbeatMs = Math.max(0, options.heartbeatMs ?? 25_000);
+  const maxConnectionMs = Math.max(0, options.maxConnectionMs ?? 30 * 60 * 1000);
 
   const channelFor = (req: express.Request): string | null => {
     const identity = resolveQuotaIdentity(options.store, options, tokenFromRequest(req));
@@ -97,6 +103,16 @@ export function createNotificationStreamRouter(
       res.write(frame("notification", notification, notification.id));
     });
 
+    let lifetime: NodeJS.Timeout | undefined;
+    if (maxConnectionMs > 0) {
+      lifetime = setTimeout(() => {
+        // A clean end makes the client reconnect with `retry`, re-reading its
+        // credential and the current notification snapshot.
+        if (!res.writableEnded) res.end();
+      }, maxConnectionMs);
+      lifetime.unref?.();
+    }
+
     let heartbeat: NodeJS.Timeout | undefined;
     if (heartbeatMs > 0) {
       heartbeat = setInterval(() => {
@@ -111,6 +127,7 @@ export function createNotificationStreamRouter(
     const cleanup = () => {
       unsubscribe();
       if (heartbeat) clearInterval(heartbeat);
+      if (lifetime) clearTimeout(lifetime);
     };
     req.on("close", cleanup);
     res.on("close", cleanup);

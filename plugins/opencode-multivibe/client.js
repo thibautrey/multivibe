@@ -140,6 +140,7 @@ export function startNotificationStream(input) {
     if (stopped) return;
     controller = new AbortController();
     let failure;
+    let clean = false;
     try {
       const response = await fetchImpl(`${baseUrl}/v1/notifications/stream`, {
         headers: { authorization: `Bearer ${apiKey}`, accept: "text/event-stream" },
@@ -173,10 +174,18 @@ export function startNotificationStream(input) {
           }
         }
       }
+      clean = true;
     } catch (error) {
       failure = error;
     }
     if (stopped) return;
+    if (clean) {
+      // The server ends a stream at its lifetime so the client re-authenticates;
+      // reconnecting at once keeps the gap short without a hot loop.
+      attempt = 0;
+      schedule(1_000);
+      return;
+    }
     attempt += 1;
     if (attempt === 1) onError?.(failure);
     schedule(Math.min(60_000, 2_000 * 2 ** Math.min(attempt, 5)));

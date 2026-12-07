@@ -60,6 +60,20 @@ client.
 The low-balance notifier is installed unconditionally for this reason;
 `MULTIVIBE_LOW_BALANCE_ALERTS` now only gates the email, not the in-app entry.
 
+Service announcements use a shared `broadcast` channel. They are stored once and
+merged into every member's view, so maintenance windows, new models or renewal
+campaigns do not fan out per account. An administrator publishes one:
+
+```sh
+curl -X POST https://app.example.com/admin/notifications/announce \
+  -H 'cookie: multivibe_admin_session=<session>' \
+  -H 'content-type: application/json' \
+  -d '{"title":"Scheduled maintenance","message":"Inference pauses tonight at 23:00 for 10 minutes.","severity":"warning","ttlSeconds":3600}'
+```
+
+`severity` is validated and defaults to `info`; `ttlSeconds` is capped at 30
+days. The route is admin-only and returns the published notification.
+
 ## OpenCode plugin
 
 `plugins/opencode-multivibe/` is the TUI part of an OpenCode plugin. It reads the
@@ -102,5 +116,6 @@ npx tsx --test src/notifications/center.test.ts src/notifications/stream-routes.
 ```
 
 Covered: per-channel isolation, expiry, subscription lifecycle, event-to-copy
-mapping, key authentication, the SSE snapshot/live sequence, incremental frame
-parsing, reconnect without duplicate toasts, and credential precedence.
+mapping, broadcast fan-out, key authentication, the SSE snapshot/live sequence
+and its bounded lifetime, incremental frame parsing, reconnect without duplicate
+toasts, and credential precedence.
