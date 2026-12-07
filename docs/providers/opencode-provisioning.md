@@ -76,8 +76,9 @@ reports the scheme, `http` for a loopback host, and `https` for any public host,
 because the control plane itself is always reached over loopback and would
 otherwise report `http` for a public HTTPS instance. Pin
 `MULTIVIBE_OPENCODE_ORIGIN` when the instance sits behind a proxy that rewrites
-`Host`, or when it is served over plain HTTP on a non-loopback name (a LAN
-hostname, for example).
+`Host`, when it is served over plain HTTP on a non-loopback name (a LAN
+hostname, for example), or when it terminates TLS itself: a directly reachable
+instance lets the caller set `X-Forwarded-Proto`.
 
 ## Provider precedence
 
@@ -89,6 +90,11 @@ example a desktop host) keep its own endpoint: the discovery flow adds the
 catalog it is missing instead of silently repointing an existing connection.
 
 ## Refresh and failure behavior
+
+The generated auth command treats `429` and `5xx` from the polling endpoint as
+transient: it waits for `Retry-After` (or five seconds) and keeps polling until
+the code expires, so a busy instance never leaves an approved login without its
+key.
 
 OpenCode polls its sources every ten minutes and caches the last valid
 configuration. A configuration fetch that fails keeps the previous providers

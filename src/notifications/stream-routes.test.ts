@@ -180,6 +180,13 @@ test("one account cannot open unbounded streams", async () => {
       controller.abort();
       await first.body?.cancel().catch(() => undefined);
       await other.body?.cancel().catch(() => undefined);
+      // The aborted stream must release its slot right away.
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      const afterAbort = await fetch(`${base}/v1/notifications/stream`, {
+        headers: { authorization: "Bearer member-key" },
+      });
+      assert.equal(afterAbort.status, 200);
+      await afterAbort.body?.cancel().catch(() => undefined);
     },
     { maxStreamsPerChannel: 1 },
   );

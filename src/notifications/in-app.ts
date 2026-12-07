@@ -71,9 +71,12 @@ export function inAppCopy(event: NotificationEvent): InAppCopy | null {
  * A retried email clears the low-balance marker, which makes the store emit the
  * same crossing again; the identical in-app entry must not stack. This window
  * collapses those repeats while keeping two genuinely different warnings.
+ *
+ * The state belongs to the center it publishes to, so tests and separate
+ * servers never share a suppression window.
  */
 const DEDUPE_WINDOW_MS = 2 * 60 * 1000;
-const recent = new Map<string, number>();
+const recentByCenter = new WeakMap<NotificationCenter, Map<string, number>>();
 
 /**
  * Publishes the client-facing twin of an account event.
@@ -88,19 +91,22 @@ export function publishInApp(
 ): void {
   const copy = inAppCopy(event);
   if (!copy) return;
+  const center = options.center ?? notificationCenter;
   const now = options.now ?? Date.now;
   const time = now();
   const stamp = `${userId}:${copy.type}:${copy.message}`;
+  const recent = recentByCenter.get(center) ?? new Map<string, number>();
+  recentByCenter.set(center, recent);
   const last = recent.get(stamp);
-  if (last !== undefined && time - last < DEDUPE_WINDOW_MS) return;
+  // A clock that went backwards must not suppress a warning indefinitely.
+  if (last !== undefined && time >= last && time - last < DEDUPE_WINDOW_MS) return;
   if (recent.size > 1_000) {
     for (const [key, at] of recent) {
       if (time - at >= DEDUPE_WINDOW_MS) recent.delete(key);
     }
   }
-  recent.set(stamp, time);
   try {
-    (options.center ?? notificationCenter).publish({
+    center.publish({
       channel: notificationChannel(userId),
       type: copy.type,
       severity: copy.severity,
@@ -108,6 +114,8 @@ export function publishInApp(
       message: copy.message,
       ...(copy.ttlMs ? { expiresAt: time + copy.ttlMs } : {}),
     });
+    // Stamp only once the entry is actually in the center.
+    recent.set(stamp, time);
   } catch {
     // A notification is a hint; it never fails the caller.
   }

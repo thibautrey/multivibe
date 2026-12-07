@@ -155,6 +155,11 @@ export function openCodeAuthCommand(origin: string): string[] {
     `    apiKey = polled.data.api_key;`,
     `    break;`,
     `  }`,
+    `  if (polled.response.status === 429 || polled.response.status >= 500) {`,
+    `    const retry = Number(polled.response.headers.get("retry-after"));`,
+    `    await sleep(Number.isFinite(retry) && retry > 0 ? Math.min(retry, 30) * 1000 : 5000);`,
+    `    continue;`,
+    `  }`,
     `  if (polled.data.error === "authorization_pending") continue;`,
     `  if (polled.data.error === "slow_down") { interval += 5; continue; }`,
     `  throw new Error("MultiVibe device authorization failed: " + (polled.data.error_description || polled.data.error || polled.response.status));`,
@@ -404,13 +409,14 @@ export class OpenCodeDeviceAuthorizations {
     return "unknown";
   }
 
-  deny(code: string): "denied" | "unknown" | "already_resolved" {
+  deny(code: string): "denied" | "unknown" | "expired" | "already_resolved" {
     this.prune();
     const wanted = normalizeUserCode(code);
     if (!wanted) return "unknown";
     for (const entry of this.entries.values()) {
       if (normalizeUserCode(entry.userCode) !== wanted) continue;
       if (entry.status !== "pending") return "already_resolved";
+      if (entry.expiresAt <= this.now()) return "expired";
       entry.status = "denied";
       return "denied";
     }

@@ -152,3 +152,16 @@ test("a repeated in-app entry from a retried email does not stack", () => {
   publishInApp("usr_retry", event, { center, now: () => NOW + 3 * 60_000 });
   assert.equal(center.list("usr_retry").length, 3);
 });
+
+test("the duplicate window belongs to one center, not to the process", () => {
+  const event: NotificationEvent = {
+    type: "balance_low",
+    data: { remainingCreditUsd: 3, thresholdUsd: 5 },
+  };
+  const first = new NotificationCenter({ now: () => NOW });
+  const second = new NotificationCenter({ now: () => NOW });
+  publishInApp("usr_shared", event, { center: first, now: () => NOW });
+  publishInApp("usr_shared", event, { center: second, now: () => NOW });
+  assert.equal(first.list("usr_shared").length, 1);
+  assert.equal(second.list("usr_shared").length, 1);
+});
