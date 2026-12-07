@@ -683,6 +683,40 @@ export type UserWeeklyDigestEmails = {
   token?: string;
 };
 
+/**
+ * Per-member low-balance email preference and state.
+ *
+ * The alert is on by default at `DEFAULT_LOW_BALANCE_THRESHOLD_USD`. `optedOutAt`
+ * only records an explicit opt-out, and `lastNotifiedAt` marks the email already
+ * sent for the current low period: climbing back above the threshold clears it,
+ * so a later drop alerts again. Absent means no alert has been sent yet.
+ */
+export type UserLowBalanceEmails = {
+  optedOutAt?: number;
+  thresholdUsd?: number;
+  lastNotifiedAt?: number;
+};
+
+export type UserAutoRechargeStatus = "pending" | "succeeded" | "failed";
+
+/**
+ * Per-member auto top-up policy and state.
+ *
+ * Disabled unless `enabled` is exactly true. `lastAttemptAt` marks the charge
+ * already attempted for the current low period: climbing back above the
+ * threshold clears it, so the next drop charges again. `packId` is a credit
+ * pack id from the instance billing settings; a pack that disappeared simply
+ * skips the charge until the member picks another one.
+ */
+export type UserAutoRecharge = {
+  enabled?: boolean;
+  thresholdUsd?: number;
+  packId?: string;
+  lastAttemptAt?: number;
+  lastAttemptStatus?: UserAutoRechargeStatus;
+  lastAttemptPaymentId?: string;
+};
+
 export type User = {
   id: string;
   email: string;
@@ -722,6 +756,10 @@ export type User = {
   onboardingEmails?: UserOnboardingEmails;
   /** Weekly usage recap state; absent means no recap sent and no opt-out. */
   weeklyEmails?: UserWeeklyDigestEmails;
+  /** Low-balance email preference and state; absent means on at the default. */
+  lowBalanceEmails?: UserLowBalanceEmails;
+  /** Automatic top-up policy and attempt state; absent means disabled. */
+  autoRecharge?: UserAutoRecharge;
   /**
    * Bumped when credentials or authority change. Signed sessions carry the
    * value they were minted with, so an old cookie stops working immediately
@@ -758,6 +796,17 @@ export type PublicUser = {
   productTips: boolean;
   /** False when the member opted out of the weekly usage recap. */
   weeklyRecap: boolean;
+  /** Low-balance alert preference, resolved to the $5 default when unset. */
+  lowBalanceAlert: { enabled: boolean; thresholdUsd: number };
+  /** Auto top-up policy, with the threshold resolved to its default. */
+  autoRecharge: {
+    enabled: boolean;
+    thresholdUsd: number;
+    packId?: string;
+    lastAttemptAt?: number;
+    lastAttemptStatus?: UserAutoRechargeStatus;
+    lastAttemptPaymentId?: string;
+  };
 };
 
 export type StoreFile = {

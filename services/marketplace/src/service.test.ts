@@ -381,3 +381,144 @@ test("instance view never exposes the secret", async () => {
   assert.equal(view.secretSealed, undefined);
   assert.equal(view.commissionBps, 500);
 });
+
+test("a paid checkout saves the card and auto-recharge charges it off-session", async () => {
+  const { broker, stripe } = setup();
+  const { instance } = await enrolled(broker);
+  const accountId = await onboarded(broker, stripe, instance);
+  const checkout = await broker.createCheckout(instance, {
+    amountCents: 1000,
+    creditUsd: 10,
+    userRef: "usr_1",
+    successUrl: "https://instance.test/billing",
+    customerEmail: "sam@example.com",
+  });
+  // Checkout collects the card on the Stripe customer so a later charge needs
+  // no browser.
+  assert.equal(stripe.customerCalls.length, 1);
+  assert.equal(stripe.checkoutCalls.at(-1)?.input.savePaymentMethod, true);
+  assert.equal(stripe.checkoutCalls.at(-1)?.input.customerId !== undefined, true);
+  assert.deepEqual(broker.paymentMethod(instance, "usr_1"), { saved: false });
+
+  stripe.markPaid(checkout.sessionId);
+  await broker.paymentStatus(instance, checkout.sessionId);
+  assert.deepEqual(broker.paymentMethod(instance, "usr_1"), {
+    saved: true,
+    brand: "visa",
+    last4: "4242",
+  });
+
+  const auto = await broker.autoRecharge(instance, {
+    userRef: "usr_1",
+    amountCents: 2000,
+    creditUsd: 20,
+    packId: "pack_20",
+    customerEmail: "sam@example.com",
+  });
+  assert.equal(auto.status, "succeeded");
+  assert.equal(auto.creditUsd, 20);
+  assert.equal(stripe.paymentIntentCalls.length, 1);
+  assert.match(stripe.paymentIntentCalls[0]?.input.customerId ?? "", /^cus_test_/);
+  assert.equal(stripe.paymentIntentCalls[0]?.input.paymentMethodId, "pm_test_saved");
+  assert.equal(stripe.paymentIntentCalls[0]?.account, accountId);
+  assert.equal(stripe.paymentIntentCalls[0]?.input.metadata.auto_recharge, "1");
+
+  const credited = broker
+    .listEvents(instance.id, 0, 50)
+    .events.filter((event) => event.type === "payment.succeeded");
+  assert.equal(credited.length, 2);
+  assert.equal(credited.at(-1)?.payload.creditUsd, 20);
+  assert.equal(credited.at(-1)?.payload.userRef, "usr_1");
+});
+
+test("auto-recharge refuses a member without a saved card", async () => {
+  const { broker, stripe } = setup();
+  const { instance } = await enrolled(broker);
+  await onboarded(broker, stripe, instance);
+  await assert.rejects(
+    broker.autoRecharge(instance, {
+      userRef: "usr_missing",
+      amountCents: 1000,
+      creditUsd: 10,
+    }),
+    /saved payment method/,
+  );
+});
+
+test("a declined auto-recharge is recorded as failed", async () => {
+  const { broker, stripe, store } = setup();
+  const { instance } = await enrolled(broker);
+  await onboarded(broker, stripe, instance);
+  const checkout = await broker.createCheckout(instance, {
+    amountCents: 1000,
+    creditUsd: 10,
+    userRef: "usr_1",
+    successUrl: "https://instance.test/billing",
+  });
+  stripe.markPaid(checkout.sessionId);
+  await broker.paymentStatus(instance, checkout.sessionId);
+
+  stripe.paymentIntentStatus = "requires_payment_method";
+  const auto = await broker.autoRecharge(instance, {
+    userRef: "usr_1",
+    amountCents: 1000,
+    creditUsd: 10,
+  });
+  assert.equal(auto.status, "failed");
+  assert.equal(store.findPayment(auto.paymentId)?.status, "failed");
+  const failed = broker
+    .listEvents(instance.id, 0, 50)
+    .events.find((event) => event.type === "payment.failed");
+  assert.equal(failed?.payload.reason, "card_declined");
+  assert.equal(failed?.payload.creditUsd, 10);
+});
+
+test("a late success corrects an auto-recharge that first looked failed", async () => {
+  const { broker, stripe, store } = setup();
+  const { instance } = await enrolled(broker);
+  await onboarded(broker, stripe, instance);
+  const checkout = await broker.createCheckout(instance, {
+    amountCents: 1000,
+    creditUsd: 10,
+    userRef: "usr_1",
+    successUrl: "https://instance.test/billing",
+  });
+  stripe.markPaid(checkout.sessionId);
+  await broker.paymentStatus(instance, checkout.sessionId);
+
+  // A network timeout on the instance side can surface as failed while Stripe
+  // captured the card; the authoritative succeeded event must still credit it.
+  stripe.paymentIntentStatus = "requires_payment_method";
+  const auto = await broker.autoRecharge(instance, {
+    userRef: "usr_1",
+    amountCents: 2000,
+    creditUsd: 20,
+  });
+  assert.equal(auto.status, "failed");
+  assert.equal(store.findPayment(auto.paymentId)?.status, "failed");
+
+  await broker.handleStripeEvent(
+    {
+      id: "evt_late_success",
+      type: "payment_intent.succeeded",
+      livemode: false,
+      data: {
+        object: {
+          id: auto.paymentIntentId,
+          customer: "cus_test_late",
+          payment_method: "pm_test_saved",
+        },
+      },
+    },
+    "platform",
+  );
+  assert.equal(store.findPayment(auto.paymentId)?.status, "paid");
+  const succeeded = broker
+    .listEvents(instance.id, 0, 50)
+    .events.filter(
+      (event) =>
+        event.type === "payment.succeeded" &&
+        event.payload.paymentId === auto.paymentId,
+    );
+  assert.equal(succeeded.length, 1);
+});

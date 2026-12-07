@@ -789,6 +789,17 @@ export type DashboardUser = {
   productTips: boolean;
   /** False when the member opted out of the weekly usage recap. */
   weeklyRecap: boolean;
+  /** Low-balance alert preference, resolved to the $5 default when unset. */
+  lowBalanceAlert: { enabled: boolean; thresholdUsd: number };
+  /** Auto top-up policy, with the threshold resolved to its default. */
+  autoRecharge: {
+    enabled: boolean;
+    thresholdUsd: number;
+    packId?: string;
+    lastAttemptAt?: number;
+    lastAttemptStatus?: "pending" | "succeeded" | "failed";
+    lastAttemptPaymentId?: string;
+  };
 };
 
 export type DashboardSession = {
@@ -870,6 +881,8 @@ export type DashboardMemberBilling = {
   packs: DashboardPaymentPack[];
   payments: DashboardPayment[];
   connect: DashboardConnectStatus;
+  /** Card the broker keeps for an off-session auto top-up, when known. */
+  paymentMethod: { saved: boolean; brand?: string; last4?: string };
 };
 
 export type DashboardPaymentsSettings = {

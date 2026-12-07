@@ -104,7 +104,7 @@ test("disabled SMTP is a no-op that never looks up the user", async () => {
 
   const result = await service.notifyUserEvent(store, "usr_1", {
     type: "balance_low",
-    data: { balanceUsd: 1.25 },
+    data: { remainingCreditUsd: 1.25 },
   });
 
   assert.deepEqual(result, {
@@ -154,10 +154,10 @@ test("every event renders its subject, USD amounts and escaped HTML", () => {
     {
       event: {
         type: "balance_low",
-        data: { balanceUsd: 2.5, thresholdUsd: 5 },
+        data: { remainingCreditUsd: 2.5, thresholdUsd: 5 },
       },
-      subject: "Your MultiVibe balance is low",
-      expected: ["$2.50", "$5.00", "Current balance", "Low-balance threshold"],
+      subject: "Your MultiVibe credit is low",
+      expected: ["$2.50", "$5.00", "Available credit", "Low-balance threshold"],
     },
     {
       event: {
@@ -326,7 +326,7 @@ test("unsafe CTA schemes fall back to the app billing URL", () => {
   const rendered = renderNotification(
     {
       type: "balance_low",
-      data: { balanceUsd: 1, ctaUrl: "javascript:alert(1)" },
+      data: { remainingCreditUsd: 1, ctaUrl: "javascript:alert(1)" },
     },
     { appUrl: "https://app.example.test" },
   );
@@ -347,7 +347,7 @@ test("missing users and missing/invalid emails are skipped", async () => {
   const missingUserResult = await service.notifyUserEvent(
     missingUser.store,
     "usr_missing",
-    { type: "balance_low", data: { balanceUsd: 0 } },
+    { type: "balance_low", data: { remainingCreditUsd: 0 } },
   );
   assert.deepEqual(missingUserResult, {
     status: "skipped",
@@ -359,7 +359,7 @@ test("missing users and missing/invalid emails are skipped", async () => {
     const { store } = storeWith([makeUser("usr_1", email)]);
     const result = await service.notifyUserEvent(store, "usr_1", {
       type: "balance_low",
-      data: { balanceUsd: 0 },
+      data: { remainingCreditUsd: 0 },
     });
     assert.deepEqual(result, {
       status: "skipped",
@@ -445,11 +445,11 @@ test("credentials never appear in rendered messages", async () => {
 
   await service.notifyUserEvent(store, "usr_1", {
     type: "balance_low",
-    data: { balanceUsd: 3.5 },
+    data: { remainingCreditUsd: 3.5 },
   });
 
   const rendered = renderNotification(
-    { type: "balance_low", data: { balanceUsd: 3.5 } },
+    { type: "balance_low", data: { remainingCreditUsd: 3.5 } },
     { appUrl: BASE_CONFIG.appUrl },
   );
   const surfaces = [
@@ -486,7 +486,7 @@ test("transport failures return failed and redact credentials from logs", async 
 
   const result = await service.notifyUserEvent(store, "usr_1", {
     type: "balance_low",
-    data: { balanceUsd: 1 },
+    data: { remainingCreditUsd: 1 },
   });
 
   assert.equal(result.status, "failed");
@@ -527,7 +527,7 @@ test("delivery outcomes are recorded without the message body", async (t) => {
   });
   await failing.notifyUserEvent(store, "usr_1", {
     type: "balance_low",
-    data: { balanceUsd: 1 },
+    data: { remainingCreditUsd: 1 },
   });
 
   const disabled = new NotificationService({

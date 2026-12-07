@@ -12,7 +12,7 @@ export type StubPayment = {
   paymentId: string;
   sessionId: string;
   kind: "topup" | "subscription";
-  status: "open" | "paid" | "expired" | "refunded" | "disputed";
+  status: "open" | "paid" | "expired" | "refunded" | "disputed" | "failed";
   amountCents: number;
   feeCents: number;
   netCents: number;
@@ -46,6 +46,12 @@ export type StubBroker = {
   onboarding: Array<{ returnUrl?: string; refreshUrl?: string; email?: string }>;
   failEvents: boolean;
   failCheckout: boolean;
+  /** Whether the member has a card on file at the broker. */
+  cardSaved: boolean;
+  /** Shape of the next off-session charge. */
+  autoRechargeStatus: "succeeded" | "requires_action" | "failed";
+  autoRechargeCalls: Array<Record<string, unknown>>;
+  markCardSaved: () => void;
   close: () => Promise<void>;
   markPaid: (sessionId: string) => StubPayment;
   markRefunded: (sessionId: string, amountCents: number) => StubPayment;
@@ -93,6 +99,12 @@ export async function createStubBroker(): Promise<StubBroker> {
     onboarding: [],
     failEvents: false,
     failCheckout: false,
+    cardSaved: false,
+    autoRechargeStatus: "succeeded",
+    autoRechargeCalls: [],
+    markCardSaved: () => {
+      state.cardSaved = true;
+    },
     close: async () => {},
     resetCursor: () => {
       cursorResetAt = Date.now();
@@ -250,6 +262,53 @@ export async function createStubBroker(): Promise<StubBroker> {
         feeCents: payment.feeCents,
         netCents: payment.netCents,
         currency: payment.currency,
+      }, secret);
+      return;
+    }
+    if (method === "GET" && url.pathname === "/v1/payment-method") {
+      send(res, 200, {
+        saved: state.cardSaved,
+        ...(state.cardSaved ? { brand: "visa", last4: "4242" } : {}),
+      }, secret);
+      return;
+    }
+    if (method === "POST" && url.pathname === "/v1/auto-recharge") {
+      state.autoRechargeCalls.push(payload);
+      if (!state.cardSaved) {
+        send(res, 409, { error: "no_payment_method", message: "No saved payment method." }, secret);
+        return;
+      }
+      const id = `pay_${++counter}`;
+      const amountCents = Number(payload.amountCents ?? 0);
+      const creditUsd = Number(payload.creditUsd ?? 0);
+      const succeeded = state.autoRechargeStatus === "succeeded";
+      const payment: StubPayment = {
+        paymentId: id,
+        sessionId: `auto_${counter}`,
+        kind: "topup",
+        status: succeeded ? "paid" : state.autoRechargeStatus === "failed" ? "failed" : "open",
+        amountCents,
+        feeCents: Math.round(amountCents * 0.05),
+        netCents: amountCents - Math.round(amountCents * 0.05),
+        currency: String(payload.currency ?? "EUR"),
+        creditUsd,
+        userRef: String(payload.userRef ?? ""),
+        livemode: false,
+        createdAt: Date.now(),
+        ...(succeeded ? { paidAt: Date.now() } : {}),
+      };
+      payments.set(id, payment);
+      if (succeeded) emit("payment.succeeded", publicPayment(payment));
+      else if (state.autoRechargeStatus === "failed") {
+        emit("payment.failed", { ...publicPayment(payment), reason: "card_declined" });
+      }
+      send(res, 200, {
+        paymentId: id,
+        paymentIntentId: `pi_auto_${counter}`,
+        status: state.autoRechargeStatus,
+        amountCents,
+        currency: payment.currency,
+        creditUsd,
       }, secret);
       return;
     }

@@ -138,6 +138,7 @@ import {
   MARKETPLACE_POLL_INTERVAL_MS,
   NOTIFICATION_CREDENTIALS_PATH,
   NOTIFICATION_DELIVERY_LOG_PATH,
+  MULTIVIBE_LOW_BALANCE_ALERTS,
   MULTIVIBE_ONBOARDING_EMAILS,
   MULTIVIBE_WEEKLY_DIGEST,
   PUBLIC_DASHBOARD_URL,
@@ -289,6 +290,21 @@ const paymentsService = new PaymentsService({
   store,
   credentialsPath: MARKETPLACE_SECRET_PATH,
   brokerUrl: MARKETPLACE_URL,
+});
+/**
+ * Automatic top-up. The account store owns the once-per-low-period decision
+ * and this sink charges the member's saved card through the broker. A declined
+ * card is recorded on the member and never retried for the same drop.
+ */
+store.setAutoRechargeNotifier(async ({ userId, attemptedAt }) => {
+  // Persist the attempt marker before charging: a crash between the decision
+  // and the write would otherwise let a restart charge the same drop again.
+  try {
+    await store.flushIfDirty();
+  } catch {
+    return { status: "failed", reason: "store_unavailable" };
+  }
+  return paymentsService.autoRecharge(userId, `${userId}:${attemptedAt}`);
 });
 
 const teamSync = new MultivibeTeamSyncService(store, `${STORE_PATH}.team-instance.json`);
@@ -1360,6 +1376,44 @@ app.use(
 // callback alone is unauthenticated and relies on its stored single-use state.
 const notificationDeliveryLog = new NotificationDeliveryLog(NOTIFICATION_DELIVERY_LOG_PATH);
 setDefaultNotificationDeliveryLog(notificationDeliveryLog);
+
+/**
+ * Low-balance alert. The store detects the downward crossing while recording
+ * usage, so the email follows the balance without a second scan of every
+ * member. Configuration is resolved per send, which lets an admin enable email
+ * later without a restart; a disabled or failing mailbox never blocks quota
+ * accounting.
+ */
+if (MULTIVIBE_LOW_BALANCE_ALERTS) {
+  const lowBalanceNotifications = createNotificationService({
+    deliveryLog: notificationDeliveryLog,
+    loadConfig: () =>
+      resolveMailConfig({
+        credentialsPath: NOTIFICATION_CREDENTIALS_PATH,
+        appUrl: PUBLIC_DASHBOARD_URL,
+      }),
+  });
+  store.setLowBalanceNotifier(({ userId, remainingUsd, thresholdUsd, notifiedAt }) => {
+    void lowBalanceNotifications
+      .notifyUserEvent(store, userId, {
+        type: "balance_low",
+        data: {
+          remainingCreditUsd: remainingUsd,
+          thresholdUsd,
+          ...(PUBLIC_DASHBOARD_URL
+            ? { ctaUrl: `${PUBLIC_DASHBOARD_URL}/?tab=billing` }
+            : {}),
+        },
+      })
+      .then((result) => {
+        // A transport failure releases the optimistic marker for this attempt,
+        // so the next balance movement retries instead of losing the warning for
+        // the whole low period. A skipped send keeps it: delivery is disabled.
+        if (result.status === "failed") store.clearLowBalanceNotified(userId, notifiedAt);
+      })
+      .catch(() => undefined);
+  });
+}
 
 /**
  * The onboarding journey reads member state hourly and sends at most one tip

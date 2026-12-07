@@ -1,5 +1,15 @@
 import type { AccountStore } from "./store.js";
-import type { User } from "./types.js";
+import type { User, UserAutoRecharge, UserLowBalanceEmails } from "./types.js";
+import {
+  DEFAULT_LOW_BALANCE_THRESHOLD_USD,
+  lowBalanceSettings,
+  normalizeLowBalanceThreshold,
+} from "./low-balance.js";
+import {
+  DEFAULT_AUTO_RECHARGE_THRESHOLD_USD,
+  autoRechargeSettings,
+  normalizeAutoRechargeThreshold,
+} from "./auto-recharge.js";
 import {
   isValidEmail,
   normalizeEmail,
@@ -18,6 +28,20 @@ export type AccountUpdateInput = {
   productTips?: unknown;
   /** Opt in or out of the weekly usage recap. */
   weeklyRecap?: unknown;
+  /**
+   * Low-balance email alert. `enabled` toggles it and `thresholdUsd` moves the
+   * USD amount; omitted fields keep their current value.
+   */
+  lowBalanceAlert?: { enabled?: unknown; thresholdUsd?: unknown } | null;
+  /**
+   * Automatic top-up. `enabled` toggles it, `thresholdUsd` moves the low
+   * balance, and `packId` selects the credit pack to buy.
+   */
+  autoRecharge?: {
+    enabled?: unknown;
+    thresholdUsd?: unknown;
+    packId?: unknown;
+  } | null;
 };
 
 const MAX_NAME_LENGTH = 80;
@@ -37,7 +61,14 @@ function cleanName(value: unknown): string | undefined {
  * Uniqueness is enforced by the store, which also normalizes case.
  */
 export async function updateOwnAccount(
-  store: Pick<AccountStore, "findUser" | "findUserByEmail" | "patchUser">,
+  store: Pick<
+    AccountStore,
+    | "findUser"
+    | "findUserByEmail"
+    | "patchUser"
+    | "evaluateLowBalance"
+    | "evaluateAutoRecharge"
+  >,
   userId: string,
   input: AccountUpdateInput,
 ): Promise<AccountUpdateResult> {
@@ -102,11 +133,88 @@ export async function updateOwnAccount(
     }
   }
 
+  if (input.lowBalanceAlert !== undefined) {
+    const raw = input.lowBalanceAlert;
+    if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+      return { ok: false, status: 400, error: "invalid_low_balance_alert" };
+    }
+    if (raw.enabled !== undefined && typeof raw.enabled !== "boolean") {
+      return { ok: false, status: 400, error: "invalid_low_balance_alert" };
+    }
+    const current = lowBalanceSettings(user);
+    let thresholdUsd = current.thresholdUsd;
+    if (raw.thresholdUsd !== undefined) {
+      const normalized = normalizeLowBalanceThreshold(raw.thresholdUsd);
+      if (normalized === undefined) {
+        return { ok: false, status: 400, error: "invalid_low_balance_threshold" };
+      }
+      thresholdUsd = normalized;
+    }
+    const enabled = raw.enabled === undefined ? current.enabled : raw.enabled;
+    if (enabled !== current.enabled || thresholdUsd !== current.thresholdUsd) {
+      const next: UserLowBalanceEmails = {};
+      if (!enabled) next.optedOutAt = user.lowBalanceEmails?.optedOutAt ?? Date.now();
+      // Absent reads as the $5 default, so only an explicit amount is stored.
+      if (thresholdUsd !== DEFAULT_LOW_BALANCE_THRESHOLD_USD) next.thresholdUsd = thresholdUsd;
+      // A new preference is a new intent: a balance already below it alerts
+      // again rather than staying muted by an earlier email.
+      patch.lowBalanceEmails = next;
+    }
+  }
+
+  if (input.autoRecharge !== undefined) {
+    const raw = input.autoRecharge;
+    if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+      return { ok: false, status: 400, error: "invalid_auto_recharge" };
+    }
+    if (raw.enabled !== undefined && typeof raw.enabled !== "boolean") {
+      return { ok: false, status: 400, error: "invalid_auto_recharge" };
+    }
+    const current = autoRechargeSettings(user);
+    let thresholdUsd = current.thresholdUsd;
+    if (raw.thresholdUsd !== undefined) {
+      const normalized = normalizeAutoRechargeThreshold(raw.thresholdUsd);
+      if (normalized === undefined) {
+        return { ok: false, status: 400, error: "invalid_auto_recharge_threshold" };
+      }
+      thresholdUsd = normalized;
+    }
+    let packId = current.packId;
+    if (raw.packId !== undefined) {
+      if (raw.packId === null) packId = undefined;
+      else if (typeof raw.packId !== "string" || raw.packId.trim().length > 120) {
+        return { ok: false, status: 400, error: "invalid_auto_recharge_pack" };
+      } else packId = raw.packId.trim() || undefined;
+    }
+    const enabled = raw.enabled === undefined ? current.enabled : raw.enabled;
+    if (
+      enabled !== current.enabled ||
+      thresholdUsd !== current.thresholdUsd ||
+      packId !== current.packId
+    ) {
+      const next: UserAutoRecharge = { enabled };
+      // Absent reads as the $5 default, so only an explicit amount is stored.
+      if (thresholdUsd !== DEFAULT_AUTO_RECHARGE_THRESHOLD_USD) {
+        next.thresholdUsd = thresholdUsd;
+      }
+      if (packId) next.packId = packId;
+      // A new policy is a new intent: a balance already below it may charge
+      // once instead of staying muted by an earlier attempt.
+      patch.autoRecharge = next;
+    }
+  }
+
   if (Object.keys(patch).length === 0) return { ok: true, user };
 
   try {
     const updated = await store.patchUser(user.id, patch);
     if (!updated) return { ok: false, status: 401, error: "unauthorized" };
+    // A raised threshold above the current balance confirms itself with an
+    // email right away; the store owns the crossing state and the notifier.
+    if (patch.lowBalanceEmails !== undefined) store.evaluateLowBalance(user.id);
+    // Enabling auto top-up on an already-low balance charges once, which is
+    // the member's explicit choice; the store enforces one attempt per drop.
+    if (patch.autoRecharge !== undefined) store.evaluateAutoRecharge(user.id);
     return { ok: true, user: updated };
   } catch (error) {
     // The store re-checks uniqueness at write time; a concurrent claim of the

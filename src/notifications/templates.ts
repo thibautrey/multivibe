@@ -177,8 +177,8 @@ const TEMPLATES: {
   ) => TemplateOutput;
 } = {
   balance_low: (data, context) => {
-    const balance = formatUsd(data.balanceUsd);
-    const details: DetailRow[] = [{ label: "Current balance", value: balance }];
+    const balance = formatUsd(data.remainingCreditUsd);
+    const details: DetailRow[] = [{ label: "Available credit", value: balance }];
     if (Number.isFinite(data.thresholdUsd)) {
       details.push({
         label: "Low-balance threshold",
@@ -186,10 +186,10 @@ const TEMPLATES: {
       });
     }
     return {
-      subject: "Your MultiVibe balance is low",
-      preheader: `Your MultiVibe balance is ${balance}. Add credit to keep requests running.`,
-      heading: "Your balance is running low",
-      intro: `${greeting(context.recipientName)} your prepaid MultiVibe balance is ${balance}. Add credit to keep your requests running without interruption.`,
+      subject: "Your MultiVibe credit is low",
+      preheader: `Your available credit is ${balance}. Add credit to keep requests running.`,
+      heading: "Your credit is running low",
+      intro: `${greeting(context.recipientName)} your available MultiVibe credit is ${balance}. Add credit to keep your requests running without interruption.`,
       details,
       ctaLabel: "Add credit",
       ctaUrl: billingUrl(context, data.ctaUrl),

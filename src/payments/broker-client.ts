@@ -31,7 +31,7 @@ export type BrokerPayment = {
   paymentId: string;
   sessionId?: string;
   kind: "topup" | "subscription";
-  status: "open" | "paid" | "expired" | "refunded" | "disputed";
+  status: "open" | "paid" | "expired" | "refunded" | "disputed" | "failed";
   amountCents: number;
   feeCents: number;
   netCents: number;
@@ -95,6 +95,27 @@ export type CheckoutRequest = {
   planRef?: string;
   interval?: "month" | "year";
   productName?: string;
+};
+
+export type AutoRechargeRequest = {
+  /** Stable id for this attempt; also the broker idempotency key. */
+  attemptId: string;
+  packId?: string;
+  amountCents: number;
+  currency: string;
+  creditUsd: number;
+  userRef: string;
+  customerEmail?: string;
+  productName?: string;
+};
+
+export type AutoRechargeResult = {
+  paymentId: string;
+  paymentIntentId?: string;
+  status: "succeeded" | "processing" | "requires_action" | "failed";
+  amountCents: number;
+  creditUsd: number;
+  currency: string;
 };
 
 export class BrokerClient {
@@ -219,6 +240,23 @@ export class BrokerClient {
 
   async getPayment(sessionId: string): Promise<{ payment: BrokerPayment }> {
     return this.call("GET", `/v1/payments/${encodeURIComponent(sessionId)}`);
+  }
+
+  async autoRecharge(input: AutoRechargeRequest): Promise<AutoRechargeResult> {
+    return this.call("POST", "/v1/auto-recharge", {
+      body: input,
+      // One attempt, one key: a retried HTTP call must never charge twice.
+      idempotencyKey: `auto-${input.attemptId}`,
+    });
+  }
+
+  async paymentMethod(
+    userRef: string,
+  ): Promise<{ saved: boolean; brand?: string; last4?: string }> {
+    return this.call(
+      "GET",
+      `/v1/payment-method?user_ref=${encodeURIComponent(userRef)}`,
+    );
   }
 
   async listPayments(since = 0, limit = 100): Promise<{ payments: BrokerPayment[] }> {

@@ -88,6 +88,17 @@ export function BillingTab({ api }: Props) {
   const [notice, setNotice] = useState("");
   const [checkingReturn, setCheckingReturn] = useState(false);
   const returnHandled = useRef(false);
+  const [alertEnabled, setAlertEnabled] = useState(true);
+  const [alertThreshold, setAlertThreshold] = useState("5");
+  const [alertBusy, setAlertBusy] = useState(false);
+  const [alertError, setAlertError] = useState("");
+  const [alertStatus, setAlertStatus] = useState("");
+  const [autoEnabled, setAutoEnabled] = useState(false);
+  const [autoThreshold, setAutoThreshold] = useState("5");
+  const [autoPackId, setAutoPackId] = useState("");
+  const [autoBusy, setAutoBusy] = useState(false);
+  const [autoError, setAutoError] = useState("");
+  const [autoStatus, setAutoStatus] = useState("");
 
   const refresh = async (signal?: AbortSignal) => {
     setLoading(true);
@@ -172,6 +183,94 @@ export function BillingTab({ api }: Props) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // Sync the form whenever the saved preference changes. A refresh that leaves
+  // it untouched does not clobber the values the member is editing.
+  useEffect(() => {
+    const alert = user?.lowBalanceAlert;
+    if (!alert) return;
+    setAlertEnabled(alert.enabled);
+    setAlertThreshold(String(alert.thresholdUsd));
+  }, [user?.lowBalanceAlert?.enabled, user?.lowBalanceAlert?.thresholdUsd]);
+
+  const saveLowBalanceAlert = async (event: React.FormEvent) => {
+    event.preventDefault();
+    const raw = alertThreshold.trim();
+    const thresholdUsd = raw === "" ? Number.NaN : Number(raw);
+    if (!Number.isFinite(thresholdUsd) || thresholdUsd < 0 || thresholdUsd > 1_000_000) {
+      setAlertError(tr("Enter a threshold between zero and 1,000,000."));
+      return;
+    }
+    setAlertBusy(true);
+    setAlertError("");
+    setAlertStatus("");
+    try {
+      const result = (await api("auth/account", {
+        method: "PATCH",
+        body: JSON.stringify({ lowBalanceAlert: { enabled: alertEnabled, thresholdUsd } }),
+      })) as { user?: DashboardUser };
+      if (result?.user) setUser(result.user);
+      setAlertStatus(tr("Low-balance alert saved."));
+    } catch {
+      setAlertError(tr("Your low-balance alert could not be saved."));
+    } finally {
+      setAlertBusy(false);
+    }
+  };
+
+  useEffect(() => {
+    const policy = user?.autoRecharge;
+    if (!policy) return;
+    setAutoEnabled(policy.enabled);
+    setAutoThreshold(String(policy.thresholdUsd));
+    setAutoPackId(policy.packId ?? "");
+  }, [
+    user?.autoRecharge?.enabled,
+    user?.autoRecharge?.thresholdUsd,
+    user?.autoRecharge?.packId,
+  ]);
+
+  // Keep a selectable pack in the form even before the member touched it.
+  const packOptions = billing?.packs ?? [];
+  const effectivePackId = packOptions.some((pack) => pack.id === autoPackId)
+    ? autoPackId
+    : packOptions[0]?.id ?? "";
+
+  const saveAutoTopUp = async (event: React.FormEvent) => {
+    event.preventDefault();
+    const raw = autoThreshold.trim();
+    const thresholdUsd = raw === "" ? Number.NaN : Number(raw);
+    if (!Number.isFinite(thresholdUsd) || thresholdUsd < 0 || thresholdUsd > 1_000_000) {
+      setAutoError(tr("Enter a threshold between zero and 1,000,000."));
+      return;
+    }
+    if (autoEnabled && !effectivePackId) {
+      setAutoError(tr("Choose a credit pack to buy automatically."));
+      return;
+    }
+    setAutoBusy(true);
+    setAutoError("");
+    setAutoStatus("");
+    try {
+      const result = (await api("auth/account", {
+        method: "PATCH",
+        body: JSON.stringify({
+          autoRecharge: {
+            enabled: autoEnabled,
+            thresholdUsd,
+            packId: effectivePackId || null,
+          },
+        }),
+      })) as { user?: DashboardUser };
+      if (result?.user) setUser(result.user);
+      await loadBilling();
+      setAutoStatus(tr("Auto top-up saved."));
+    } catch {
+      setAutoError(tr("Your auto top-up could not be saved."));
+    } finally {
+      setAutoBusy(false);
+    }
+  };
+
   const buy = async (pack: DashboardPaymentPack) => {
     setPaying(pack.id);
     setError("");
@@ -241,6 +340,52 @@ export function BillingTab({ api }: Props) {
         <div className="notice">{tr("Confirming your payment with Stripe…")}</div>
       ) : null}
 
+      {user && !unlimited ? (
+        <section className="panel" aria-labelledby="low-balance-alert-title">
+          <div className="section-split-header">
+            <div>
+              <h2 id="low-balance-alert-title">{tr("Low balance alert")}</h2>
+              <p className="muted">
+                {tr("Get an email when your remaining credit drops to or below your threshold. The alert is on by default at $5 and sends once per drop.")}
+              </p>
+            </div>
+          </div>
+          <form onSubmit={saveLowBalanceAlert}>
+            <label className="inline">
+              <input
+                type="checkbox"
+                checked={alertEnabled}
+                disabled={alertBusy}
+                onChange={(event) => { setAlertEnabled(event.target.checked); setAlertStatus(""); setAlertError(""); }}
+              />
+              <span>{tr("Email me when my credit runs low")}</span>
+            </label>
+            <label className="control-field">
+              <span className="control-label">{tr("Alert threshold (USD)")}</span>
+              <input
+                type="number"
+                min="0"
+                step="0.01"
+                inputMode="decimal"
+                value={alertThreshold}
+                disabled={alertBusy}
+                onChange={(event) => { setAlertThreshold(event.target.value); setAlertStatus(""); setAlertError(""); }}
+              />
+              <span className="field-help">
+                {tr("The email is sent when your available credit reaches this amount.")}
+              </span>
+            </label>
+            {alertError && <div className="error" role="alert">{alertError}</div>}
+            {alertStatus && <div className="notice" role="status">{alertStatus}</div>}
+            <div className="inline account-actions">
+              <button className="btn primary" type="submit" disabled={alertBusy}>
+                {alertBusy ? tr("Saving…") : tr("Save alert")}
+              </button>
+            </div>
+          </form>
+        </section>
+      ) : null}
+
       {billing?.enabled && billing.connected ? (
         <section className="panel">
           <div className="section-split-header">
@@ -291,6 +436,85 @@ export function BillingTab({ api }: Props) {
           <p className="muted">
             {tr("Payments are handled by Stripe on behalf of this instance. The card statement shows the instance's Stripe account.")}
           </p>
+        </section>
+      ) : null}
+
+      {billing?.enabled && billing.connected && !unlimited ? (
+        <section className="panel" aria-labelledby="auto-top-up-title">
+          <div className="section-split-header">
+            <div>
+              <h2 id="auto-top-up-title">{tr("Auto top-up")}</h2>
+              <p className="muted">
+                {tr("Buy a credit pack automatically when your available credit drops to or below your threshold.")}
+              </p>
+            </div>
+          </div>
+          <form onSubmit={saveAutoTopUp}>
+            <label className="inline">
+              <input
+                type="checkbox"
+                checked={autoEnabled}
+                disabled={autoBusy}
+                onChange={(event) => { setAutoEnabled(event.target.checked); setAutoStatus(""); setAutoError(""); }}
+              />
+              <span>{tr("Buy credit automatically when my balance runs low")}</span>
+            </label>
+            <label className="control-field">
+              <span className="control-label">{tr("Auto top-up threshold (USD)")}</span>
+              <input
+                type="number"
+                min="0"
+                step="0.01"
+                inputMode="decimal"
+                value={autoThreshold}
+                disabled={autoBusy}
+                onChange={(event) => { setAutoThreshold(event.target.value); setAutoStatus(""); setAutoError(""); }}
+              />
+            </label>
+            <label className="control-field">
+              <span className="control-label">{tr("Credit pack to buy")}</span>
+              <select
+                value={effectivePackId}
+                disabled={autoBusy || packOptions.length === 0}
+                onChange={(event) => { setAutoPackId(event.target.value); setAutoStatus(""); setAutoError(""); }}
+              >
+                {packOptions.map((pack) => (
+                  <option key={pack.id} value={pack.id}>
+                    {pack.label || tr("{amount} of credit", { amount: money(pack.creditUsd) })}
+                    {" — "}
+                    {price(pack.amountCents, pack.currency || billing.currency)}
+                  </option>
+                ))}
+              </select>
+              <span className="field-help">
+                {tr("Charged to your saved card when the threshold is reached, once per drop.")}
+              </span>
+            </label>
+            <p className="field-help">
+              {billing.paymentMethod.saved
+                ? tr("Card on file: {brand} ending {last4}.", {
+                    brand: billing.paymentMethod.brand || tr("Card"),
+                    last4: billing.paymentMethod.last4 || "••••",
+                  })
+                : tr("No card saved yet: your next credit purchase saves it, and auto top-up starts from then on.")}
+            </p>
+            {user?.autoRecharge?.lastAttemptAt ? (
+              <p className="field-help">
+                {user.autoRecharge.lastAttemptStatus === "failed"
+                  ? tr("The last automatic top-up failed. Buy credit manually or check your card.")
+                  : user.autoRecharge.lastAttemptStatus === "succeeded"
+                    ? tr("The last automatic top-up succeeded.")
+                    : tr("An automatic top-up is in progress.")}
+              </p>
+            ) : null}
+            {autoError && <div className="error" role="alert">{autoError}</div>}
+            {autoStatus && <div className="notice" role="status">{autoStatus}</div>}
+            <div className="inline account-actions">
+              <button className="btn primary" type="submit" disabled={autoBusy}>
+                {autoBusy ? tr("Saving…") : tr("Save auto top-up")}
+              </button>
+            </div>
+          </form>
         </section>
       ) : null}
 

@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { AccountStore } from "./store.js";
 import { updateOwnAccount } from "./account.js";
-import { hashPassword } from "./users.js";
+import { hashPassword, publicUser } from "./users.js";
 import type { User } from "./types.js";
 
 const NOW = 1_760_000_000_000;
@@ -167,4 +167,162 @@ test("the weekly recap rejects a value that is not a boolean", async (t) => {
     await updateOwnAccount(store, user.id, { weeklyRecap: "yes" }),
     { ok: false, status: 400, error: "invalid_weekly_recap" },
   );
+});
+
+test("the low-balance alert defaults to $5 and a member can change it", async (t) => {
+  const { store, user } = await makeStore(t);
+  assert.deepEqual(publicUser((await store.findUser(user.id))!).lowBalanceAlert, {
+    enabled: true,
+    thresholdUsd: 5,
+  });
+
+  const custom = await updateOwnAccount(store, user.id, {
+    lowBalanceAlert: { thresholdUsd: 12.5 },
+  });
+  assert.equal(custom.ok, true);
+  assert.deepEqual((await store.findUser(user.id))?.lowBalanceEmails, { thresholdUsd: 12.5 });
+  assert.deepEqual(publicUser((await store.findUser(user.id))!).lowBalanceAlert, {
+    enabled: true,
+    thresholdUsd: 12.5,
+  });
+
+  const off = await updateOwnAccount(store, user.id, {
+    lowBalanceAlert: { enabled: false },
+  });
+  assert.equal(off.ok, true);
+  assert.equal(publicUser((await store.findUser(user.id))!).lowBalanceAlert.enabled, false);
+  // The chosen amount survives an opt-out and a later re-enable.
+  assert.equal(publicUser((await store.findUser(user.id))!).lowBalanceAlert.thresholdUsd, 12.5);
+
+  await updateOwnAccount(store, user.id, { lowBalanceAlert: { enabled: true } });
+  assert.deepEqual(publicUser((await store.findUser(user.id))!).lowBalanceAlert, {
+    enabled: true,
+    thresholdUsd: 12.5,
+  });
+
+  // Returning to $5 clears the stored override instead of pinning the default.
+  await updateOwnAccount(store, user.id, { lowBalanceAlert: { thresholdUsd: 5 } });
+  assert.equal((await store.findUser(user.id))?.lowBalanceEmails?.thresholdUsd, undefined);
+});
+
+test("invalid low-balance settings are refused without writing", async (t) => {
+  const { store, user } = await makeStore(t);
+  assert.deepEqual(
+    await updateOwnAccount(store, user.id, { lowBalanceAlert: { thresholdUsd: -1 } }),
+    { ok: false, status: 400, error: "invalid_low_balance_threshold" },
+  );
+  assert.deepEqual(
+    await updateOwnAccount(store, user.id, { lowBalanceAlert: { thresholdUsd: "five" } }),
+    { ok: false, status: 400, error: "invalid_low_balance_threshold" },
+  );
+  assert.deepEqual(
+    await updateOwnAccount(store, user.id, {
+      lowBalanceAlert: { enabled: "yes" } as unknown as { enabled: string },
+    }),
+    { ok: false, status: 400, error: "invalid_low_balance_alert" },
+  );
+  assert.deepEqual(await updateOwnAccount(store, user.id, { lowBalanceAlert: null }), {
+    ok: false,
+    status: 400,
+    error: "invalid_low_balance_alert",
+  });
+  assert.equal((await store.findUser(user.id))?.lowBalanceEmails, undefined);
+});
+
+test("raising the threshold above the current balance confirms with an alert", async (t) => {
+  const { store, user } = await makeStore(t);
+  await store.adjustUserWallet(user.id, 3, { kind: "topup" });
+  const notices: string[] = [];
+  store.setLowBalanceNotifier((notice) => notices.push(notice.userId));
+
+  await updateOwnAccount(store, user.id, { lowBalanceAlert: { thresholdUsd: 10 } });
+  assert.deepEqual(notices, [user.id]);
+  assert.equal(
+    (await store.findUser(user.id))?.lowBalanceEmails?.lastNotifiedAt !== undefined,
+    true,
+  );
+});
+
+test("auto top-up is opt-in and stores the threshold and pack", async (t) => {
+  const { store, user } = await makeStore(t);
+  assert.deepEqual(publicUser((await store.findUser(user.id))!).autoRecharge, {
+    enabled: false,
+    thresholdUsd: 5,
+  });
+
+  const saved = await updateOwnAccount(store, user.id, {
+    autoRecharge: { enabled: true, thresholdUsd: 10, packId: " pack_10 " },
+  });
+  assert.equal(saved.ok, true);
+  assert.deepEqual(publicUser((await store.findUser(user.id))!).autoRecharge, {
+    enabled: true,
+    thresholdUsd: 10,
+    packId: "pack_10",
+  });
+
+  const off = await updateOwnAccount(store, user.id, {
+    autoRecharge: { enabled: false },
+  });
+  assert.equal(off.ok, true);
+  assert.deepEqual(publicUser((await store.findUser(user.id))!).autoRecharge, {
+    enabled: false,
+    thresholdUsd: 10,
+    packId: "pack_10",
+  });
+});
+
+test("a policy change clears the last attempt so a still-low balance can charge", async (t) => {
+  const { store, user } = await makeStore(t);
+  await store.patchUser(user.id, {
+    autoRecharge: {
+      enabled: true,
+      thresholdUsd: 10,
+      packId: "pack_10",
+      lastAttemptAt: 123,
+      lastAttemptStatus: "failed",
+      lastAttemptPaymentId: "pay_old",
+    },
+  });
+  const notices: string[] = [];
+  store.setAutoRechargeNotifier((notice) => {
+    notices.push(notice.packId);
+    return { status: "succeeded", paymentId: "pay_new" };
+  });
+  await store.adjustUserWallet(user.id, 3, { kind: "topup" });
+
+  await updateOwnAccount(store, user.id, { autoRecharge: { packId: "pack_20" } });
+  assert.deepEqual(notices, ["pack_20"]);
+  await Promise.resolve();
+  const state = (await store.findUser(user.id))?.autoRecharge;
+  assert.equal(state?.lastAttemptStatus, "succeeded");
+  assert.equal(state?.lastAttemptPaymentId, "pay_new");
+});
+
+test("invalid auto top-up settings are refused without writing", async (t) => {
+  const { store, user } = await makeStore(t);
+  assert.deepEqual(
+    await updateOwnAccount(store, user.id, { autoRecharge: { thresholdUsd: -1 } }),
+    { ok: false, status: 400, error: "invalid_auto_recharge_threshold" },
+  );
+  for (const bad of [null, true, [7], "0x10", ""]) {
+    assert.deepEqual(
+      await updateOwnAccount(store, user.id, {
+        autoRecharge: { thresholdUsd: bad },
+      }),
+      { ok: false, status: 400, error: "invalid_auto_recharge_threshold" },
+    );
+  }
+  assert.deepEqual(
+    await updateOwnAccount(store, user.id, {
+      autoRecharge: { enabled: "yes" },
+    }),
+    { ok: false, status: 400, error: "invalid_auto_recharge" },
+  );
+  assert.deepEqual(
+    await updateOwnAccount(store, user.id, {
+      autoRecharge: { packId: "x".repeat(121) },
+    }),
+    { ok: false, status: 400, error: "invalid_auto_recharge_pack" },
+  );
+  assert.equal((await store.findUser(user.id))?.autoRecharge, undefined);
 });

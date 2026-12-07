@@ -423,6 +423,12 @@ export const MULTIVIBE_ONBOARDING_EMAILS =
 export const MULTIVIBE_WEEKLY_DIGEST =
   (process.env.MULTIVIBE_WEEKLY_DIGEST ?? "").trim().toLowerCase() !== "false";
 /**
+ * Low-balance alert. It is on by default for every member with a credit limit;
+ * set this to `false` to keep the sender off on this instance.
+ */
+export const MULTIVIBE_LOW_BALANCE_ALERTS =
+  (process.env.MULTIVIBE_LOW_BALANCE_ALERTS ?? "").trim().toLowerCase() !== "false";
+/**
  * Exact public dashboard URL used to build the Google OAuth redirect URI. Must
  * match what is registered in Google Cloud, which rejects loopback unless the
  * client is a Desktop type; set it when the dashboard is proxied.

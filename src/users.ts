@@ -11,6 +11,8 @@ import type {
   UserRole,
   UserUsage,
 } from "./types.js";
+import { lowBalanceSettings } from "./low-balance.js";
+import { autoRechargeSettings } from "./auto-recharge.js";
 
 /**
  * Dashboard users.
@@ -476,6 +478,24 @@ export function publicUser(user: User): PublicUser {
       : {}),
     productTips: !user.onboardingEmails?.optedOutAt,
     weeklyRecap: !user.weeklyEmails?.optedOutAt,
+    lowBalanceAlert: lowBalanceSettings(user),
+    autoRecharge: publicAutoRecharge(user),
+  };
+}
+
+/** Auto top-up policy as the member's dashboard reads it. */
+function publicAutoRecharge(user: User): PublicUser["autoRecharge"] {
+  const settings = autoRechargeSettings(user);
+  const state = user.autoRecharge;
+  return {
+    enabled: settings.enabled,
+    thresholdUsd: settings.thresholdUsd,
+    ...(settings.packId ? { packId: settings.packId } : {}),
+    ...(state?.lastAttemptAt !== undefined ? { lastAttemptAt: state.lastAttemptAt } : {}),
+    ...(state?.lastAttemptStatus ? { lastAttemptStatus: state.lastAttemptStatus } : {}),
+    ...(state?.lastAttemptPaymentId
+      ? { lastAttemptPaymentId: state.lastAttemptPaymentId }
+      : {}),
   };
 }
 

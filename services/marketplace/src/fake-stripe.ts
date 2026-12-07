@@ -2,12 +2,16 @@ import crypto from "node:crypto";
 import type {
   CreateAccountInput,
   CreateCheckoutInput,
+  CreateCustomerInput,
+  CreatePaymentIntentInput,
   CreateRefundInput,
   StripeAccount,
   StripeAccountLink,
   StripeCheckoutSession,
+  StripeCustomer,
   StripeGateway,
   StripeInvoice,
+  StripePaymentIntent,
   StripeRefund,
 } from "./stripe.js";
 
@@ -27,11 +31,18 @@ export function signature(secret: string, method: string, path: string, body = "
 /** In-memory Stripe used by the broker tests; no network, no real keys. */
 export class FakeStripe implements StripeGateway {
   accounts = new Map<string, StripeAccount>();
+  customers = new Map<string, StripeCustomer>();
   sessions = new Map<string, StripeCheckoutSession>();
+  paymentIntents = new Map<string, StripePaymentIntent>();
   invoices = new Map<string, StripeInvoice>();
   refunds = new Map<string, StripeRefund>();
   checkoutCalls: { input: CreateCheckoutInput; account?: string }[] = [];
+  customerCalls: { input: CreateCustomerInput; account?: string }[] = [];
+  paymentIntentCalls: { input: CreatePaymentIntentInput; account?: string }[] = [];
   refundCalls: { input: CreateRefundInput; account?: string }[] = [];
+  /** Test knob: what the next off-session charge returns. */
+  paymentIntentStatus = "succeeded";
+  paymentIntentErrorCode = "card_declined";
   accountLinks = 0;
   private counter = 0;
 
@@ -69,6 +80,43 @@ export class FakeStripe implements StripeGateway {
     return structuredClone(account);
   }
 
+  async createCustomer(
+    input: CreateCustomerInput,
+    stripeAccountId?: string,
+  ): Promise<StripeCustomer> {
+    this.customerCalls.push({ input, ...(stripeAccountId ? { account: stripeAccountId } : {}) });
+    const id = `cus_test_${++this.counter}`;
+    const customer = { id };
+    this.customers.set(id, customer);
+    return structuredClone(customer);
+  }
+
+  async createPaymentIntent(
+    input: CreatePaymentIntentInput,
+    stripeAccountId?: string,
+  ): Promise<StripePaymentIntent> {
+    this.paymentIntentCalls.push({ input, ...(stripeAccountId ? { account: stripeAccountId } : {}) });
+    const id = `pi_auto_${++this.counter}`;
+    const status = this.paymentIntentStatus;
+    const intent: StripePaymentIntent = {
+      id,
+      status,
+      customer: input.customerId,
+      payment_method: input.paymentMethodId ?? "pm_test_saved",
+      ...(status === "requires_payment_method"
+        ? { last_payment_error: { code: this.paymentIntentErrorCode } }
+        : {}),
+    };
+    this.paymentIntents.set(id, intent);
+    return structuredClone(intent);
+  }
+
+  async retrievePaymentIntent(paymentIntentId: string): Promise<StripePaymentIntent> {
+    const intent = this.paymentIntents.get(paymentIntentId);
+    if (!intent) throw new Error("no such payment intent");
+    return structuredClone(intent);
+  }
+
   async createCheckoutSession(
     input: CreateCheckoutInput,
     stripeAccountId: string | undefined,
@@ -82,6 +130,19 @@ export class FakeStripe implements StripeGateway {
       invoice_pdf: `https://invoice.stripe.test/${invoiceId}.pdf`,
       status: "draft",
     });
+    const customerId = input.customerId ?? `cus_test_${++this.counter}`;
+    if (!this.customers.has(customerId)) {
+      this.customers.set(customerId, { id: customerId });
+    }
+    const intentId = `pi_test_${++this.counter}`;
+    this.paymentIntents.set(intentId, {
+      id: intentId,
+      status: "requires_payment_method",
+      customer: customerId,
+      ...(input.kind === "topup"
+        ? { payment_method: "pm_test_saved", cardBrand: "visa", cardLast4: "4242" }
+        : {}),
+    });
     const session: StripeCheckoutSession = {
       id,
       url: `https://checkout.stripe.test/${id}`,
@@ -89,7 +150,8 @@ export class FakeStripe implements StripeGateway {
       amount_total: input.amountCents,
       payment_status: "unpaid",
       status: "open",
-      payment_intent: `pi_test_${this.counter}`,
+      payment_intent: intentId,
+      customer: customerId,
       invoice: invoiceId,
       livemode: false,
     };
@@ -131,6 +193,10 @@ export class FakeStripe implements StripeGateway {
     if (!session) throw new Error("no such session");
     session.payment_status = "paid";
     session.status = "complete";
+    if (session.payment_intent) {
+      const intent = this.paymentIntents.get(session.payment_intent);
+      if (intent) intent.status = "succeeded";
+    }
     return structuredClone(session);
   }
 
