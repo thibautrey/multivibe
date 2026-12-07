@@ -27,6 +27,7 @@ authoring checklist.
 - [`realtime-voice-gateway.md`](realtime-voice-gateway.md) — Realtime WebRTC and cascaded voice
 - [`payments/stripe-marketplace.md`](payments/stripe-marketplace.md) — optional Stripe Connect broker
 - [`notifications/email.md`](notifications/email.md) — SMTP, invitations and onboarding email
+- [`notifications/in-client.md`](notifications/in-client.md) — notification stream and the OpenCode plugin
 - [`security/`](security/) — security review notes
 - [`model-memory-compatibility.md`](model-memory-compatibility.md), [`model-memory-estimates.md`](model-memory-estimates.md) — model fit references
 - [`trace-analytics.md`](trace-analytics.md) — trace fields, retention and exports

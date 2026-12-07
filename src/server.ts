@@ -188,6 +188,13 @@ import {
   parseProxyApiKeys,
 } from "./proxy-api-keys.js";
 import { createQuotaSurfaceRouter } from "./quota-surface-routes.js";
+import { createNotificationStreamRouter } from "./notifications/stream-routes.js";
+import { publishInApp } from "./notifications/in-app.js";
+import {
+  createOpenCodeApprovalRouter,
+  createOpenCodeProvisioningRouter,
+} from "./opencode-provisioning-routes.js";
+import { OpenCodeDeviceAuthorizations } from "./opencode-provisioning.js";
 import { CodexProjectRegistry } from "./codex-projects.js";
 import { anthropicErrorEnvelope } from "./anthropic-compat.js";
 import { CapacityTracker } from "./smart-routing.js";
@@ -813,6 +820,40 @@ app.use(
   }),
 );
 
+// Notifications for connected clients. Same key as inference; the channel is
+// the member behind the key, or the shared pool for an administrator key.
+app.use(
+  createNotificationStreamRouter({
+    store,
+    configuredKeys: configuredProxyApiKeys,
+    ...(ADMIN_TOKEN ? { adminToken: ADMIN_TOKEN } : {}),
+  }),
+);
+
+// OpenCode plug-and-play provisioning: the public discovery manifest, the
+// device authorization the generated auth command uses, and the authenticated
+// provider config OpenCode merges as an integration. One shared device store so
+// the approval mounted under `/admin` can resolve a pending login.
+const openCodeDevices = new OpenCodeDeviceAuthorizations();
+const openCodeProvisioning = {
+  store,
+  configuredKeys: configuredProxyApiKeys,
+  ...(ADMIN_TOKEN ? { adminToken: ADMIN_TOKEN } : {}),
+  edgeBaseUrl: V1_EDGE_BASE_URL,
+  ...(process.env.MULTIVIBE_OPENCODE_ORIGIN
+    ? { publicOrigin: process.env.MULTIVIBE_OPENCODE_ORIGIN }
+    : {}),
+  devices: openCodeDevices,
+  memberForRequest: (req: express.Request) => {
+    const auth = resolveAuth(req);
+    return auth ? { ...(auth.userId ? { userId: auth.userId } : {}) } : null;
+  },
+  // Five-second polling means one client costs 12 requests a minute; the
+  // budget leaves room for several concurrent logins without throttling them.
+  rateLimit: createAuthRateLimiter({ limit: 120 }),
+};
+app.use(createOpenCodeProvisioningRouter(openCodeProvisioning));
+
 if (MULTIVIBE_CONTROL_PLANE) {
   app.use(
     "/internal/v1-edge",
@@ -1384,36 +1425,42 @@ setDefaultNotificationDeliveryLog(notificationDeliveryLog);
  * later without a restart; a disabled or failing mailbox never blocks quota
  * accounting.
  */
-if (MULTIVIBE_LOW_BALANCE_ALERTS) {
-  const lowBalanceNotifications = createNotificationService({
-    deliveryLog: notificationDeliveryLog,
-    loadConfig: () =>
-      resolveMailConfig({
-        credentialsPath: NOTIFICATION_CREDENTIALS_PATH,
-        appUrl: PUBLIC_DASHBOARD_URL,
-      }),
-  });
-  store.setLowBalanceNotifier(({ userId, remainingUsd, thresholdUsd, notifiedAt }) => {
-    void lowBalanceNotifications
-      .notifyUserEvent(store, userId, {
-        type: "balance_low",
-        data: {
-          remainingCreditUsd: remainingUsd,
-          thresholdUsd,
-          ...(PUBLIC_DASHBOARD_URL
-            ? { ctaUrl: `${PUBLIC_DASHBOARD_URL}/?tab=billing` }
-            : {}),
-        },
-      })
-      .then((result) => {
-        // A transport failure releases the optimistic marker for this attempt,
-        // so the next balance movement retries instead of losing the warning for
-        // the whole low period. A skipped send keeps it: delivery is disabled.
-        if (result.status === "failed") store.clearLowBalanceNotified(userId, notifiedAt);
-      })
-      .catch(() => undefined);
-  });
-}
+const lowBalanceNotifications = createNotificationService({
+  deliveryLog: notificationDeliveryLog,
+  loadConfig: () =>
+    resolveMailConfig({
+      credentialsPath: NOTIFICATION_CREDENTIALS_PATH,
+      appUrl: PUBLIC_DASHBOARD_URL,
+    }),
+});
+// The notifier is always installed: the in-app channel is independent of
+// email delivery, so a member who never enabled alerts still sees the warning
+// in a connected client. Account email stays gated by MULTIVIBE_LOW_BALANCE_ALERTS.
+store.setLowBalanceNotifier(({ userId, remainingUsd, thresholdUsd, notifiedAt }) => {
+  const event = {
+    type: "balance_low",
+    data: {
+      remainingCreditUsd: remainingUsd,
+      thresholdUsd,
+      ...(PUBLIC_DASHBOARD_URL
+        ? { ctaUrl: `${PUBLIC_DASHBOARD_URL}/?tab=billing` }
+        : {}),
+    },
+  } as const;
+  if (!MULTIVIBE_LOW_BALANCE_ALERTS) {
+    publishInApp(userId, event);
+    return;
+  }
+  void lowBalanceNotifications
+    .notifyUserEvent(store, userId, event)
+    .then((result) => {
+      // A transport failure releases the optimistic marker for this attempt,
+      // so the next balance movement retries instead of losing the warning for
+      // the whole low period. A skipped send keeps it: delivery is disabled.
+      if (result.status === "failed") store.clearLowBalanceNotified(userId, notifiedAt);
+    })
+    .catch(() => undefined);
+});
 
 /**
  * The onboarding journey reads member state hourly and sends at most one tip
@@ -1668,6 +1715,7 @@ app.use(
   }),
 );
 
+app.use("/admin/opencode", adminGuard, createOpenCodeApprovalRouter(openCodeProvisioning));
 app.use("/admin", adminGuard, adminRouter);
 
 // Public inference, realtime, and WebSocket routes are owned by the Rust edge.
