@@ -488,7 +488,7 @@ export function AccountTab({
               <span>{t("Send me a weekly usage recap on Sunday evening")}</span>
             </label>
             <p className="field-help">
-              {t("Requests, tokens and spend for the last seven days, every Sunday at 18:00.")}
+              {t("Requests, tokens and spend for the last seven days, every Sunday at 18:00, plus a year in review on December 24.")}
             </p>
             {tipsError && <div className="error" role="alert">{tipsError}</div>}
             {tipsStatus && <div className="notice" role="status">{tipsStatus}</div>}

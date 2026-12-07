@@ -136,7 +136,8 @@ English subject, an HTML alternative and a plain-text alternative.
 | `onboarding_create_api_key` | `{ ctaUrl?, unsubscribeUrl? }` | `Create your first MultiVibe API key` |
 | `onboarding_first_request` | `{ ctaUrl?, unsubscribeUrl? }` | `Make your first request through MultiVibe` |
 | `onboarding_explore_features` | `{ ctaUrl?, unsubscribeUrl? }` | `Get more out of MultiVibe` |
-| `weekly_digest` | `{ periodLabel, requests, successRate, activeDays, tokensInput, tokensOutput, tokensTotal, costUsd, avgLatencyMs, topModel?, busiestDay?, ctaUrl?, unsubscribeUrl? }` | `Your MultiVibe week in numbers` |
+| `weekly_digest` | `{ periodLabel, requests, successRate, activeDays, tokensInput, tokensOutput, tokensTotal, costUsd, avgLatencyMs, topModel?, busiestDay?, tokensRankWeek?, tokensRankMonth?, ctaUrl?, unsubscribeUrl? }` | `Your MultiVibe week in numbers` |
+| `yearly_recap` | `{ year, periodLabel, requests, successRate, activeDays, tokensInput, tokensOutput, tokensTotal, costUsd, avgLatencyMs, topModel?, modelsUsed?, busiestMonth?, favoriteWeekday?, longestStreakDays?, tokensRank?, ctaUrl?, unsubscribeUrl? }` | `Your MultiVibe year in review` |
 | `member_invite` | `{ inviteUrl, expiresAt?, instanceName? }` | `You're invited to MultiVibe` |
 
 Amounts are rendered in USD with `Intl.NumberFormat("en-US", { style:
@@ -227,6 +228,25 @@ never through `user.usage`, whose counters cover a billing period rather than a
 week. The numbers therefore include requests from before a subscription window
 reset and exclude another member's traffic by construction.
 
+#### Gamified token ranks
+
+The recap also shows where the member stands by total tokens generated, both for
+the week and for the calendar month to date. The run queries the weekly report
+for every recipient first, then the month-to-date report, and ranks the cohort
+once; only the recipient's own position, the cohort size and the share of
+members behind them reach the template.
+
+- Ranks are anonymous by construction: no other member's name, email, amount or
+  identifier is available to the template, so a forwarded email exposes nothing.
+- Members without tokens in the window are excluded, and a cohort smaller than
+  three carries no rank at all, so a two-member instance never turns "1 of 2"
+  into a statement about the only other person.
+- Ties share the best rank.
+- The monthly rank is optional: when its extra report is unavailable the recap
+  still goes out with the weekly rank only, and the failure is logged.
+
+Nothing else needs to be configured; the ranks are part of the recap.
+
 Idempotency is per member and per week: `weeklyEmails.lastSentFor` stores the
 send instant and is written only after the transport reports `sent`. A failed
 delivery is retried by the next tick, while members already served are skipped,
@@ -242,6 +262,31 @@ carries a `List-Unsubscribe` header so the mail client can offer its own
 unsubscribe control. Transactional account emails are unaffected.
 
 Disable the whole recap with `MULTIVIBE_WEEKLY_DIGEST=false`.
+
+### Annual review
+
+`src/yearly-recap/recap.ts` sends a longer "year in review" email on **December
+24 at 10:00 in the server timezone**. It covers January 1 00:00 through that
+send instant and stays shippable for 36 hours, so an outage on the 24th is
+caught up on the next tick without emailing a stale review in January.
+
+The email repeats the weekly tiles and adds year-specific numbers: the longest
+streak of consecutive active days, the busiest month, the favorite weekday, the
+number of distinct models explored, the top model, and the member's token rank
+for the year. It uses the same anonymous ranking rules as the weekly recap and
+the same analytics report, queried over the yearly window.
+
+The annual review shares the weekly recap's preference, unsubscribe token and
+footer link (`GET /unsubscribe/weekly?token=…`), so one switch governs both
+messages. Idempotency is per member and per year:
+`weeklyEmails.lastYearSentFor` stores the year and is written only after the
+transport reports `sent`, so repeated ticks and restarts never send the same
+year twice. Members with no request during the year receive nothing. The weekly
+recap keeps its own schedule; on a week that contains December 24 a member can
+therefore receive both messages.
+
+Disable the annual review with `MULTIVIBE_YEARLY_RECAP=false`; the weekly recap
+is controlled separately by `MULTIVIBE_WEEKLY_DIGEST`.
 
 ### Low-balance alert
 
@@ -392,7 +437,8 @@ npx tsx --test src/notifications/email.test.ts \
   src/notifications/google.test.ts \
   src/routes/admin/notifications.test.ts \
   src/weekly-digest/digest.test.ts \
-  src/weekly-digest/unsubscribe.test.ts
+  src/weekly-digest/unsubscribe.test.ts \
+  src/yearly-recap/recap.test.ts
 ```
 
 The suites cover disabled and incomplete configuration, each event's subject

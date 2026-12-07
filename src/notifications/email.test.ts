@@ -274,7 +274,7 @@ test("the weekly digest renders stat tiles, details and an unsubscribe footer", 
   }
 
   assert.ok(rendered.html.includes('href="https://dash.example.test/?tab=tracing"'));
-  assert.ok(rendered.html.includes("Unsubscribe from weekly recaps"));
+  assert.ok(rendered.html.includes("Unsubscribe from usage recaps"));
   assert.deepEqual(rendered.headers, {
     "List-Unsubscribe":
       "<https://dash.example.test/unsubscribe/weekly?token=abc123>",
@@ -303,6 +303,127 @@ test("the weekly digest renders stat tiles, details and an unsubscribe footer", 
   assert.equal(escaped.headers, undefined);
   // With no analytics link the CTA opens the member's own Activity page.
   assert.match(escaped.html, /https:\/\/app\.example\.test\/\?tab=tracing/);
+});
+
+test("the weekly digest shows anonymous token ranks", () => {
+  const rendered = renderNotification(
+    {
+      type: "weekly_digest",
+      data: {
+        periodLabel: "Nov 22 – Nov 29",
+        requests: 142,
+        successRate: 98.6,
+        activeDays: 5,
+        tokensInput: 900_000,
+        tokensOutput: 300_000,
+        tokensTotal: 1_200_000,
+        costUsd: 3.46,
+        avgLatencyMs: 1_234,
+        tokensRankWeek: { rank: 3, participants: 12, aheadPercent: 82 },
+        tokensRankMonth: { rank: 5, participants: 12, aheadPercent: 64 },
+      },
+    },
+    { recipientName: "Sam", appUrl: "https://dash.example.test" },
+  );
+
+  for (const value of [
+    "Rank this week",
+    "#3 of 12",
+    "ahead of 82% of members",
+    "Rank this month",
+    "#5 of 12",
+    "ahead of 64% of members",
+  ]) {
+    assert.ok(rendered.html.includes(value), `HTML should include ${value}`);
+    assert.ok(rendered.text.includes(value), `text should include ${value}`);
+  }
+});
+
+test("the yearly recap renders the year in review, its ranks and an unsubscribe footer", () => {
+  const rendered = renderNotification(
+    {
+      type: "yearly_recap",
+      data: {
+        year: 2026,
+        periodLabel: "Jan 1 – Dec 24, 2026",
+        requests: 1_420,
+        successRate: 97.4,
+        activeDays: 96,
+        tokensInput: 90_000_000,
+        tokensOutput: 30_000_000,
+        tokensTotal: 120_000_000,
+        costUsd: 240.5,
+        avgLatencyMs: 1_100,
+        topModel: "claude-sonnet-4-5",
+        topModelRequests: 900,
+        modelsUsed: 7,
+        busiestMonth: "March",
+        busiestMonthRequests: 210,
+        favoriteWeekday: "Tuesday",
+        favoriteWeekdayRequests: 260,
+        longestStreakDays: 21,
+        tokensRank: { rank: 3, participants: 12, aheadPercent: 82 },
+        ctaUrl: "https://dash.example.test/?tab=tracing",
+        unsubscribeUrl:
+          "https://dash.example.test/unsubscribe/weekly?token=abc123",
+      },
+    },
+    { recipientName: "Sam", appUrl: "https://dash.example.test" },
+  );
+
+  assert.equal(rendered.subject, "Your MultiVibe year in review");
+  for (const value of [
+    "Your 2026 on MultiVibe",
+    "120M",
+    "90M in · 30M out",
+    "96",
+    "21 days",
+    "Rank this year",
+    "#3 of 12",
+    "ahead of 82% of members",
+    "Period",
+    "Jan 1 – Dec 24, 2026",
+    "Top model",
+    "claude-sonnet-4-5 · 900 requests",
+    "Busiest month",
+    "March · 210 requests",
+    "Favorite day",
+    "Tuesday · 260 requests",
+    "Models explored",
+    "7 models",
+  ]) {
+    assert.ok(rendered.html.includes(value), `HTML should include ${value}`);
+    assert.ok(rendered.text.includes(value), `text should include ${value}`);
+  }
+
+  assert.ok(rendered.html.includes('href="https://dash.example.test/?tab=tracing"'));
+  assert.ok(rendered.html.includes("Unsubscribe from usage recaps"));
+  assert.deepEqual(rendered.headers, {
+    "List-Unsubscribe":
+      "<https://dash.example.test/unsubscribe/weekly?token=abc123>",
+  });
+
+  const escaped = renderNotification({
+    type: "yearly_recap",
+    data: {
+      year: 2026,
+      periodLabel: "<b>year</b>",
+      requests: 1,
+      successRate: 100,
+      activeDays: 1,
+      tokensInput: 0,
+      tokensOutput: 0,
+      tokensTotal: 0,
+      costUsd: 0,
+      avgLatencyMs: 0,
+      topModel: "<script>alert(1)</script>",
+      unsubscribeUrl: "javascript:alert(1)",
+    },
+  });
+  assert.ok(!escaped.html.includes("<b>year</b>"));
+  assert.ok(!escaped.html.includes("<script>alert(1)</script>"));
+  assert.ok(!escaped.html.includes("javascript:"));
+  assert.equal(escaped.headers, undefined);
 });
 
 test("event string fields are escaped in HTML", () => {

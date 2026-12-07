@@ -89,12 +89,12 @@ test("the confirmation page asks before changing anything", () => {
   assert.ok(html.includes('method="post"'));
   assert.ok(html.includes('action="/unsubscribe/weekly"'));
   assert.ok(html.includes(`value="${TOKEN}"`));
-  assert.ok(html.includes("Unsubscribe from weekly recaps"));
+  assert.ok(html.includes("Unsubscribe from usage recaps"));
 });
 
 test("the done and invalid pages carry no form", () => {
   const done = renderWeeklyDigestUnsubscribePage({ status: "done", token: TOKEN });
-  assert.ok(done.includes("not send you any more weekly usage recaps"));
+  assert.ok(done.includes("not send you any more weekly or yearly usage recaps"));
   assert.ok(!done.includes("<form"));
 
   const invalid = renderWeeklyDigestUnsubscribePage({ status: "invalid", token: "x" });

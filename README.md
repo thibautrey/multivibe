@@ -234,11 +234,16 @@ can disable the whole journey with `MULTIVIBE_ONBOARDING_EMAILS=false`.
 
 Members who used the API during the week also receive a short recap on Sunday at
 18:00 in the server timezone (set `TZ`). It lists their requests, success rate,
-tokens, estimated cost, top model, busiest day and average response time, and it
-is never sent to a member with no request that week. Each recap carries a
-one-click unsubscribe link and a `List-Unsubscribe` header, and the same
-preference is available in the account's **Notifications** page. Operators can
-disable it with `MULTIVIBE_WEEKLY_DIGEST=false`.
+tokens, estimated cost, top model, busiest day and average response time, plus
+their anonymous token rank for the week and for the month: only their own
+position and the cohort size are included, never another member's identity or
+usage. It is never sent to a member with no request that week. Each recap carries
+a one-click unsubscribe link and a `List-Unsubscribe` header, and the same
+preference is available in the account's **Notifications** page. On December 24
+at 10:00 the same preference delivers a longer year-in-review email with the
+year's totals, longest streak, busiest month, favorite day and models explored.
+Operators can disable the weekly recap with `MULTIVIBE_WEEKLY_DIGEST=false` and
+the annual review on its own with `MULTIVIBE_YEARLY_RECAP=false`.
 
 </details>
 
