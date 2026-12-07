@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import type http from "node:http";
+import { bearerTokenFromAuthorization } from "./string-utils.js";
 
 export type ProxyApiKey = {
   application: string;
@@ -57,8 +58,7 @@ export function proxyApiKeyFromHeaders(
   if (Array.isArray(direct)) return direct[0];
   const authorization = headers.authorization;
   if (typeof authorization !== "string") return undefined;
-  const match = authorization.match(/^Bearer\s+(.+)$/i);
-  return match?.[1];
+  return bearerTokenFromAuthorization(authorization);
 }
 
 export function identifyProxyApplication(

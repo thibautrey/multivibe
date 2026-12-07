@@ -18,7 +18,7 @@ import {
   resolveQuotaIdentity,
   type ConfiguredQuotaKey,
 } from "./quota-surface-routes.js";
-import { trimTrailingSlashes } from "./string-utils.js";
+import { bearerTokenFromAuthorization, trimTrailingSlashes } from "./string-utils.js";
 
 /** The application label dashboard keys created by the device flow carry. */
 export const OPENCODE_APPLICATION = "opencode";
@@ -71,9 +71,7 @@ export type OpenCodeProvisioningOptions = {
 function tokenFromRequest(req: express.Request): string | undefined {
   const direct = req.header("x-api-key");
   if (direct) return direct;
-  const authorization = req.header("authorization");
-  if (!authorization) return undefined;
-  return authorization.match(/^Bearer\s+(.+)$/i)?.[1];
+  return bearerTokenFromAuthorization(req.header("authorization"));
 }
 
 function isLoopbackHost(host: string): boolean {
