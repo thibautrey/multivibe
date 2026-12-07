@@ -1,0 +1,32 @@
+name: OpenCode MultiVibe plugin
+
+on:
+  push:
+    paths:
+      - 'plugins/opencode-multivibe/**'
+      - 'package.json'
+      - 'package-lock.json'
+      - '.github/workflows/opencode-multivibe.yml'
+  pull_request:
+    paths:
+      - 'plugins/opencode-multivibe/**'
+      - 'package.json'
+      - 'package-lock.json'
+      - '.github/workflows/opencode-multivibe.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  plugin:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npm run test:opencode-plugin
+      - name: Check installable package content
+        run: npm pack ./plugins/opencode-multivibe --ignore-scripts --dry-run
