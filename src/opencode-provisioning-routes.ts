@@ -46,6 +46,7 @@ export type OpenCodeProvisioningOptions = {
       binding: { userId?: string; application?: string; apiKey: string },
     ): "approved" | "unknown" | "expired" | "already_resolved";
     deny(code: string): "denied" | "unknown" | "already_resolved";
+    validate(code: string): "approvable" | "unknown" | "expired" | "already_resolved";
     poll(deviceCode: string):
       | { status: "pending" }
       | { status: "slow_down"; intervalSeconds: number }
@@ -285,6 +286,21 @@ export function createOpenCodeApprovalRouter(
         );
       }
       return res.json({ error: "The code shown in your terminal is required." });
+    }
+
+    const validation = options.devices.validate(code);
+    if (validation !== "approvable") {
+      const message =
+        validation === "expired"
+          ? "This code expired. Run the command again."
+          : validation === "already_resolved"
+            ? "This code was already used."
+            : "Unknown code. Check the value shown in your terminal.";
+      res.status(validation === "unknown" ? 404 : 409);
+      if (wantsHtml(req)) {
+        return res.type("html").send(renderDeviceApprovalPage({ code, error: message, signedIn: true }));
+      }
+      return res.json({ error: message });
     }
 
     const created = newProxyApiKey();

@@ -91,3 +91,26 @@ test("publishInApp mirrors an event into the member channel and never throws", (
   // The shared center is untouched by the injected one.
   assert.equal(notificationCenter.list("usr_member").length, 0);
 });
+
+test("service announcements reach every subscriber and every channel view", () => {
+  const center = new NotificationCenter({ now: () => NOW, idFactory: () => "announcement" });
+  const member: string[] = [];
+  const pool: string[] = [];
+  const stopMember = center.subscribe("usr_member", (notification) => member.push(notification.title));
+  const stopPool = center.subscribe("pool", (notification) => pool.push(notification.title));
+  center.publish({
+    channel: "broadcast",
+    type: "service.announcement",
+    severity: "info",
+    title: "New model",
+    message: "A new model is available on your plan.",
+  });
+  center.publish({ channel: "usr_member", type: "test", severity: "info", title: "Own", message: "own" });
+  stopMember();
+  stopPool();
+  assert.deepEqual(member, ["New model", "Own"]);
+  assert.deepEqual(pool, ["New model"]);
+  assert.deepEqual(center.list("usr_other").map((entry) => entry.title), ["New model"]);
+  // The announcement is stored once, not per member.
+  assert.equal(center.channelCount, 2);
+});

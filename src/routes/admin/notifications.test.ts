@@ -7,6 +7,7 @@ import test from "node:test";
 import express from "express";
 import { createAdminNotificationsRouter } from "./notifications.js";
 import { NotificationDeliveryLog } from "../../notifications/deliveries.js";
+import { NotificationCenter } from "../../notifications/center.js";
 import type { EmailMessage, EmailTransport } from "../../notifications/types.js";
 import {
   readNotificationCredentials,
@@ -73,6 +74,7 @@ async function withServer(
     sent: EmailMessage[];
     calls: { url: string; init?: RequestInit }[];
     deliveryLog: NotificationDeliveryLog;
+    center: NotificationCenter;
   }) => Promise<void>,
   env?: SmtpConfig,
 ): Promise<void> {
@@ -90,6 +92,7 @@ async function withServer(
     },
   };
   resetGmailTokenCache();
+  const center = new NotificationCenter({ now: () => NOW });
   const app = express();
   app.use(express.json());
   app.use((req, _res, next) => {
@@ -105,6 +108,7 @@ async function withServer(
       fetchImpl: googleFetch(calls),
       transport,
       deliveryLog,
+      center,
       ...(env ? { env } : {}),
     }),
   );
@@ -121,6 +125,7 @@ async function withServer(
       sent,
       calls,
       deliveryLog,
+      center,
     });
   } finally {
     await new Promise<void>((resolve, reject) =>
@@ -361,5 +366,38 @@ test("disconnecting the mailbox clears the token and falls back to SMTP", async 
     const stored = (await readNotificationCredentials(credentialsPath))!;
     assert.equal(stored.gmail!.refreshToken, undefined);
     assert.equal(stored.gmail!.clientSecret, "client-secret", "the OAuth client is kept");
+  });
+});
+
+test("an administrator can announce a service message to every connected client", async () => {
+  await withServer(async ({ baseUrl, center }) => {
+    const invalid = await fetch(`${baseUrl}/admin/notifications/announce`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ title: "", message: "" }),
+    });
+    assert.equal(invalid.status, 400);
+
+    const created = await fetch(`${baseUrl}/admin/notifications/announce`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        title: "Scheduled maintenance",
+        message: "Inference pauses tonight at 23:00 for 10 minutes.",
+        severity: "warning",
+        ttlSeconds: 3600,
+      }),
+    });
+    assert.equal(created.status, 201);
+    const body = (await created.json()) as any;
+    assert.equal(body.notification.type, "service.announcement");
+    assert.equal(body.notification.expiresAt, NOW + 3600_000);
+
+    // The shared channel is merged into a member's view without being copied.
+    assert.deepEqual(
+      center.list("usr_member").map((entry) => entry.title),
+      ["Scheduled maintenance"],
+    );
+    assert.equal(center.channelCount, 1);
   });
 });

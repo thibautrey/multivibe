@@ -360,6 +360,24 @@ export class OpenCodeDeviceAuthorizations {
     return entry ? { ...entry } : undefined;
   }
 
+  /**
+   * Reports whether a code can still be approved, without touching it. The
+   * approval route checks this before minting a key, so a typo or a guess never
+   * writes a credential that is immediately revoked.
+   */
+  validate(code: string): "approvable" | "unknown" | "expired" | "already_resolved" {
+    this.prune();
+    const wanted = normalizeUserCode(code);
+    if (!wanted) return "unknown";
+    for (const entry of this.entries.values()) {
+      if (normalizeUserCode(entry.userCode) !== wanted) continue;
+      if (entry.status !== "pending") return "already_resolved";
+      if (entry.expiresAt <= this.now()) return "expired";
+      return "approvable";
+    }
+    return "unknown";
+  }
+
   /** Approval binds an already-created key so polling can hand it out once. */
   approve(
     code: string,

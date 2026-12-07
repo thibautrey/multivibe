@@ -22,6 +22,12 @@ import { smtpConfigFromEnv, type SmtpConfig } from "../../notifications/config.j
 import { resolveMailConfig } from "../../notifications/settings.js";
 import { createNotificationService } from "../../notifications/service.js";
 import type { NotificationDeliveryLog } from "../../notifications/deliveries.js";
+import {
+  BROADCAST_CHANNEL,
+  notificationCenter,
+  type InAppSeverity,
+  type NotificationCenter,
+} from "../../notifications/center.js";
 
 /**
  * Admin-managed email delivery.
@@ -44,6 +50,8 @@ export type AdminNotificationsOptions = {
   transport?: EmailTransport;
   /** History of attempted account emails, shared with the notification service. */
   deliveryLog?: NotificationDeliveryLog;
+  /** Client notification stream; defaults to the process-wide center. */
+  center?: NotificationCenter;
   /** Environment SMTP settings; production reads `process.env` at boot. */
   env?: SmtpConfig;
   now?: () => number;
@@ -424,6 +432,39 @@ export function createAdminNotificationsRouter(
       provider: config.kind === "gmail" ? "gmail" : "smtp",
       from: config.from,
     });
+  });
+
+  /**
+   * Service announcement for every connected client: maintenance, a new model,
+   * a renewal campaign. Stored once in the shared channel and merged into each
+   * member's view instead of being copied per member.
+   */
+  router.post("/announce", (req, res) => {
+    const title = cleanText(req.body?.title, 120);
+    const message = cleanText(req.body?.message, 500);
+    const requested = cleanText(req.body?.severity, 16);
+    const severity: InAppSeverity =
+      requested === "success" || requested === "warning" || requested === "error" || requested === "info"
+        ? requested
+        : "info";
+    const type = cleanText(req.body?.type, 60) ?? "service.announcement";
+    const ttlSeconds = Number(req.body?.ttlSeconds);
+    if (!title || !message) {
+      return res.status(400).json({ error: "title_and_message_required" });
+    }
+    const center = options.center ?? notificationCenter;
+    const notification = center.publish({
+      channel: BROADCAST_CHANNEL,
+      type,
+      severity,
+      title,
+      message,
+      ...(Number.isFinite(ttlSeconds) && ttlSeconds > 0
+        ? { expiresAt: now() + Math.min(ttlSeconds, 30 * 24 * 60 * 60) * 1000 }
+        : {}),
+    });
+    res.setHeader("cache-control", "no-store");
+    res.status(201).json({ notification });
   });
 
   return router;

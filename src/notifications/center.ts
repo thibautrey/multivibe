@@ -38,6 +38,13 @@ export type NotificationListener = (notification: InAppNotification) => void;
 
 const DEFAULT_MAX_PER_CHANNEL = 50;
 
+/**
+ * Service announcements (maintenance, new models, renewals) live in one shared
+ * channel and are merged into every other channel's view, so a member receives
+ * them once instead of copying them per member.
+ */
+export const BROADCAST_CHANNEL = "broadcast";
+
 export class NotificationCenter {
   private readonly channels = new Map<string, InAppNotification[]>();
   private readonly listeners = new Map<string, Set<NotificationListener>>();
@@ -74,22 +81,29 @@ export class NotificationCenter {
       current.splice(0, current.length - this.maxPerChannel);
     }
     this.channels.set(input.channel, current);
-    for (const listener of this.listeners.get(input.channel) ?? []) {
-      try {
-        listener(notification);
-      } catch {
-        // A broken subscriber must not fail the notification.
+    const targets =
+      input.channel === BROADCAST_CHANNEL
+        ? [...this.listeners.values()]
+        : [this.listeners.get(input.channel) ?? new Set<NotificationListener>()];
+    for (const listeners of targets) {
+      for (const listener of listeners) {
+        try {
+          listener(notification);
+        } catch {
+          // A broken subscriber must not fail the notification.
+        }
       }
     }
     return notification;
   }
 
-  /** Newest first, expired entries excluded. */
+  /** Newest first, expired entries excluded, service announcements merged in. */
   list(channel: string, limit = this.maxPerChannel): InAppNotification[] {
     const now = this.now();
-    const entries = (this.channels.get(channel) ?? []).filter(
-      (entry) => entry.expiresAt === undefined || entry.expiresAt > now,
-    );
+    const shared = channel === BROADCAST_CHANNEL ? [] : (this.channels.get(BROADCAST_CHANNEL) ?? []);
+    const entries = [...shared, ...(this.channels.get(channel) ?? [])]
+      .filter((entry) => entry.expiresAt === undefined || entry.expiresAt > now)
+      .sort((left, right) => left.createdAt - right.createdAt);
     const max = Math.max(1, Math.min(Math.floor(limit) || this.maxPerChannel, this.maxPerChannel));
     return entries.slice(-max).reverse().map((entry) => ({ ...entry }));
   }
