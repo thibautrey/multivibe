@@ -19,7 +19,7 @@ test("an onboarding email carries its dashboard CTA and an unsubscribe link", ()
     { recipientName: "Sam", appUrl: APP },
   );
 
-  assert.equal(rendered.subject, "Connect your own AI provider accounts");
+  assert.equal(rendered.subject, "One place for all your AI accounts");
   assert.ok(rendered.html.includes("Hi Sam,"));
   assert.ok(rendered.html.includes("OpenAI"));
   assert.ok(rendered.html.includes("Anthropic"));
@@ -27,7 +27,7 @@ test("an onboarding email carries its dashboard CTA and an unsubscribe link", ()
   assert.ok(rendered.html.includes("https://dash.example.test/?tab=accounts&amp;setup=provider"));
   assert.ok(rendered.html.includes(UNSUBSCRIBE));
   assert.ok(rendered.html.includes("Unsubscribe from product tips"));
-  assert.ok(rendered.text.includes("Add a provider: https://dash.example.test/?tab=accounts&setup=provider"));
+  assert.ok(rendered.text.includes("Add your provider accounts: https://dash.example.test/?tab=accounts&setup=provider"));
   assert.ok(rendered.text.includes(`Unsubscribe from product tips: ${UNSUBSCRIBE}`));
 });
 
@@ -56,7 +56,7 @@ test("every onboarding step renders a distinct subject and a dashboard link", ()
   }> = [
     {
       event: { type: "onboarding_connect_provider", data: {} },
-      subject: "Connect your own AI provider accounts",
+      subject: "One place for all your AI accounts",
       path: "/?tab=accounts&setup=provider",
     },
     {

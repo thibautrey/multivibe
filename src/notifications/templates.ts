@@ -267,12 +267,12 @@ const TEMPLATES: {
   },
   onboarding_connect_provider: (data, context) =>
     onboardingTemplate(data, context, {
-      subject: "Connect your own AI provider accounts",
-      preheader: "MultiVibe can use the AI accounts you already pay for.",
-      heading: "Use the providers you already pay for",
+      subject: "One place for all your AI accounts",
+      preheader: "Add your own provider accounts once, then use them from every tool.",
+      heading: "All your AI accounts in one place",
       intro:
-        "MultiVibe can route requests through the provider accounts you already have: OpenAI (a ChatGPT subscription or an API key), Anthropic, GitHub Copilot, Grok Build, Mistral, Z.AI, and any OpenAI-compatible endpoint. Add one from the Providers page, and keep the credentials on your own instance.",
-      ctaLabel: "Add a provider",
+        "Did you know you can add your own provider accounts to MultiVibe? OpenAI (a ChatGPT subscription or an API key), Anthropic, GitHub Copilot, Grok Build, Mistral, Z.AI, and any OpenAI-compatible endpoint. Add them once and every tool that talks to MultiVibe can use them, so you no longer reconfigure the same accounts each time you try something new.",
+      ctaLabel: "Add your provider accounts",
       fallbackPath: "/?tab=accounts&setup=provider",
     }),
   onboarding_create_api_key: (data, context) =>
