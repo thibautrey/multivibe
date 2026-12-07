@@ -247,6 +247,10 @@ of members behind them reach the template.
 - Ties share the best rank. The percentage is the share of the cohort strictly
   behind the recipient, so tied members are never counted as behind one another:
   rank 1 of 12 reads "ahead of 92% of members".
+- The cohort is stable across a delivery retry: members already served on an
+  earlier tick stay in the ranking even though they are not emailed again. A
+  member whose analytics report fails on the retry tick drops out of that
+  tick's cohort, which is the known limit of this guarantee.
 - The monthly rank is optional: when its extra report is unavailable the recap
   still goes out with the weekly rank only, and the failure is logged.
 
@@ -254,9 +258,10 @@ Nothing else needs to be configured; the ranks are part of the recap.
 
 Idempotency is per member and per week: `weeklyEmails.lastSentFor` stores the
 send instant and is written only after the transport reports `sent`. A failed
-delivery is retried by the next tick, while members already served are skipped,
-and a restart never re-sends the same week. The unsubscribe token is written
-before the first send so the footer link works immediately.
+delivery is retried by the next tick, while members already served are skipped
+for delivery but still count in the token-ranking cohort when their report is
+available, and a restart never re-sends the same week. The unsubscribe token is
+written before the first send so the footer link works immediately.
 
 Delivery is opt-out and separate from product tips. Every recap links to
 `GET /unsubscribe/weekly?token=…`, which only renders a confirmation page; the
