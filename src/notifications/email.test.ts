@@ -319,8 +319,8 @@ test("the weekly digest shows anonymous token ranks", () => {
         tokensTotal: 1_200_000,
         costUsd: 3.46,
         avgLatencyMs: 1_234,
-        tokensRankWeek: { rank: 3, participants: 12, aheadPercent: 82 },
-        tokensRankMonth: { rank: 5, participants: 12, aheadPercent: 64 },
+        tokensRankWeek: { rank: 3, participants: 12, aheadPercent: 75 },
+        tokensRankMonth: { rank: 5, participants: 12, aheadPercent: 58 },
       },
     },
     { recipientName: "Sam", appUrl: "https://dash.example.test" },
@@ -329,10 +329,10 @@ test("the weekly digest shows anonymous token ranks", () => {
   for (const value of [
     "Rank this week",
     "#3 of 12",
-    "ahead of 82% of members",
+    "ahead of 75% of members",
     "Rank this month",
     "#5 of 12",
-    "ahead of 64% of members",
+    "ahead of 58% of members",
   ]) {
     assert.ok(rendered.html.includes(value), `HTML should include ${value}`);
     assert.ok(rendered.text.includes(value), `text should include ${value}`);
@@ -380,7 +380,7 @@ test("the yearly recap renders the year in review, its ranks and an unsubscribe 
         favoriteWeekday: "Tuesday",
         favoriteWeekdayRequests: 260,
         longestStreakDays: 21,
-        tokensRank: { rank: 3, participants: 12, aheadPercent: 82 },
+        tokensRank: { rank: 3, participants: 12, aheadPercent: 75 },
         ctaUrl: "https://dash.example.test/?tab=tracing",
         unsubscribeUrl:
           "https://dash.example.test/unsubscribe/weekly?token=abc123",
@@ -400,7 +400,7 @@ test("the yearly recap renders the year in review, its ranks and an unsubscribe 
     "1.1 s",
     "Rank this year",
     "#3 of 12",
-    "ahead of 82% of members",
+    "ahead of 75% of members",
     "Period",
     "Jan 1 – Dec 24, 2026",
     "Top model",
@@ -443,8 +443,26 @@ test("the yearly recap renders the year in review, its ranks and an unsubscribe 
   assert.ok(!escaped.html.includes("<b>year</b>"));
   assert.ok(!escaped.html.includes("<script>alert(1)</script>"));
   assert.ok(!escaped.html.includes("javascript:"));
-  assert.ok(!escaped.text.includes("Rank this year"));
   assert.equal(escaped.headers, undefined);
+
+  // A rank that cannot describe a real position is omitted, not clamped.
+  const invalidRank = renderNotification({
+    type: "yearly_recap",
+    data: {
+      year: 2026,
+      periodLabel: "Jan 1 – Dec 24, 2026",
+      requests: 10,
+      successRate: 100,
+      activeDays: 2,
+      tokensInput: 8,
+      tokensOutput: 2,
+      tokensTotal: 10,
+      costUsd: 0,
+      avgLatencyMs: 0,
+      tokensRank: { rank: 9, participants: 3, aheadPercent: 50 },
+    },
+  });
+  assert.ok(!invalidRank.text.includes("Rank this year"));
 });
 
 test("event string fields are escaped in HTML", () => {

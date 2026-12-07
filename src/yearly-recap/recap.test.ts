@@ -250,6 +250,61 @@ test("an existing weekly token is reused for the annual review", async () => {
   assert.equal(users[0].weeklyEmails?.lastYearSentFor, "2026");
 });
 
+test("a retry keeps already-served members in the yearly cohort", async () => {
+  const { store } = makeStore([
+    makeUser({ id: "usr_a", email: "a@example.com" }),
+    makeUser({ id: "usr_b", email: "b@example.com" }),
+    makeUser({ id: "usr_c", email: "c@example.com" }),
+  ]);
+  const tokens: Record<string, number> = {
+    usr_a: 3_000_000,
+    usr_b: 2_000_000,
+    usr_c: 1_000_000,
+  };
+  const yearlyReport = async ({ userId }: { userId: string }) =>
+    report(tokens[userId]);
+  const events: Send[] = [];
+
+  const first = await runYearlyRecap({
+    store,
+    now: DEC24,
+    report: yearlyReport,
+    send: async (user, event) => {
+      if (user.id !== "usr_a") {
+        return { status: "failed", type: event.type, error: "relay refused" };
+      }
+      events.push({ user, event });
+      return { status: "sent", type: event.type, to: user.email };
+    },
+  });
+  assert.equal(first.sent.length, 1);
+  assert.equal(first.failed.length, 2);
+
+  const second = await runYearlyRecap({
+    store,
+    now: DEC24 + 60 * 60 * 1_000,
+    report: yearlyReport,
+    send: async (user, event) => {
+      events.push({ user, event });
+      return { status: "sent", type: event.type, to: user.email };
+    },
+  });
+  assert.equal(second.sent.length, 2);
+
+  const byUser = new Map(events.map((send) => [send.user.id, send.event]));
+  for (const userId of ["usr_a", "usr_b", "usr_c"]) {
+    const data = byUser.get(userId)?.data as Extract<
+      NotificationEvent,
+      { type: "yearly_recap" }
+    >["data"];
+    assert.deepEqual(data.tokensRank, {
+      rank: userId === "usr_a" ? 1 : userId === "usr_b" ? 2 : 3,
+      participants: 3,
+      aheadPercent: userId === "usr_a" ? 67 : userId === "usr_b" ? 33 : 0,
+    });
+  }
+});
+
 test("the same year is never sent twice, and the next year is sent again", async () => {
   const { result, sends, store } = await run({
     users: [makeUser({ id: "usr_used" })],

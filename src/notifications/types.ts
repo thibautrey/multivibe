@@ -12,7 +12,7 @@ export type TokenRankSummary = {
   rank: number;
   /** Members with a positive token count in the cohort. */
   participants: number;
-  /** Share of the cohort this member is ahead of, from 0 to 100. */
+  /** Share of the cohort strictly behind this member, from 0 to 100. */
   aheadPercent: number;
 };
 

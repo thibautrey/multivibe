@@ -156,21 +156,26 @@ export function tokenRanks(
   }
 
   const participants = ranked.length;
-  let previous: number | undefined;
-  let rank = 0;
-  ranked.forEach((entry, index) => {
-    if (previous === undefined || entry.tokensTotal !== previous) {
-      rank = index + 1;
-      previous = entry.tokensTotal;
+  let index = 0;
+  while (index < ranked.length) {
+    const total = ranked[index].tokensTotal;
+    let end = index;
+    while (end + 1 < ranked.length && ranked[end + 1].tokensTotal === total) {
+      end += 1;
     }
-    ranks.set(entry.userId, {
-      rank,
+    // Members strictly behind this group. Tied members are never counted as
+    // behind one another, so a partial tie cannot inflate the percentage.
+    const behind = participants - (end + 1);
+    const summary: TokenRankSummary = {
+      rank: index + 1,
       participants,
-      // Share of the cohort this member is ahead of: with 12 members and rank
-      // 1, the other 11 are behind, so 92% — never a misleading 100%.
-      aheadPercent: Math.round(((participants - rank) / participants) * 100),
-    });
-  });
+      aheadPercent: Math.round((behind / participants) * 100),
+    };
+    for (let tied = index; tied <= end; tied += 1) {
+      ranks.set(ranked[tied].userId, summary);
+    }
+    index = end + 1;
+  }
   return ranks;
 }
 
@@ -513,6 +518,7 @@ export async function runWeeklyDigest(
       try {
         await options.store.patchUser(user.id, { weeklyEmails: state });
       } catch (error) {
+        result.failed.push({ userId: user.id, error: errorText(error) });
         options.logger?.warn(
           `weekly digest: could not store the unsubscribe token for ${user.id}: ${errorText(error)}`,
         );
