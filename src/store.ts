@@ -1254,13 +1254,16 @@ export class AccountStore {
   }
 
   /**
-   * Persist the one email per low period and notify on the downward crossing.
+   * Persist the one notification per low period and notify on the downward
+   * crossing.
    */
   private applyLowBalanceDecision(user: User, remainingUsd: number | undefined): void {
     const decision = lowBalanceDecision(user, remainingUsd);
     if (decision.action === "none") return;
-    // The instance-wide kill switch leaves no notifier; do not consume the
-    // crossing, so enabling it later still warns on the next low movement.
+    // The server always installs a notifier, because the in-app channel is
+    // independent of email. The instance-wide kill switch is applied inside the
+    // notifier, so the crossing is consumed once and a later enable does not
+    // email a member whose balance never moved again.
     if (decision.action === "notify" && !this.lowBalanceNotifier) return;
     const current = user.lowBalanceEmails ?? {};
     let notice: LowBalanceAlertNotice | undefined;

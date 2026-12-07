@@ -24,6 +24,8 @@ export type NotificationStreamOptions = {
    * which bounds how long a revoked or expired key keeps receiving events.
    */
   maxConnectionMs?: number;
+  /** Concurrent streams one channel may hold open; 0 disables the cap. */
+  maxStreamsPerChannel?: number;
   now?: () => number;
 };
 
@@ -61,6 +63,8 @@ export function createNotificationStreamRouter(
   const center = options.center ?? defaultCenter;
   const heartbeatMs = Math.max(0, options.heartbeatMs ?? 25_000);
   const maxConnectionMs = Math.max(0, options.maxConnectionMs ?? 30 * 60 * 1000);
+  const maxStreamsPerChannel = Math.max(0, options.maxStreamsPerChannel ?? 8);
+  const active = new Map<string, number>();
 
   const channelFor = (req: express.Request): string | null => {
     const identity = resolveQuotaIdentity(options.store, options, tokenFromRequest(req));
@@ -78,6 +82,14 @@ export function createNotificationStreamRouter(
   router.get("/v1/notifications/stream", (req, res) => {
     const channel = channelFor(req);
     if (!channel) return unauthorized(res);
+    const open = active.get(channel) ?? 0;
+    if (maxStreamsPerChannel > 0 && open >= maxStreamsPerChannel) {
+      res.setHeader("cache-control", "no-store");
+      return res.status(429).json({
+        error: { message: "Too many open notification streams for this account.", type: "rate_limit_error" },
+      });
+    }
+    active.set(channel, open + 1);
 
     res.status(200);
     res.setHeader("content-type", "text/event-stream; charset=utf-8");
@@ -124,8 +136,16 @@ export function createNotificationStreamRouter(
       heartbeat.unref?.();
     }
 
+    let cleaned = false;
     const cleanup = () => {
+      // `close` fires on both the request and the response; the counter must be
+      // released exactly once.
+      if (cleaned) return;
+      cleaned = true;
       unsubscribe();
+      const remaining = (active.get(channel) ?? 1) - 1;
+      if (remaining > 0) active.set(channel, remaining);
+      else active.delete(channel);
       if (heartbeat) clearInterval(heartbeat);
       if (lifetime) clearTimeout(lifetime);
     };

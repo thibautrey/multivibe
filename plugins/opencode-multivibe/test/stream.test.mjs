@@ -88,3 +88,29 @@ test("the stream announces only new notifications and reconnects silently", asyn
   assert.equal(connections >= 2, true, "the client reconnected after the stream closed");
   assert.deepEqual(received.map((notification) => notification.id), ["fresh"]);
 });
+
+test("a rejected key stops the stream instead of retrying forever", async (t) => {
+  let connections = 0;
+  const server = http.createServer((_request, response) => {
+    connections += 1;
+    response.writeHead(401, { "content-type": "application/json" });
+    response.end('{"error":"invalid key"}');
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+  const errors = [];
+  const stop = startNotificationStream({
+    baseUrl,
+    apiKey: "revoked",
+    onNotification: () => assert.fail("a rejected key must not deliver"),
+    onError: (error) => errors.push(error?.status),
+  });
+  // The ordinary backoff would retry after four seconds; waiting longer proves
+  // the client stopped, rather than merely being slow.
+  await new Promise((resolve) => setTimeout(resolve, 5_000));
+  stop();
+  assert.equal(connections, 1);
+  assert.deepEqual(errors, [401]);
+});

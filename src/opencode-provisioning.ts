@@ -11,6 +11,9 @@ import { trimTrailingSlashes } from "./string-utils.js";
  * in the remote config URL and headers, then loads the returned document as an
  * integration.
  *
+ * The manifest schema, the provider package name and the remote-config
+ * allow-list were verified against OpenCode 2.4.3.
+ *
  * A remote config may only contribute `providers`, remote `mcp` servers,
  * `policies` and `websearch`. It can never load plugins, commands or agents,
  * and any credential it names is dropped: the connection supplies the key.
@@ -76,6 +79,8 @@ export type OpenCodeDeviceAuthorization = {
   application?: string;
   apiKey?: string;
   consumedAt?: number;
+  /** Last accepted poll, so a client cannot hammer the token endpoint. */
+  lastPolledAt?: number;
 };
 
 export type OpenCodeDevicePoll =
@@ -422,7 +427,14 @@ export class OpenCodeDeviceAuthorizations {
       entry.consumedAt = this.now();
       return { status: "approved", apiKey: entry.apiKey };
     }
-    if (entry.expiresAt <= this.now()) return { status: "expired" };
+    const now = this.now();
+    if (entry.expiresAt <= now) return { status: "expired" };
+    // RFC 8628 `slow_down`: a pending code is polled at most once per declared
+    // interval, so one client cannot turn polling into a load generator.
+    if (entry.lastPolledAt !== undefined && now - entry.lastPolledAt < entry.intervalSeconds * 900) {
+      return { status: "slow_down", intervalSeconds: entry.intervalSeconds };
+    }
+    entry.lastPolledAt = now;
     return { status: "pending" };
   }
 

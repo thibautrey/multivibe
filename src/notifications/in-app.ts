@@ -68,6 +68,14 @@ export function inAppCopy(event: NotificationEvent): InAppCopy | null {
 }
 
 /**
+ * A retried email clears the low-balance marker, which makes the store emit the
+ * same crossing again; the identical in-app entry must not stack. This window
+ * collapses those repeats while keeping two genuinely different warnings.
+ */
+const DEDUPE_WINDOW_MS = 2 * 60 * 1000;
+const recent = new Map<string, number>();
+
+/**
  * Publishes the client-facing twin of an account event.
  *
  * Called before email delivery so a member without a configured mailbox still
@@ -81,6 +89,16 @@ export function publishInApp(
   const copy = inAppCopy(event);
   if (!copy) return;
   const now = options.now ?? Date.now;
+  const time = now();
+  const stamp = `${userId}:${copy.type}:${copy.message}`;
+  const last = recent.get(stamp);
+  if (last !== undefined && time - last < DEDUPE_WINDOW_MS) return;
+  if (recent.size > 1_000) {
+    for (const [key, at] of recent) {
+      if (time - at >= DEDUPE_WINDOW_MS) recent.delete(key);
+    }
+  }
+  recent.set(stamp, time);
   try {
     (options.center ?? notificationCenter).publish({
       channel: notificationChannel(userId),
@@ -88,7 +106,7 @@ export function publishInApp(
       severity: copy.severity,
       title: copy.title,
       message: copy.message,
-      ...(copy.ttlMs ? { expiresAt: now() + copy.ttlMs } : {}),
+      ...(copy.ttlMs ? { expiresAt: time + copy.ttlMs } : {}),
     });
   } catch {
     // A notification is a hint; it never fails the caller.

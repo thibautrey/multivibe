@@ -21136,7 +21136,14 @@ mod tests {
     fn exhausted_members_can_still_read_the_accounting_surface() {
         assert!(user_access_denied("/v1/quota", UserAccess::Exhausted).is_none());
         assert!(user_access_denied("/v1/usage", UserAccess::Exhausted).is_none());
+        // A spent member must still be able to configure its client and read why
+        // it is blocked, and suspension still closes every surface.
+        assert!(user_access_denied("/v1/opencode/config", UserAccess::Exhausted).is_none());
+        assert!(user_access_denied("/v1/notifications", UserAccess::Exhausted).is_none());
+        assert!(user_access_denied("/v1/notifications/stream", UserAccess::Exhausted).is_none());
         assert!(user_access_denied("/v1/chat/completions", UserAccess::Exhausted).is_some());
+        assert!(user_access_denied("/v1/opencode/config", UserAccess::Suspended).is_some());
+        assert!(user_access_denied("/v1/notifications/stream", UserAccess::Suspended).is_some());
         assert!(user_access_denied("/v1/quota", UserAccess::Suspended).is_some());
     }
 
