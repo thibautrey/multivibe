@@ -244,8 +244,9 @@ of members behind them reach the template.
   three carries no rank at all, so a two-member instance never turns "1 of 2"
   into a statement about the only other person. A cohort where every member has
   the same token count carries no rank either.
-- Ties share the best rank, and the percentage counts the members actually
-  behind the recipient: rank 1 of 12 reads "ahead of 92% of members".
+- Ties share the best rank. The percentage is the share of the cohort strictly
+  behind the recipient, so tied members are never counted as behind one another:
+  rank 1 of 12 reads "ahead of 92% of members".
 - The monthly rank is optional: when its extra report is unavailable the recap
   still goes out with the weekly rank only, and the failure is logged.
 

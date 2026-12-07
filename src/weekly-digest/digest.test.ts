@@ -329,12 +329,12 @@ test("token ranks leave out small cohorts, exclude zero-token members and share 
   assert.deepEqual(ranks.get("usr_top"), {
     rank: 1,
     participants: 3,
-    aheadPercent: 67,
+    aheadPercent: 33,
   });
   assert.deepEqual(ranks.get("usr_tied"), {
     rank: 1,
     participants: 3,
-    aheadPercent: 67,
+    aheadPercent: 33,
   });
   assert.deepEqual(ranks.get("usr_low"), {
     rank: 3,
@@ -509,6 +509,137 @@ test("every report runs before the first email is rendered", async () => {
   const firstSend = order.findIndex((entry) => entry.startsWith("send:"));
   assert.equal(firstSend, 6);
   assert.equal(order.filter((entry) => entry.startsWith("send:")).length, 3);
+});
+
+test("a retry keeps already-served members in the weekly cohort", async () => {
+  const { store } = makeStore([
+    makeUser({ id: "usr_a", email: "a@example.com" }),
+    makeUser({ id: "usr_b", email: "b@example.com" }),
+    makeUser({ id: "usr_c", email: "c@example.com" }),
+  ]);
+  const tokens: Record<string, number> = {
+    usr_a: 3_000_000,
+    usr_b: 2_000_000,
+    usr_c: 1_000_000,
+  };
+  const report = async ({ userId }: { userId: string }) =>
+    reportWithTokens(tokens[userId]);
+  const events: Send[] = [];
+
+  // The first tick delivers one email and fails the other two.
+  const first = await runWeeklyDigest({
+    store,
+    now: SUNDAY,
+    report,
+    send: async (user, event) => {
+      if (user.id !== "usr_a") {
+        return { status: "failed", type: event.type, error: "relay refused" };
+      }
+      events.push({ user, event });
+      return { status: "sent", type: event.type, to: user.email };
+    },
+  });
+  assert.equal(first.sent.length, 1);
+  assert.equal(first.failed.length, 2);
+
+  // The retry still ranks against all three members, including the one served
+  // by the first tick.
+  const second = await runWeeklyDigest({
+    store,
+    now: SUNDAY + 60 * 60 * 1_000,
+    report,
+    send: async (user, event) => {
+      events.push({ user, event });
+      return { status: "sent", type: event.type, to: user.email };
+    },
+  });
+  assert.equal(second.sent.length, 2);
+
+  const byUser = new Map(events.map((send) => [send.user.id, send.event]));
+  for (const userId of ["usr_a", "usr_b", "usr_c"]) {
+    const data = byUser.get(userId)?.data as Extract<
+      NotificationEvent,
+      { type: "weekly_digest" }
+    >["data"];
+    assert.deepEqual(data.tokensRankWeek, {
+      rank: userId === "usr_a" ? 1 : userId === "usr_b" ? 2 : 3,
+      participants: 3,
+      aheadPercent: userId === "usr_a" ? 67 : userId === "usr_b" ? 33 : 0,
+    });
+  }
+});
+
+test("the monthly cohort includes members with no usage this week", async () => {
+  const { result, sends, monthlyCalls } = await run({
+    users: [
+      makeUser({ id: "usr_a", email: "a@example.com" }),
+      makeUser({ id: "usr_b", email: "b@example.com" }),
+      makeUser({ id: "usr_c", email: "c@example.com" }),
+    ],
+    report: async ({ userId }) =>
+      userId === "usr_a" ? reportWithTokens(1_000_000) : reportWithTokens(0, 0),
+    monthlyReport: async ({ userId }) =>
+      reportWithTokens(
+        userId === "usr_a" ? 1_000_000 : userId === "usr_b" ? 3_000_000 : 2_000_000,
+      ),
+  });
+
+  assert.equal(result.sent.length, 1);
+  assert.equal(monthlyCalls.length, 3);
+  const data = sends[0].event.data as Extract<
+    NotificationEvent,
+    { type: "weekly_digest" }
+  >["data"];
+  // The week cohort is only one member, so no weekly rank; the month cohort
+  // covers the two members who were not active this week.
+  assert.equal(data.tokensRankWeek, undefined);
+  assert.deepEqual(data.tokensRankMonth, {
+    rank: 3,
+    participants: 3,
+    aheadPercent: 0,
+  });
+});
+
+test("a token write failure is reported and retried", async () => {
+  const { store, users } = makeStore([makeUser({ id: "usr_used" })]);
+  let failOnce = true;
+  const flaky = {
+    ...store,
+    async patchUser(id: string, patch: Partial<User>) {
+      if (failOnce && patch.weeklyEmails?.token) {
+        failOnce = false;
+        throw new Error("account store is read-only");
+      }
+      return store.patchUser(id, patch);
+    },
+  };
+  const sends: Send[] = [];
+  const first = await runWeeklyDigest({
+    store: flaky,
+    now: SUNDAY,
+    report: async () => report(12),
+    send: async (user, event) => {
+      sends.push({ user, event });
+      return { status: "sent", type: event.type, to: user.email };
+    },
+  });
+  assert.equal(first.sent.length, 0);
+  assert.equal(first.failed.length, 1);
+  assert.match(first.failed[0].error ?? "", /read-only/);
+  assert.equal(sends.length, 0);
+
+  const second = await runWeeklyDigest({
+    store: flaky,
+    now: SUNDAY + 60 * 1_000,
+    report: async () => report(12),
+    send: async (user, event) => {
+      sends.push({ user, event });
+      return { status: "sent", type: event.type, to: user.email };
+    },
+  });
+  assert.equal(second.sent.length, 1);
+  assert.equal(sends.length, 1);
+  assert.ok(users[0].weeklyEmails?.token);
 });
 
 test("links point at the member's own instance", () => {

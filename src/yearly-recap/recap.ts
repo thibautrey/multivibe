@@ -324,14 +324,20 @@ export async function runYearlyRecap(
     return { ...result, skipped: "not_configured" };
   }
 
+  const cohort: Array<{
+    user: User;
+    stats: YearlyRecapStats;
+  }> = [];
   const pending: Array<{
     user: User;
     stats: YearlyRecapStats;
   }> = [];
 
   for (const user of candidates) {
-    const state = stateFor(user);
-    if (state.lastYearSentFor === schedule.key) continue;
+    // Members already served on an earlier tick still belong to the cohort:
+    // otherwise a retry after a failed delivery would shrink every remaining
+    // recipient's ranking.
+    const alreadySent = stateFor(user).lastYearSentFor === schedule.key;
 
     let stats: YearlyRecapStats | undefined;
     try {
@@ -343,24 +349,30 @@ export async function runYearlyRecap(
         }),
       );
     } catch (error) {
-      result.failed.push({ userId: user.id, error: errorText(error) });
       options.logger?.warn(
         `yearly recap: usage report failed for ${user.id}: ${errorText(error)}`,
       );
+      // A member already served must not fail the whole run again.
+      if (!alreadySent) {
+        result.failed.push({ userId: user.id, error: errorText(error) });
+      }
       continue;
     }
     if (!stats) {
-      result.withoutUsage += 1;
+      if (!alreadySent) result.withoutUsage += 1;
       continue;
     }
-    pending.push({ user, stats });
+
+    const entry = { user, stats };
+    cohort.push(entry);
+    if (!alreadySent) pending.push(entry);
   }
 
   if (pending.length === 0) return result;
 
   // Only the recipient's own position and the cohort size reach the template.
   const ranks = tokenRanks(
-    pending.map(
+    cohort.map(
       (entry): DigestTokenEntry => ({
         userId: entry.user.id,
         tokensTotal: entry.stats.tokensTotal,
@@ -377,6 +389,7 @@ export async function runYearlyRecap(
       try {
         await options.store.patchUser(user.id, { weeklyEmails: state });
       } catch (error) {
+        result.failed.push({ userId: user.id, error: errorText(error) });
         options.logger?.warn(
           `yearly recap: could not store the unsubscribe token for ${user.id}: ${errorText(error)}`,
         );
