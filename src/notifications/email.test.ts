@@ -337,6 +337,24 @@ test("the weekly digest shows anonymous token ranks", () => {
     assert.ok(rendered.html.includes(value), `HTML should include ${value}`);
     assert.ok(rendered.text.includes(value), `text should include ${value}`);
   }
+
+  // An inconsistent rank is omitted rather than clamped into a false claim.
+  const inconsistent = renderNotification({
+    type: "weekly_digest",
+    data: {
+      periodLabel: "Nov 22 – Nov 29",
+      requests: 1,
+      successRate: 100,
+      activeDays: 1,
+      tokensInput: 0,
+      tokensOutput: 0,
+      tokensTotal: 0,
+      costUsd: 0,
+      avgLatencyMs: 0,
+      tokensRankWeek: { rank: 0, participants: 0, aheadPercent: 100 },
+    },
+  });
+  assert.ok(!inconsistent.text.includes("Rank this week"));
 });
 
 test("the yearly recap renders the year in review, its ranks and an unsubscribe footer", () => {
@@ -378,6 +396,8 @@ test("the yearly recap renders the year in review, its ranks and an unsubscribe 
     "90M in · 30M out",
     "96",
     "21 days",
+    "Average response",
+    "1.1 s",
     "Rank this year",
     "#3 of 12",
     "ahead of 82% of members",
@@ -423,6 +443,7 @@ test("the yearly recap renders the year in review, its ranks and an unsubscribe 
   assert.ok(!escaped.html.includes("<b>year</b>"));
   assert.ok(!escaped.html.includes("<script>alert(1)</script>"));
   assert.ok(!escaped.html.includes("javascript:"));
+  assert.ok(!escaped.text.includes("Rank this year"));
   assert.equal(escaped.headers, undefined);
 });
 

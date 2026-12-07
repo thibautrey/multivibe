@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { NotificationEvent, NotificationResult } from "../notifications/types.js";
+import { renderNotification } from "../notifications/templates.js";
 import type { User } from "../types.js";
 import {
   DIGEST_RANK_MIN_PARTICIPANTS,
   WEEKLY_DIGEST_CATCH_UP_MS,
   digestStatsFromAnalytics,
   isWeeklyDigestDue,
-  monthToDateWindow,
   runWeeklyDigest,
   tokenRanks,
   weeklyDigestLinks,
@@ -329,12 +329,12 @@ test("token ranks leave out small cohorts, exclude zero-token members and share 
   assert.deepEqual(ranks.get("usr_top"), {
     rank: 1,
     participants: 3,
-    aheadPercent: 100,
+    aheadPercent: 67,
   });
   assert.deepEqual(ranks.get("usr_tied"), {
     rank: 1,
     participants: 3,
-    aheadPercent: 100,
+    aheadPercent: 67,
   });
   assert.deepEqual(ranks.get("usr_low"), {
     rank: 3,
@@ -342,6 +342,16 @@ test("token ranks leave out small cohorts, exclude zero-token members and share 
     aheadPercent: 0,
   });
   assert.equal(ranks.has("usr_zero"), false);
+
+  // Everyone tied: a ranking where every member is first says nothing.
+  assert.equal(
+    tokenRanks([
+      { userId: "a", tokensTotal: 10 },
+      { userId: "b", tokensTotal: 10 },
+      { userId: "c", tokensTotal: 10 },
+    ]).size,
+    0,
+  );
 });
 
 test("the recap carries anonymous weekly and monthly token ranks", async () => {
@@ -368,10 +378,10 @@ test("the recap carries anonymous weekly and monthly token ranks", async () => {
   assert.equal(result.sent.length, 3);
   assert.equal(monthlyCalls.length, 3);
   // The monthly rank covers the calendar month up to the send instant.
-  const expected = monthToDateWindow(SUNDAY);
+  const monthStart = new Date(2026, 10, 1, 0, 0, 0, 0).getTime();
   for (const call of monthlyCalls) {
-    assert.equal(call.sinceMs, expected.sinceMs);
-    assert.equal(call.untilMs, expected.untilMs);
+    assert.equal(call.sinceMs, monthStart);
+    assert.equal(call.untilMs, SUNDAY);
   }
 
   const events = new Map(
@@ -386,7 +396,7 @@ test("the recap carries anonymous weekly and monthly token ranks", async () => {
   assert.deepEqual(events.get("usr_a")?.tokensRankWeek, {
     rank: 1,
     participants: 3,
-    aheadPercent: 100,
+    aheadPercent: 67,
   });
   assert.deepEqual(events.get("usr_a")?.tokensRankMonth, {
     rank: 3,
@@ -401,14 +411,18 @@ test("the recap carries anonymous weekly and monthly token ranks", async () => {
   assert.deepEqual(events.get("usr_c")?.tokensRankMonth, {
     rank: 1,
     participants: 3,
-    aheadPercent: 100,
+    aheadPercent: 67,
   });
 
   // A forwarded email can only ever show its recipient's own position.
   const payload = JSON.stringify([...events.values()]);
   assert.ok(!payload.includes("usr_"));
-  assert.ok(!payload.includes("3 000 000"));
-  assert.ok(!payload.includes("a@example.com"));
+  assert.ok(!payload.includes("@example.com"));
+  for (const send of sends) {
+    const text = renderNotification(send.event).text;
+    assert.ok(!text.includes("@example.com"));
+    assert.ok(!text.includes("usr_"));
+  }
 });
 
 test("a two-member instance gets no token rank at all", async () => {
@@ -417,7 +431,10 @@ test("a two-member instance gets no token rank at all", async () => {
       makeUser({ id: "usr_a" }),
       makeUser({ id: "usr_b" }),
     ],
-    monthlyReport: async () => reportWithTokens(1_000_000),
+    report: async ({ userId }) =>
+      reportWithTokens(userId === "usr_a" ? 2_000_000 : 1_000_000),
+    monthlyReport: async ({ userId }) =>
+      reportWithTokens(userId === "usr_a" ? 2_000_000 : 1_000_000),
   });
   assert.equal(sends.length, 2);
   for (const send of sends) {
@@ -427,7 +444,7 @@ test("a two-member instance gets no token rank at all", async () => {
   }
 });
 
-test("a failed monthly report omits only the monthly rank", async () => {
+test("a monthly report that fails for one member leaves the monthly rank out", async () => {
   const warnings: string[] = [];
   const { store, users } = makeStore([
     makeUser({ id: "usr_a" }),
@@ -440,8 +457,9 @@ test("a failed monthly report omits only the monthly rank", async () => {
     now: SUNDAY,
     report: async ({ userId }) =>
       reportWithTokens(userId === "usr_a" ? 3 : userId === "usr_b" ? 2 : 1),
-    monthlyReport: async () => {
-      throw new Error("month rollup unavailable");
+    monthlyReport: async ({ userId }) => {
+      if (userId === "usr_b") throw new Error("month rollup unavailable");
+      return reportWithTokens(userId === "usr_a" ? 3 : 1);
     },
     send: async (user, event) => {
       sends.push({ user, event });
@@ -453,12 +471,44 @@ test("a failed monthly report omits only the monthly rank", async () => {
   assert.equal(result.sent.length, 3);
   assert.equal(result.failed.length, 0);
   for (const send of sends) {
-    const data = send.event.data as Record<string, unknown>;
-    assert.ok("tokensRankWeek" in data);
-    assert.equal("tokensRankMonth" in data, false);
+    const data = send.event.data as Extract<
+      NotificationEvent,
+      { type: "weekly_digest" }
+    >["data"];
+    // Only two positive monthly totals remain, below the minimum cohort.
+    assert.equal(data.tokensRankMonth, undefined);
+    assert.ok(data.tokensRankWeek);
   }
+  assert.ok(warnings.some((message) => message.includes("usr_b")));
   assert.ok(warnings.some((message) => message.includes("monthly report failed")));
   assert.equal(users.length, 3);
+});
+
+test("every report runs before the first email is rendered", async () => {
+  const order: string[] = [];
+  await run({
+    users: [
+      makeUser({ id: "usr_a" }),
+      makeUser({ id: "usr_b" }),
+      makeUser({ id: "usr_c" }),
+    ],
+    report: async ({ userId }) => {
+      order.push(`week:${userId}`);
+      return reportWithTokens(userId === "usr_a" ? 3 : userId === "usr_b" ? 2 : 1);
+    },
+    monthlyReport: async ({ userId }) => {
+      order.push(`month:${userId}`);
+      return reportWithTokens(1_000_000);
+    },
+    send: async (user, event) => {
+      order.push(`send:${user.id}`);
+      return { status: "sent", type: event.type, to: user.email };
+    },
+  });
+
+  const firstSend = order.findIndex((entry) => entry.startsWith("send:"));
+  assert.equal(firstSend, 6);
+  assert.equal(order.filter((entry) => entry.startsWith("send:")).length, 3);
 });
 
 test("links point at the member's own instance", () => {

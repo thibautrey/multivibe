@@ -137,7 +137,8 @@ export type DigestTokenEntry = { userId: string; tokensTotal: number };
  * place another member's identity or totals in an email. Members without a
  * positive token count are excluded, because a member who only sent unpriced
  * requests has nothing to rank. Ties share the best rank, and a cohort smaller
- * than `DIGEST_RANK_MIN_PARTICIPANTS` yields no ranks at all.
+ * than `DIGEST_RANK_MIN_PARTICIPANTS` or with a single token value yields no
+ * ranks at all: a ranking where everyone is first says nothing.
  */
 export function tokenRanks(
   entries: readonly DigestTokenEntry[],
@@ -150,6 +151,9 @@ export function tokenRanks(
     .sort((a, b) => b.tokensTotal - a.tokensTotal);
   const ranks = new Map<string, TokenRankSummary>();
   if (ranked.length < DIGEST_RANK_MIN_PARTICIPANTS) return ranks;
+  if (ranked[0].tokensTotal === ranked[ranked.length - 1].tokensTotal) {
+    return ranks;
+  }
 
   const participants = ranked.length;
   let previous: number | undefined;
@@ -162,10 +166,9 @@ export function tokenRanks(
     ranks.set(entry.userId, {
       rank,
       participants,
-      aheadPercent:
-        participants > 1
-          ? Math.round(((participants - rank) / (participants - 1)) * 100)
-          : 100,
+      // Share of the cohort this member is ahead of: with 12 members and rank
+      // 1, the other 11 are behind, so 92% — never a misleading 100%.
+      aheadPercent: Math.round(((participants - rank) / participants) * 100),
     });
   });
   return ranks;
@@ -412,14 +415,19 @@ export async function runWeeklyDigest(
     return { ...result, skipped: "not_configured" };
   }
 
+  const cohort: Array<{
+    user: User;
+    stats: WeeklyDigestStats;
+  }> = [];
   const pending: Array<{
     user: User;
     stats: WeeklyDigestStats;
   }> = [];
 
   for (const user of candidates) {
-    const state = stateFor(user);
-    if (state.lastSentFor === schedule.key) continue;
+    // Members already served on an earlier tick still belong to the cohort:
+    // otherwise a retry would silently change every recipient's rank.
+    const alreadySent = stateFor(user).lastSentFor === schedule.key;
 
     let stats: WeeklyDigestStats | undefined;
     try {
@@ -431,18 +439,23 @@ export async function runWeeklyDigest(
         }),
       );
     } catch (error) {
-      result.failed.push({ userId: user.id, error: errorText(error) });
       options.logger?.warn(
         `weekly digest: usage report failed for ${user.id}: ${errorText(error)}`,
       );
+      // A member already served must not fail the whole run again.
+      if (!alreadySent) {
+        result.failed.push({ userId: user.id, error: errorText(error) });
+      }
       continue;
     }
     if (!stats) {
-      result.withoutUsage += 1;
+      if (!alreadySent) result.withoutUsage += 1;
       continue;
     }
 
-    pending.push({ user, stats });
+    const entry = { user, stats };
+    cohort.push(entry);
+    if (!alreadySent) pending.push(entry);
   }
 
   if (pending.length === 0) return result;
@@ -452,35 +465,39 @@ export async function runWeeklyDigest(
   // cohort size reach the template; another member's identity or totals never
   // leave the server.
   const weeklyRanks = tokenRanks(
-    pending.map((entry) => ({
+    cohort.map((entry) => ({
       userId: entry.user.id,
       tokensTotal: entry.stats.tokensTotal,
     })),
   );
   let monthlyRanks: Map<string, TokenRankSummary> | undefined;
   if (options.monthlyReport) {
+    // The monthly cohort is every recap candidate, not only this week's
+    // recipients, so a member active earlier in the month still counts. The
+    // window ends at the recap instant even when delivery is caught up later,
+    // which keeps the numbers consistent with the week they describe.
     const month = monthToDateWindow(schedule.untilMs);
     const monthlyTotals: DigestTokenEntry[] = [];
-    for (const entry of pending) {
+    for (const user of candidates) {
       try {
         const monthlyStats = digestStatsFromAnalytics(
           await options.monthlyReport({
-            userId: entry.user.id,
+            userId: user.id,
             sinceMs: month.sinceMs,
             untilMs: month.untilMs,
           }),
         );
         monthlyTotals.push({
-          userId: entry.user.id,
+          userId: user.id,
           tokensTotal: monthlyStats?.tokensTotal ?? 0,
         });
       } catch (error) {
         // The monthly rank is decorative: an unavailable extra report must
         // never withhold the weekly recap itself.
         options.logger?.warn(
-          `weekly digest: monthly report failed for ${entry.user.id}: ${errorText(error)}`,
+          `weekly digest: monthly report failed for ${user.id}: ${errorText(error)}`,
         );
-        monthlyTotals.push({ userId: entry.user.id, tokensTotal: 0 });
+        monthlyTotals.push({ userId: user.id, tokensTotal: 0 });
       }
     }
     monthlyRanks = tokenRanks(monthlyTotals);
