@@ -31,5 +31,10 @@
     "opencode",
     "multivibe",
     "notifications"
-  ]
+  ],
+  "peerDependenciesMeta": {
+    "@opencode/plugin": {
+      "optional": true
+    }
+  }
 }
