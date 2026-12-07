@@ -405,6 +405,48 @@ test("a disabled relay skips the run before any analytics query", async () => {
   assert.equal(sends.length, 0);
 });
 
+test("a token write failure is reported and retried", async () => {
+  const { store, users } = makeStore([makeUser({ id: "usr_used" })]);
+  let failOnce = true;
+  const flaky = {
+    ...store,
+    async patchUser(id: string, patch: Partial<User>) {
+      if (failOnce && patch.weeklyEmails?.token) {
+        failOnce = false;
+        throw new Error("account store is read-only");
+      }
+      return store.patchUser(id, patch);
+    },
+  };
+  const sends: Send[] = [];
+  const first = await runYearlyRecap({
+    store: flaky,
+    now: DEC24,
+    report: async () => report(),
+    send: async (user, event) => {
+      sends.push({ user, event });
+      return { status: "sent", type: event.type, to: user.email };
+    },
+  });
+  assert.equal(first.sent.length, 0);
+  assert.equal(first.failed.length, 1);
+  assert.match(first.failed[0].error ?? "", /read-only/);
+  assert.equal(sends.length, 0);
+
+  const second = await runYearlyRecap({
+    store: flaky,
+    now: DEC24 + 60 * 1_000,
+    report: async () => report(),
+    send: async (user, event) => {
+      sends.push({ user, event });
+      return { status: "sent", type: event.type, to: user.email };
+    },
+  });
+  assert.equal(second.sent.length, 1);
+  assert.equal(sends.length, 1);
+  assert.ok(users[0].weeklyEmails?.token);
+});
+
 test("a failed delivery keeps the member eligible for the next tick", async () => {
   const users = [makeUser({ id: "usr_used" })];
   const first = await run({
