@@ -175,6 +175,11 @@ import {
   runYearlyRecap,
   yearlyRecapSchedule,
 } from "./yearly-recap/recap.js";
+import {
+  createRecapScheduler,
+  createSerialQueue,
+  type RecapReadiness,
+} from "./recap-scheduler.js";
 import { ModuleManager } from "./module-manager.js";
 import { createBodyParserMiddleware } from "./middleware/decompression.js";
 import http from "node:http";
@@ -1530,195 +1535,114 @@ if (MULTIVIBE_ONBOARDING_EMAILS) {
 }
 
 /**
- * Weekly usage recap. Every quarter hour the scheduler checks whether this
- * week's Sunday 18:00 digest is due; a completed week is remembered in memory
- * and, per member, in `weeklyEmails.lastSentFor`, so repeated ticks and a
- * restart never send the same week twice. Members with no request in the
- * window are counted and left alone. Numbers come from the exact user-scoped
- * analytics report, not from the account counters, which cover a billing period.
+ * Usage recap scheduling. One quarter-hour tick delivers the Sunday 18:00
+ * weekly digest and the December 24 10:00 annual review, each only inside its
+ * own catch-up window. A completed period is remembered in memory and, per
+ * member, in `weeklyEmails.lastSentFor` / `lastYearSentFor`, so repeated ticks
+ * and a restart never send the same period twice. Members with no request in
+ * the window are counted and left alone. Numbers come from the exact
+ * user-scoped analytics report, not from the account counters, which cover a
+ * billing period. The two runs share one serial queue because they patch the
+ * same per-member recap state.
  */
-if (MULTIVIBE_WEEKLY_DIGEST) {
-  const loadWeeklyMailConfig = () =>
+if (MULTIVIBE_WEEKLY_DIGEST || MULTIVIBE_YEARLY_RECAP) {
+  const loadRecapMailConfig = () =>
     resolveMailConfig({
       credentialsPath: NOTIFICATION_CREDENTIALS_PATH,
       appUrl: PUBLIC_DASHBOARD_URL,
     });
-  const weeklyNotifications = createNotificationService({
+  const recapNotifications = createNotificationService({
     deliveryLog: notificationDeliveryLog,
-    loadConfig: loadWeeklyMailConfig,
+    loadConfig: loadRecapMailConfig,
   });
   const queryAnalytics = traceManager.queryAnalytics;
-  let weeklyRun: Promise<void> | undefined;
-  let completedPeriod: string | undefined;
-  let retryAt = 0;
-  const runWeekly = (): Promise<void> => {
-    if (weeklyRun) return weeklyRun;
-    const now = Date.now();
-    const schedule = weeklyDigestSchedule(now);
-    // Outside the Sunday-evening window nothing is due: never email a stale
-    // week when the feature is first enabled or the server restarts later.
-    if (!isWeeklyDigestDue(schedule, now)) {
-      return Promise.resolve();
-    }
-    if (now < retryAt || completedPeriod === schedule.key) {
-      return Promise.resolve();
-    }
-    if (!queryAnalytics) {
-      console.warn(
-        "Weekly digest: trace analytics is unavailable; skipping the recap",
-      );
-      completedPeriod = schedule.key;
-      return Promise.resolve();
-    }
+  const recapQueue = createSerialQueue();
+  const recapReadiness = (): RecapReadiness => {
+    if (!queryAnalytics) return "unavailable";
     const analytics = traceManager.getPersistenceStatus?.().analytics;
     if (analytics && (!analytics.ready || analytics.error)) {
       // Indexing catches up in the background; retry on a later tick.
-      return Promise.resolve();
+      return "defer";
     }
-    weeklyRun = runWeeklyDigest({
-      store,
-      now,
-      schedule,
-      appUrl: PUBLIC_DASHBOARD_URL,
-      report: ({ userId, sinceMs, untilMs }) =>
-        queryAnalytics("stats", { userId, sinceMs, untilMs }),
-      monthlyReport: ({ userId, sinceMs, untilMs }) =>
-        queryAnalytics("stats", { userId, sinceMs, untilMs }),
-      send: (user, event) =>
-        weeklyNotifications.notifyUserEvent(store, user.id, event),
-      mailReady: async () => {
-        const config = await loadWeeklyMailConfig();
-        return config.enabled && hasCompleteMailConfig(config);
-      },
-      logger: { warn: (message) => console.warn(message) },
-    })
-      .then((result) => {
-        if (result.failed.length) {
-          // Back off an hour before retrying the failed members.
-          retryAt = now + 60 * 60 * 1_000;
-        } else if (!result.skipped) {
-          completedPeriod = schedule.key;
-        }
-        if (result.sent.length || result.failed.length) {
-          console.log(
-            `Weekly digest: ${result.sent.length} sent, ${result.failed.length} failed`,
-          );
-        }
-      })
-      .catch((error: unknown) => {
-        retryAt = now + 60 * 60 * 1_000;
-        console.warn(
-          "Weekly digest failed",
-          error instanceof Error ? error.message : String(error),
-        );
-      })
-      .finally(() => {
-        weeklyRun = undefined;
-      });
-    return weeklyRun;
+    return "ready";
   };
-  const weeklyBootTimer = setTimeout(() => {
-    void runWeekly();
-  }, 60_000);
-  weeklyBootTimer.unref();
-  const weeklyTimer = setInterval(() => {
-    void runWeekly();
-  }, 15 * 60 * 1_000);
-  weeklyTimer.unref();
-}
+  const recapReport = (args: {
+    userId: string;
+    sinceMs: number;
+    untilMs: number;
+  }) => {
+    if (!queryAnalytics) throw new Error("trace analytics is unavailable");
+    return queryAnalytics("stats", args);
+  };
+  const recapMailReady = async () => {
+    const config = await loadRecapMailConfig();
+    return config.enabled && hasCompleteMailConfig(config);
+  };
 
-/**
- * Annual review. Every quarter hour the scheduler checks whether the December
- * 24 10:00 review is due; `weeklyEmails.lastYearSentFor` remembers the year per
- * member, so repeated ticks and a restart never send the same review twice.
- * The preference and unsubscribe token are the ones used by the weekly recap.
- */
-if (MULTIVIBE_YEARLY_RECAP) {
-  const loadYearlyMailConfig = () =>
-    resolveMailConfig({
-      credentialsPath: NOTIFICATION_CREDENTIALS_PATH,
-      appUrl: PUBLIC_DASHBOARD_URL,
-    });
-  const yearlyNotifications = createNotificationService({
-    deliveryLog: notificationDeliveryLog,
-    loadConfig: loadYearlyMailConfig,
-  });
-  const queryAnalytics = traceManager.queryAnalytics;
-  let yearlyRun: Promise<void> | undefined;
-  let completedYear: string | undefined;
-  let retryAt = 0;
-  const runYearly = (): Promise<void> => {
-    if (yearlyRun) return yearlyRun;
-    const now = Date.now();
-    const schedule = yearlyRecapSchedule(now);
-    // Outside the December 24 catch-up window nothing is due, so enabling the
-    // feature or restarting later in the year never emails a stale review.
-    if (!isYearlyRecapDue(schedule, now)) {
-      return Promise.resolve();
-    }
-    if (now < retryAt || completedYear === schedule.key) {
-      return Promise.resolve();
-    }
-    if (!queryAnalytics) {
-      console.warn(
-        "Yearly recap: trace analytics is unavailable; skipping the review",
-      );
-      completedYear = schedule.key;
-      return Promise.resolve();
-    }
-    const analytics = traceManager.getPersistenceStatus?.().analytics;
-    if (analytics && (!analytics.ready || analytics.error)) {
-      // Indexing catches up in the background; retry on a later tick.
-      return Promise.resolve();
-    }
-    yearlyRun = runYearlyRecap({
-      store,
-      now,
-      schedule,
-      appUrl: PUBLIC_DASHBOARD_URL,
-      report: ({ userId, sinceMs, untilMs }) =>
-        queryAnalytics("stats", { userId, sinceMs, untilMs }),
-      send: (user, event) =>
-        yearlyNotifications.notifyUserEvent(store, user.id, event),
-      mailReady: async () => {
-        const config = await loadYearlyMailConfig();
-        return config.enabled && hasCompleteMailConfig(config);
-      },
-      logger: { warn: (message) => console.warn(message) },
-    })
-      .then((result) => {
-        if (result.failed.length) {
-          // Back off an hour before retrying the failed members.
-          retryAt = now + 60 * 60 * 1_000;
-        } else if (!result.skipped) {
-          completedYear = schedule.key;
-        }
-        if (result.sent.length || result.failed.length) {
-          console.log(
-            `Yearly recap: ${result.sent.length} sent, ${result.failed.length} failed`,
-          );
-        }
-      })
-      .catch((error: unknown) => {
-        retryAt = now + 60 * 60 * 1_000;
-        console.warn(
-          "Yearly recap failed",
-          error instanceof Error ? error.message : String(error),
-        );
-      })
-      .finally(() => {
-        yearlyRun = undefined;
-      });
-    return yearlyRun;
-  };
-  const yearlyBootTimer = setTimeout(() => {
-    void runYearly();
-  }, 60_000);
-  yearlyBootTimer.unref();
-  const yearlyTimer = setInterval(() => {
-    void runYearly();
-  }, 15 * 60 * 1_000);
-  yearlyTimer.unref();
+  if (MULTIVIBE_WEEKLY_DIGEST) {
+    createRecapScheduler({
+      label: "Weekly digest",
+      schedule: weeklyDigestSchedule,
+      isDue: isWeeklyDigestDue,
+      key: (schedule) => schedule.key,
+      ready: recapReadiness,
+      run: (schedule, at) =>
+        recapQueue(async () => {
+          const result = await runWeeklyDigest({
+            store,
+            now: at,
+            schedule,
+            appUrl: PUBLIC_DASHBOARD_URL,
+            report: recapReport,
+            monthlyReport: recapReport,
+            send: (user, event) =>
+              recapNotifications.notifyUserEvent(store, user.id, event),
+            mailReady: recapMailReady,
+            logger: { warn: (message) => console.warn(message) },
+          });
+          return {
+            sent: result.sent.length,
+            failed: result.failed.length,
+            ...(result.skipped === "not_configured"
+              ? { skipped: "not_configured" as const }
+              : {}),
+          };
+        }),
+      logger: console,
+    }).start();
+  }
+
+  if (MULTIVIBE_YEARLY_RECAP) {
+    createRecapScheduler({
+      label: "Yearly recap",
+      schedule: yearlyRecapSchedule,
+      isDue: isYearlyRecapDue,
+      key: (schedule) => schedule.key,
+      ready: recapReadiness,
+      run: (schedule, at) =>
+        recapQueue(async () => {
+          const result = await runYearlyRecap({
+            store,
+            now: at,
+            schedule,
+            appUrl: PUBLIC_DASHBOARD_URL,
+            report: recapReport,
+            send: (user, event) =>
+              recapNotifications.notifyUserEvent(store, user.id, event),
+            mailReady: recapMailReady,
+            logger: { warn: (message) => console.warn(message) },
+          });
+          return {
+            sent: result.sent.length,
+            failed: result.failed.length,
+            ...(result.skipped === "not_configured"
+              ? { skipped: "not_configured" as const }
+              : {}),
+          };
+        }),
+      logger: console,
+    }).start();
+  }
 }
 
 function unsubscribeHeaders(res: express.Response): void {

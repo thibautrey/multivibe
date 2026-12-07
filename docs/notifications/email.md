@@ -136,8 +136,8 @@ English subject, an HTML alternative and a plain-text alternative.
 | `onboarding_create_api_key` | `{ ctaUrl?, unsubscribeUrl? }` | `Create your first MultiVibe API key` |
 | `onboarding_first_request` | `{ ctaUrl?, unsubscribeUrl? }` | `Make your first request through MultiVibe` |
 | `onboarding_explore_features` | `{ ctaUrl?, unsubscribeUrl? }` | `Get more out of MultiVibe` |
-| `weekly_digest` | `{ periodLabel, requests, successRate, activeDays, tokensInput, tokensOutput, tokensTotal, costUsd, avgLatencyMs, topModel?, busiestDay?, tokensRankWeek?, tokensRankMonth?, ctaUrl?, unsubscribeUrl? }` | `Your MultiVibe week in numbers` |
-| `yearly_recap` | `{ year, periodLabel, requests, successRate, activeDays, tokensInput, tokensOutput, tokensTotal, costUsd, avgLatencyMs, topModel?, modelsUsed?, busiestMonth?, favoriteWeekday?, longestStreakDays?, tokensRank?, ctaUrl?, unsubscribeUrl? }` | `Your MultiVibe year in review` |
+| `weekly_digest` | `{ periodLabel, requests, successRate, activeDays, tokensInput, tokensOutput, tokensTotal, costUsd, avgLatencyMs, topModel?, topModelRequests?, busiestDay?, busiestDayRequests?, tokensRankWeek?, tokensRankMonth?, ctaUrl?, unsubscribeUrl? }` | `Your MultiVibe week in numbers` |
+| `yearly_recap` | `{ year, periodLabel, requests, successRate, activeDays, tokensInput, tokensOutput, tokensTotal, costUsd, avgLatencyMs, topModel?, topModelRequests?, modelsUsed?, busiestMonth?, busiestMonthRequests?, favoriteWeekday?, favoriteWeekdayRequests?, longestStreakDays?, tokensRank?, ctaUrl?, unsubscribeUrl? }` | `Your MultiVibe year in review` |
 | `member_invite` | `{ inviteUrl, expiresAt?, instanceName? }` | `You're invited to MultiVibe` |
 
 Amounts are rendered in USD with `Intl.NumberFormat("en-US", { style:
@@ -232,16 +232,20 @@ reset and exclude another member's traffic by construction.
 
 The recap also shows where the member stands by total tokens generated, both for
 the week and for the calendar month to date. The run queries the weekly report
-for every recipient first, then the month-to-date report, and ranks the cohort
-once; only the recipient's own position, the cohort size and the share of
-members behind them reach the template.
+for every recap candidate first, then the month-to-date report, and ranks each
+cohort once; only the recipient's own position, the cohort size and the share
+of members behind them reach the template.
 
+- The week cohort is the members who generated tokens during the week; the month
+  cohort is every member who generated tokens since the first of the month.
 - Ranks are anonymous by construction: no other member's name, email, amount or
   identifier is available to the template, so a forwarded email exposes nothing.
 - Members without tokens in the window are excluded, and a cohort smaller than
   three carries no rank at all, so a two-member instance never turns "1 of 2"
-  into a statement about the only other person.
-- Ties share the best rank.
+  into a statement about the only other person. A cohort where every member has
+  the same token count carries no rank either.
+- Ties share the best rank, and the percentage counts the members actually
+  behind the recipient: rank 1 of 12 reads "ahead of 92% of members".
 - The monthly rank is optional: when its extra report is unavailable the recap
   still goes out with the weekly rank only, and the failure is logged.
 
@@ -255,9 +259,9 @@ before the first send so the footer link works immediately.
 
 Delivery is opt-out and separate from product tips. Every recap links to
 `GET /unsubscribe/weekly?token=…`, which only renders a confirmation page; the
-`POST` behind its button, or the **Send me a weekly usage recap on Sunday
-evening** preference on the account's **Notifications** page, sets
-`weeklyEmails.optedOutAt` and stops the recap. The message also
+`POST` behind its button, or the **Send me weekly and yearly usage recaps**
+preference on the account's **Notifications** page, sets
+`weeklyEmails.optedOutAt` and stops both recaps. The message also
 carries a `List-Unsubscribe` header so the mail client can offer its own
 unsubscribe control. Transactional account emails are unaffected.
 

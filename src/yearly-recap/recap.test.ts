@@ -139,7 +139,7 @@ test("the yearly report becomes the recap numbers", () => {
   const stats = yearlyRecapStatsFromAnalytics({
     stats: {
       totals: {
-        requests: 52,
+        requests: 55,
         errors: 2,
         tokensInput: 800_000,
         tokensOutput: 200_000,
@@ -154,6 +154,9 @@ test("the yearly report becomes the recap numbers", () => {
       timeseries: [
         at(0, 5, 10), // Monday
         at(0, 6, 5), // Tuesday, consecutive with Monday
+        at(0, 31, 1), // Saturday
+        at(1, 1, 1), // Sunday
+        at(1, 2, 1), // Monday: the streak crosses the month boundary
         at(2, 10, 30), // Tuesday, busiest month
         at(3, 1, 7), // Wednesday
       ],
@@ -161,9 +164,9 @@ test("the yearly report becomes the recap numbers", () => {
   });
 
   assert.ok(stats);
-  assert.equal(stats.requests, 52);
-  assert.equal(stats.successRate, 96.2);
-  assert.equal(stats.activeDays, 4);
+  assert.equal(stats.requests, 55);
+  assert.equal(stats.successRate, 96.4);
+  assert.equal(stats.activeDays, 7);
   assert.equal(stats.tokensTotal, 1_000_000);
   assert.equal(stats.costUsd, 9.88);
   assert.equal(stats.avgLatencyMs, 1234);
@@ -174,7 +177,7 @@ test("the yearly report becomes the recap numbers", () => {
   assert.equal(stats.busiestMonthRequests, 30);
   assert.equal(stats.favoriteWeekday, "Tuesday");
   assert.equal(stats.favoriteWeekdayRequests, 35);
-  assert.equal(stats.longestStreakDays, 2);
+  assert.equal(stats.longestStreakDays, 3);
 });
 
 test("a report without a request produces no review", () => {
@@ -225,6 +228,26 @@ test("only active members with usage this year receive the review", async () => 
   const state = users.find((entry) => entry.id === "usr_used")?.weeklyEmails;
   assert.equal(state?.lastYearSentFor, "2026");
   assert.ok(state?.token && state.token.length >= 20);
+});
+
+test("an existing weekly token is reused for the annual review", async () => {
+  const token = "existing-weekly-token-value-12345";
+  const { sends, users } = await run({
+    users: [
+      makeUser({
+        id: "usr_used",
+        weeklyEmails: { token, lastSentFor: new Date(DEC24).toISOString() },
+      }),
+    ],
+  });
+  assert.equal(sends.length, 1);
+  const data = sends[0].event.data as Extract<
+    NotificationEvent,
+    { type: "yearly_recap" }
+  >["data"];
+  assert.ok(data.unsubscribeUrl?.includes(encodeURIComponent(token)));
+  assert.equal(users[0].weeklyEmails?.token, token);
+  assert.equal(users[0].weeklyEmails?.lastYearSentFor, "2026");
 });
 
 test("the same year is never sent twice, and the next year is sent again", async () => {
@@ -283,7 +306,7 @@ test("ranks are anonymous and only appear for a cohort of three or more", async 
   assert.deepEqual(events.get("usr_a")?.tokensRank, {
     rank: 1,
     participants: 3,
-    aheadPercent: 100,
+    aheadPercent: 67,
   });
   assert.deepEqual(events.get("usr_c")?.tokensRank, {
     rank: 3,
@@ -296,6 +319,8 @@ test("ranks are anonymous and only appear for a cohort of three or more", async 
 
   const small = await run({
     users: [makeUser({ id: "usr_a" }), makeUser({ id: "usr_b" })],
+    report: async ({ userId }) =>
+      report(userId === "usr_a" ? 2_000_000 : 1_000_000),
   });
   for (const send of small.sends) {
     assert.equal(

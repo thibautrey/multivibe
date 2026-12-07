@@ -166,11 +166,17 @@ function rankTile(
   label: string,
 ): MetricTile | undefined {
   if (!rank) return undefined;
-  const participants = Math.max(1, Math.round(Number(rank.participants) || 0));
-  const position = Math.min(
-    participants,
-    Math.max(1, Math.round(Number(rank.rank) || 0)),
-  );
+  const participants = Math.round(Number(rank.participants));
+  const position = Math.round(Number(rank.rank));
+  if (
+    !Number.isFinite(participants) ||
+    participants < 1 ||
+    !Number.isFinite(position) ||
+    position < 1 ||
+    position > participants
+  ) {
+    return undefined;
+  }
   const ahead = Math.max(
     0,
     Math.min(100, Math.round(Number(rank.aheadPercent) || 0)),
@@ -411,7 +417,7 @@ const TEMPLATES: {
   },
   yearly_recap: (data, context) => {
     const year =
-      Math.round(Number(data.year)) || new Date().getUTCFullYear();
+      Math.round(Number(data.year)) || new Date().getFullYear();
     const requests = Math.max(
       0,
       Math.round(Number.isFinite(data.requests) ? data.requests : 0),
@@ -438,6 +444,7 @@ const TEMPLATES: {
       },
       { label: "Estimated cost", value: formatUsd(data.costUsd) },
       { label: "Active days", value: formatCount(activeDays) },
+      { label: "Average response", value: formatLatency(data.avgLatencyMs) },
     ];
     if (streak > 0) {
       metrics.push({
@@ -507,7 +514,7 @@ const TEMPLATES: {
       subject: "Your MultiVibe year in review",
       preheader: `${formatCount(requests)} requests, ${formatCompact(tokensTotal)} tokens and ${activeDays} active days in ${year}.`,
       heading: `Your ${year} on MultiVibe`,
-      intro: `${greeting(context.recipientName)} here is your ${year} on MultiVibe: ${formatCount(requests)} ${requests === 1 ? "request" : "requests"}, ${formatCompact(tokensTotal)} tokens across ${formatCount(activeDays)} ${activeDays === 1 ? "day" : "days"}${streak > 0 ? `, with a ${formatCount(streak)}-day streak` : ""}, and a ${formatPercent(successRate)} success rate.`,
+      intro: `${greeting(context.recipientName)} here is your ${year} on MultiVibe: ${formatCount(requests)} ${requests === 1 ? "request" : "requests"}, ${formatCompact(tokensTotal)} tokens across ${formatCount(activeDays)} ${activeDays === 1 ? "day" : "days"}, a ${formatPercent(successRate)} success rate${streak > 0 ? `, and a ${formatCount(streak)}-day streak` : ""}.`,
       details,
       metrics,
       ctaLabel: "Open Activity",

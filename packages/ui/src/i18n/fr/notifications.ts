@@ -108,6 +108,8 @@ export default {
   "Onboarding · API key": "Démarrage · clé API",
   "Onboarding · first request": "Démarrage · première requête",
   "Onboarding · features": "Démarrage · fonctionnalités",
+  "Weekly recap": "Récapitulatif hebdomadaire",
+  "Year in review": "Bilan de l'année",
   "Member invitation": "Invitation de membre",
   "Notifications are disabled.": "Les notifications sont désactivées.",
   "Configuration is incomplete.": "La configuration est incomplète.",

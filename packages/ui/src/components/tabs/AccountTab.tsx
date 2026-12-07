@@ -227,8 +227,8 @@ export function AccountTab({
   const saveWeeklyRecap = (enabled: boolean) =>
     saveEmailPreference(
       { weeklyRecap: enabled },
-      t("Weekly recaps are on."),
-      t("Weekly recaps are off."),
+      t("Usage recaps are on."),
+      t("Usage recaps are off."),
       enabled,
     );
 
@@ -485,7 +485,7 @@ export function AccountTab({
                 disabled={tipsBusy || readOnly}
                 onChange={(event) => void saveWeeklyRecap(event.target.checked)}
               />
-              <span>{t("Send me a weekly usage recap on Sunday evening")}</span>
+              <span>{t("Send me weekly and yearly usage recaps")}</span>
             </label>
             <p className="field-help">
               {t("Requests, tokens and spend for the last seven days, every Sunday at 18:00, plus a year in review on December 24.")}

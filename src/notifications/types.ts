@@ -1,13 +1,6 @@
 import type { AccountStore } from "../store.js";
 
 /**
- * Payloads for every account email MultiVibe can send.
- *
- * The map is the extension point: add a key here, then add its renderer in
- * `templates.ts`. The switch on `event.type` is exhaustive, so the compiler
- * rejects a new event type until it has a template.
- */
-/**
  * Anonymous token ranking shown in a usage recap.
  *
  * A recap only ever carries the recipient's own position and the size of the
@@ -23,6 +16,13 @@ export type TokenRankSummary = {
   aheadPercent: number;
 };
 
+/**
+ * Payloads for every account email MultiVibe can send.
+ *
+ * The map is the extension point: add a key here, then add its renderer in
+ * `templates.ts`. The switch on `event.type` is exhaustive, so the compiler
+ * rejects a new event type until it has a template.
+ */
 export type NotificationPayloads = {
   /**
    * Remaining credit (period allowance plus prepaid wallet) fell to the
