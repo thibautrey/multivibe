@@ -136,8 +136,13 @@ test("router serves each accounting shape and rejects missing keys", async (t) =
     "/v1/key",
     "/v1/credits",
     "/v1/usage",
+    "/v1/usage/me",
     "/v1/subscription",
     "/backend-api/wham/usage",
+    "/backend-api/codex/usage",
+    "/api/codex/usage",
+    "/wham/usage",
+    "/codex/usage",
     "/api/oauth/usage",
     "/user/balance",
     "/key/info",
@@ -167,4 +172,62 @@ test("router serves each accounting shape and rejects missing keys", async (t) =
   const wellKnown = await fetch(`${base}/.well-known/llm-provider.json`);
   assert.equal(wellKnown.status, 200);
   assert.equal(((await wellKnown.json()) as any).name, "MultiVibe");
+});
+
+test("Codex usage aliases agree and the spend report keeps the upstream contract", async (t) => {
+  const daily = {
+    ...user("usr_daily"),
+    quota: { period: "day" as const, creditUsd: 2 },
+  };
+  const store = fakeStore(
+    [account("mine", "usr_member")],
+    [storedKey("member", "member-key", "usr_member"), storedKey("daily", "daily-key", "usr_daily")],
+    [user("usr_member"), daily],
+  );
+  const app = express();
+  app.use(createQuotaSurfaceRouter({ store, now: () => NOW }));
+  const server = app.listen(0);
+  await once(server, "listening");
+  t.after(() => server.close());
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const read = (path: string, key = "member-key") =>
+    fetch(`${base}${path}`, { headers: { authorization: `Bearer ${key}` } });
+
+  // Every alias answers 200 with one identical document: Codex refuses to
+  // follow a redirect, so none of these may bounce to another path.
+  const bodies = await Promise.all(
+    [
+      "/backend-api/wham/usage",
+      "/backend-api/codex/usage",
+      "/api/codex/usage",
+      "/wham/usage",
+      "/codex/usage",
+    ].map(async (path) => {
+      const response = await read(path);
+      assert.equal(response.status, 200, path);
+      assert.equal(response.headers.get("cache-control"), "no-store", path);
+      return response.text();
+    }),
+  );
+  assert.equal(new Set(bodies).size, 1);
+
+  const spend = await read("/v1/usage/me");
+  assert.equal(spend.status, 200);
+  const report = (await spend.json()) as any;
+  // Codex deserializes exactly one "month" period and rejects anything else.
+  assert.deepEqual(Object.keys(report).sort(), ["reached", "usage_periods"]);
+  assert.equal(report.reached, false);
+  assert.equal(report.usage_periods.length, 1);
+  const [period] = report.usage_periods;
+  assert.equal(period.period, "month");
+  assert.equal(period.period_start, Math.floor(Date.UTC(2026, 11, 1) / 1000));
+  assert.equal(period.period_end, Math.floor(Date.UTC(2027, 0, 1) / 1000));
+  // Amounts must be decimal strings with two to nine fraction digits.
+  assert.deepEqual(period.current_usage_amount, { amount: "2.000000", unit: "usd" });
+  assert.deepEqual(period.effective_usage_limit, { amount: "20.000000", unit: "usd" });
+
+  const notMonthly = await read("/v1/usage/me", "daily-key");
+  assert.equal(notMonthly.status, 404);
+  assert.equal(notMonthly.headers.get("cache-control"), "no-store");
+  assert.equal(((await notMonthly.json()) as any).error.code, "usage_unavailable");
 });
