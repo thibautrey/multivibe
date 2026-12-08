@@ -103,7 +103,10 @@ dashboard emails a single-use link that expires after one hour. An administrator
 can trigger the same email from **Users → Manage → Send password reset**, and
 the generated link is shown for manual sharing when mail delivery is not
 configured. Accepting a recovery link replaces the password, signs the member
-in, and closes their other sessions.
+in, and closes their other sessions. Registered passkeys stay on the account.
+Self-service links use `MULTIVIBE_PUBLIC_URL`: without it, a request is accepted
+but no email is sent, because a loopback or request-derived link would not be
+usable by the member.
 
 The legacy `ADMIN_TOKEN` browser form is a first-run fallback. Once an active
 admin account has a password or a passkey it is retired automatically, so the

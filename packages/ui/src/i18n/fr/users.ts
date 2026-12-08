@@ -56,6 +56,7 @@ const catalog: Record<string, string> = {
   "Password reset link generated. Email delivery is not configured, so copy the link below.": "Lien de réinitialisation généré. L’envoi d’e-mails n’est pas configuré ; copiez le lien ci-dessous.",
   "Send password reset": "Envoyer la réinitialisation",
   "Password reset link": "Lien de réinitialisation",
+  "This account is suspended. Reactivate it before sending a password reset.": "Ce compte est suspendu. Réactivez-le avant d’envoyer une réinitialisation de mot de passe.",
   "Users": "Utilisateurs",
   "Each user signs in with their own account and only sees their own providers, keys, activity and quota.": "Chaque utilisateur se connecte avec son propre compte et ne voit que ses fournisseurs, ses clés, son activité et son quota.",
   "Copied": "Copié",

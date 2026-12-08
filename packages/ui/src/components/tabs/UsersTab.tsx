@@ -229,6 +229,7 @@ function errorMessage(error: unknown): string {
       not_found: t("That user no longer exists."),
       admin_account_exists: t("An administrator account already exists."),
       session_already_linked: t("This session is already linked to a user account."),
+      user_suspended: t("This account is suspended. Reactivate it before sending a password reset."),
     };
     return map[String((error as any).code ?? error.message)] ?? error.message;
   }
@@ -407,6 +408,7 @@ export function UsersTab({ api, readOnly = false, onSession, onViewAnalytics }: 
   const [inviteLink, setInviteLink] = useState("");
   const [passwordResetLink, setPasswordResetLink] = useState("");
   const [copied, setCopied] = useState(false);
+  const [resetCopied, setResetCopied] = useState(false);
   const addUserButtonRef = useRef<HTMLButtonElement | null>(null);
   const createEmailRef = useRef<HTMLInputElement | null>(null);
 
@@ -494,6 +496,7 @@ export function UsersTab({ api, readOnly = false, onSession, onViewAnalytics }: 
     setInviteLink("");
     setPasswordResetLink("");
     setCopied(false);
+    setResetCopied(false);
   }, [selectedId]);
 
   const run = async (action: () => Promise<void>) => {
@@ -748,7 +751,8 @@ export function UsersTab({ api, readOnly = false, onSession, onViewAnalytics }: 
     if (!window.confirm(tr("Send a password reset email to {email}?", { email: selected.email }))) return;
     void run(async () => {
       const result = await api(`users/${selected.id}/password-reset`, { method: "POST" });
-      setPasswordResetLink(inviteUrl(result?.passwordResetPath));
+      setPasswordResetLink(result?.passwordResetUrl || inviteUrl(result?.passwordResetPath));
+      setResetCopied(false);
       const delivery = result?.passwordResetEmail?.status;
       setNotice(
         delivery === "sent"
@@ -777,6 +781,13 @@ export function UsersTab({ api, readOnly = false, onSession, onViewAnalytics }: 
     await copyTextToClipboard(value);
     setCopied(true);
     window.setTimeout(() => setCopied(false), 1500);
+  };
+
+  const copyPasswordReset = async (value: string) => {
+    if (!value) return;
+    await copyTextToClipboard(value);
+    setResetCopied(true);
+    window.setTimeout(() => setResetCopied(false), 1500);
   };
 
   const openInvitation = (id: string) => {
@@ -1086,8 +1097,8 @@ export function UsersTab({ api, readOnly = false, onSession, onViewAnalytics }: 
                 aria-label={tr("Password reset link")}
                 onFocus={(event) => event.currentTarget.select()}
               />
-              <button className="btn secondary" type="button" onClick={() => void copyInvite(passwordResetLink)}>
-                {copied ? tr("Copied") : tr("Copy")}
+              <button className="btn secondary" type="button" onClick={() => void copyPasswordReset(passwordResetLink)}>
+                {resetCopied ? tr("Copied") : tr("Copy")}
               </button>
             </div>
           )}

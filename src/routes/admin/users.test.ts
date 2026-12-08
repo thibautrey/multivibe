@@ -643,6 +643,10 @@ test("an admin sends a single-use recovery link for a member", async () => {
       );
       assert.equal(reset.status, 200);
       assert.match(reset.body.passwordResetPath, /^\/\?reset=/);
+      assert.equal(
+        reset.body.passwordResetUrl,
+        `https://dash.example.test${reset.body.passwordResetPath}`,
+      );
       assert.equal(reset.body.passwordResetEmail.status, "sent");
       assert.equal(events.length, 1);
       assert.equal(events[0].type, "password_reset");
@@ -696,6 +700,36 @@ test("a password or email change retires a pending recovery link", async () => {
         body: JSON.stringify({ email: "moved@example.com" }),
       });
       assert.equal((await store.findUser(id))?.passwordReset, null);
+    },
+    { notifyUser, publicBaseUrl: "https://dash.example.test" },
+  );
+});
+
+test("a recovery link for a suspended member is refused before any email", async () => {
+  let calls = 0;
+  const notifyUser: AdminUserNotifier = async () => {
+    calls += 1;
+    return { status: "sent", type: "password_reset", to: "member@example.com" };
+  };
+  await withUsersServer(
+    async (baseUrl, store) => {
+      const created = await json(
+        await fetch(`${baseUrl}/admin/users`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ email: "member@example.com", password: "secret12" }),
+        }),
+      );
+      const id = created.body.user.id as string;
+      await store.patchUser(id, { status: "suspended" });
+
+      const reset = await json(
+        await fetch(`${baseUrl}/admin/users/${id}/password-reset`, { method: "POST" }),
+      );
+      assert.equal(reset.status, 409);
+      assert.equal(reset.body.error, "user_suspended");
+      assert.equal(calls, 0);
+      assert.equal((await store.findUser(id))?.passwordReset, undefined);
     },
     { notifyUser, publicBaseUrl: "https://dash.example.test" },
   );

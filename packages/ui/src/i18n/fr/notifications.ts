@@ -111,6 +111,7 @@ export default {
   "Weekly recap": "Récapitulatif hebdomadaire",
   "Year in review": "Bilan de l'année",
   "Member invitation": "Invitation de membre",
+  "Password reset": "Réinitialisation de mot de passe",
   "Notifications are disabled.": "Les notifications sont désactivées.",
   "Configuration is incomplete.": "La configuration est incomplète.",
   "No valid address.": "Aucune adresse valide.",

@@ -451,11 +451,23 @@ export function createAdminUsersRouter({
   router.post("/:id/password-reset", async (req, res) => {
     const user = await store.findUser(req.params.id);
     if (!user) return res.status(404).json({ error: "not_found" });
+    // A suspended account cannot accept the link, so mailing one would only
+    // look like it worked.
+    if (user.status !== "active") {
+      return res.status(409).json({ error: "user_suspended" });
+    }
     const reset = await issuePasswordReset(store, user);
     if (!reset) return res.status(404).json({ error: "not_found" });
     const passwordResetEmail = await sendPasswordReset(req, user, reset);
+    const path = passwordResetPath(reset.token);
     res.json({
-      passwordResetPath: passwordResetPath(reset.token),
+      passwordResetPath: path,
+      // Absolute when the dashboard has a public URL, so a copied link works
+      // even when the administrator is browsing on localhost. Without one the
+      // dashboard resolves the path against its own origin.
+      ...(publicBaseUrl
+        ? { passwordResetUrl: `${dashboardOrigin(req, publicBaseUrl)}${path}` }
+        : {}),
       passwordResetToken: reset.token,
       passwordResetEmail,
     });

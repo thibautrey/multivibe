@@ -54,6 +54,15 @@ const json = async (response: Response) => ({
   body: (await response.json()) as any,
 });
 
+async function waitFor(check: () => boolean | Promise<boolean>, timeoutMs = 2_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await check()) return;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error("condition was not met before the timeout");
+}
+
 async function member(store: AccountStore, overrides: Partial<User> = {}): Promise<User> {
   const now = Date.now();
   const user: User = {
@@ -73,6 +82,19 @@ async function member(store: AccountStore, overrides: Partial<User> = {}): Promi
   await store.addUser(user);
   return user;
 }
+
+test("an unknown or expired reset token cannot open the reset page", async () => {
+  await withResetServer(
+    async (baseUrl) => {
+      const response = await json(
+        await fetch(`${baseUrl}/admin/auth/password-reset?token=nope`),
+      );
+      assert.equal(response.status, 404);
+      assert.equal(response.body.error, "reset_invalid");
+    },
+    { publicBaseUrl: "https://dash.example.test" },
+  );
+});
 
 test("a request for an unknown address succeeds without revealing or sending", async () => {
   let calls = 0;
@@ -117,7 +139,8 @@ test("a member requests a link, then sets a password and is signed in", async ()
       );
       assert.equal(requested.status, 200);
       assert.deepEqual(requested.body, { ok: true });
-      assert.equal(events.length, 1);
+      await waitFor(async () => Boolean((await store.findUser("usr_member"))?.passwordReset?.tokenHash));
+      await waitFor(() => events.length === 1);
       const event = events[0];
       assert.equal(event.type, "password_reset");
       if (event.type !== "password_reset") return;
@@ -245,8 +268,34 @@ test("a failing mailbox never fails the public request", async () => {
       );
       assert.equal(requested.status, 200);
       assert.deepEqual(requested.body, { ok: true });
-      assert.ok((await store.findUser("usr_member"))?.passwordReset?.tokenHash);
+      await waitFor(async () => Boolean((await store.findUser("usr_member"))?.passwordReset?.tokenHash));
     },
     { notifyUser, publicBaseUrl: "https://dash.example.test" },
+  );
+});
+
+test("without a configured public origin the request stays generic and sends nothing", async () => {
+  let calls = 0;
+  const notifyUser: PasswordResetNotifier = async () => {
+    calls += 1;
+    return { status: "sent", type: "password_reset", to: "member@example.com" };
+  };
+  await withResetServer(
+    async (baseUrl, store) => {
+      await member(store);
+      const requested = await json(
+        await fetch(`${baseUrl}/admin/auth/password-reset/request`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ email: "member@example.com" }),
+        }),
+      );
+      assert.equal(requested.status, 200);
+      assert.deepEqual(requested.body, { ok: true });
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      assert.equal(calls, 0);
+      assert.equal((await store.findUser("usr_member"))?.passwordReset, undefined);
+    },
+    { notifyUser },
   );
 });

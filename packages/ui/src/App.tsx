@@ -319,6 +319,7 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
   const [resetPassword, setResetPassword] = useState("");
   const [resetConfirm, setResetConfirm] = useState("");
   const [resetBusy, setResetBusy] = useState(false);
+  const [resetInvalid, setResetInvalid] = useState(false);
   const [resetRequestOpen, setResetRequestOpen] = useState(false);
   const [resetRequestEmail, setResetRequestEmail] = useState("");
   const [resetRequestBusy, setResetRequestBusy] = useState(false);
@@ -1183,13 +1184,16 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
 
   useEffect(() => {
     if (!resetToken) return;
+    setResetInvalid(false);
     void (async () => {
       try {
         const info = await api(`auth/password-reset?token=${encodeURIComponent(resetToken)}`);
         setResetEmail(String(info?.email ?? ""));
       } catch (err: any) {
+        const invalid = err instanceof ApiError && (err.status === 404 || err.status === 410);
+        if (invalid) setResetInvalid(true);
         setError(
-          err instanceof ApiError && (err.status === 404 || err.status === 410)
+          invalid
             ? t("This password reset link is invalid or expired.")
             : err?.message ?? String(err),
         );
@@ -1222,8 +1226,10 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
       setAuthenticated(true);
       accepted = true;
     } catch (err: any) {
+      const invalid = err instanceof ApiError && (err.status === 404 || err.status === 410);
+      if (invalid) setResetInvalid(true);
       setError(
-        err instanceof ApiError && (err.status === 404 || err.status === 410)
+        invalid
           ? t("This password reset link is invalid or expired.")
           : err instanceof ApiError && err.status === 403
             ? t("This account is suspended.")
@@ -1246,6 +1252,7 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
     setResetToken("");
     setResetPassword("");
     setResetConfirm("");
+    setResetInvalid(false);
     setError("");
     const url = new URL(window.location.href);
     url.searchParams.delete("reset");
@@ -1788,7 +1795,27 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
     );
   }
 
-  if (resetToken) {
+  if (resetToken && capabilities.localAuthentication) {
+    if (resetInvalid) {
+      return (
+        <div className="auth-page">
+          <LanguageSwitcher className="auth-language" />
+          <div className="auth-shell panel" role="alert">
+            <div className="auth-wordmark" aria-hidden="true" />
+            <div>
+              <h1 className="sr-only">MultiVibe</h1>
+              <span className="eyebrow">{t("Reset your password")}</span>
+              <p className="error auth-error">
+                {error || t("This password reset link is invalid or expired.")}
+              </p>
+            </div>
+            <button className="btn" type="button" onClick={cancelReset}>
+              {t("Back to sign in")}
+            </button>
+          </div>
+        </div>
+      );
+    }
     return (
       <div className="auth-page">
         <LanguageSwitcher className="auth-language" />

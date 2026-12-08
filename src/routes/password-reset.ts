@@ -22,19 +22,11 @@ export type PasswordResetNotifier = (
 
 type CreatePasswordResetRouterOptions = {
   store: AccountStore;
-  /** Public dashboard origin for email links; defaults to the request origin. */
+  /** Public dashboard origin for email links. Required for public requests. */
   publicBaseUrl?: string;
   notifyUser?: PasswordResetNotifier;
   startSession?: (req: express.Request, res: express.Response, user: User) => void;
 };
-
-function dashboardOrigin(req: express.Request, publicBaseUrl?: string): string {
-  const configured = publicBaseUrl?.replace(/\/+$/, "");
-  if (configured) return configured;
-  const forwarded = req.header("x-forwarded-proto")?.split(",")[0]?.trim();
-  const protocol = forwarded === "https" || forwarded === "http" ? forwarded : req.protocol;
-  return `${protocol}://${req.get("host") ?? "localhost"}`;
-}
 
 /**
  * Unauthenticated password recovery, mounted before the dashboard guard.
@@ -43,6 +35,11 @@ function dashboardOrigin(req: express.Request, publicBaseUrl?: string): string {
  * suspended address receives no email, and the response never reveals which
  * case it was. A recovery link is single-use, short-lived, and acceptance
  * replaces the password and closes the member's other sessions.
+ *
+ * Links are built only from the configured public origin. The request host is
+ * attacker-controlled on an unauthenticated route, and the bundled edge strips
+ * it before forwarding, so falling back to it would either leak a token to an
+ * attacker origin or mail an unreachable loopback URL.
  */
 export function createPasswordResetRouter({
   store,
@@ -51,16 +48,19 @@ export function createPasswordResetRouter({
   startSession,
 }: CreatePasswordResetRouterOptions) {
   const router = express.Router();
+  const origin = publicBaseUrl?.replace(/\/+$/, "") ?? "";
+  // Serialized per account so two concurrent submissions cannot race two
+  // tokens, where the second would invalidate the link already emailed.
+  const pendingIssuances = new Set<string>();
 
   const sendReset = async (
-    req: express.Request,
     user: User,
     reset: IssuedPasswordReset,
   ): Promise<NotificationResult> => {
     const event: NotificationEvent = {
       type: "password_reset",
       data: {
-        resetUrl: `${dashboardOrigin(req, publicBaseUrl)}${passwordResetPath(reset.token)}`,
+        resetUrl: `${origin}${passwordResetPath(reset.token)}`,
         expiresAt: reset.expiresAt,
       },
     };
@@ -84,17 +84,24 @@ export function createPasswordResetRouter({
   router.post("/request", createAuthRateLimiter({ limit: 10 }), async (req, res) => {
     res.setHeader("cache-control", "no-store");
     const email = normalizeEmail(req.body?.email);
-    if (isValidEmail(email)) {
+    if (origin && isValidEmail(email)) {
       const user = await store.findUserByEmail(email);
       // Suspended accounts are left out: an administrator paused the account
       // deliberately, and a recovery email must not suggest otherwise. A
       // recently issued link is reused instead of mailing the member again.
-      if (user && user.status === "active" && !recentlyIssuedPasswordReset(user)) {
-        const reset = await issuePasswordReset(store, user);
-        if (reset) {
-          // Delivery is best effort, exactly like the other account emails.
-          void sendReset(req, user, reset).catch(() => undefined);
-        }
+      if (
+        user &&
+        user.status === "active" &&
+        !recentlyIssuedPasswordReset(user) &&
+        !pendingIssuances.has(user.id)
+      ) {
+        pendingIssuances.add(user.id);
+        // Issue after responding: the unknown-address path must not be
+        // measurably faster than the known-active one.
+        void issuePasswordReset(store, user)
+          .then((reset) => (reset ? sendReset(user, reset) : undefined))
+          .catch(() => undefined)
+          .finally(() => pendingIssuances.delete(user.id));
       }
     }
     res.json({ ok: true });
