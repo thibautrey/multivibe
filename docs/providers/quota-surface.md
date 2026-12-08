@@ -35,6 +35,8 @@ Responses are `Cache-Control: no-store`. An unknown or missing key returns
 | OpenRouter key | `GET /v1/key` | `limit`, `limit_remaining`, `usage`; consumed by the same plugin's `openrouter-key-v1` format. |
 | OpenRouter credits | `GET /v1/credits` | `total_credits` and `total_usage`. |
 | Codex WHAM | `GET /backend-api/wham/usage` | Public listener only. The TLS backend relay keeps its pass-through behavior. |
+| Codex WHAM aliases | `GET /backend-api/codex/usage`, `/api/codex/usage`, `/wham/usage`, `/codex/usage` | Same body as the WHAM route, answered directly because Codex rejects redirects. |
+| Codex provider spend | `GET /v1/usage/me` | Monthly spend document read by a Codex `usage_url`. `404 usage_unavailable` for an allowance that is not monthly. |
 | Anthropic OAuth | `GET /api/oauth/usage` | `five_hour`, `seven_day` and model-specific slots when a window exists. |
 | DeepSeek balance | `GET /user/balance` | Period allowance as granted balance, wallet and provider credit as topped-up. |
 | LiteLLM key | `GET /key/info` | Spend, budget and reset time. |
@@ -181,6 +183,30 @@ x-multivibe-quota-weekly-remaining-percent: 64.00
 x-multivibe-quota-monthly-remaining-percent: 39.00
 ```
 
+Codex parses its own family from the same responses. It mirrors the WHAM body
+window for window, so the GET and the headers cannot disagree:
+
+```
+x-codex-primary-used-percent: 18
+x-codex-primary-window-minutes: 300
+x-codex-primary-reset-at: 1796749200
+x-codex-secondary-used-percent: 36
+x-codex-secondary-window-minutes: 10080
+x-codex-secondary-reset-at: 1797001200
+x-codex-credits-has-credits: true
+x-codex-credits-unlimited: false
+x-codex-credits-balance: 24.80
+```
+
+A window MultiVibe does not know is omitted rather than reported as zero. The
+three credits headers are always written together, because Codex ignores a
+partial credits block. Upstream `x-codex-*` headers are removed before the
+MultiVibe values are inserted: a shared upstream account answers with its own
+quota family, and relaying it would describe another account's limits.
+
+See [codex-quota-compatibility.md](codex-quota-compatibility.md) for the pinned
+upstream contract.
+
 OpenAI `x-ratelimit-*` headers are intentionally absent: MultiVibe does not
 impose a per-key request budget, so publishing those fields would describe a
 limit that is not enforced.
@@ -235,7 +261,7 @@ Alternatively, configure the OpenRouter format with
 ```sh
 node --import tsx --test src/quota-surface.test.ts src/quota-surface-routes.test.ts
 CARGO_TARGET_DIR=/tmp/multivibe-quota-cargo cargo test -p multivibe-v1-edge quota_surface --lib
-CARGO_TARGET_DIR=/tmp/multivibe-quota-cargo cargo test -p multivibe-v1-edge quota_headers --lib
+CARGO_TARGET_DIR=/tmp/multivibe-quota-cargo cargo test -p multivibe-v1-edge headers --lib
 ```
 
 The router test starts a real Express listener on an ephemeral port. It probes
