@@ -725,10 +725,13 @@ function codexWindowSet(surface: QuotaSurface): {
 
 /** USD the member can still spend: provider balances plus the prepaid wallet. */
 function codexCreditBalanceUsd(surface: QuotaSurface): number {
-  return money(
-    surface.balances
-      .filter((entry) => entry.unit.toUpperCase() === "USD")
-      .reduce((total, entry) => total + entry.remaining, 0),
+  return Math.max(
+    0,
+    money(
+      surface.balances
+        .filter((entry) => entry.unit.toUpperCase() === "USD")
+        .reduce((total, entry) => total + entry.remaining, 0),
+    ),
   );
 }
 
@@ -838,16 +841,16 @@ function codexMonthlySpend(surface: QuotaSurface): {
   return { usedUsd: surface.quota.credit?.usedUsd ?? spend?.amount ?? 0 };
 }
 
-/** Whether the monthly spend cap, rather than a suspension or a token window, blocks. */
+/** Whether the monthly spend cap, rather than a suspension or a rolling window, is spent. */
 function codexSpendCapReached(surface: QuotaSurface): boolean {
   const capReached = (credit: QuotaMoneyAllowance | undefined): boolean =>
     credit?.limitUsd !== undefined &&
     (credit.coveredUsd ?? credit.usedUsd) >= credit.limitUsd;
-  return (
-    surface.quota.reasons.includes("credit") ||
-    surface.windows.some(
-      (window) => window.period === "month" && capReached(window.credit),
-    )
+  // Only month-scoped windows count. `quota.reasons` is not month-scoped: a
+  // spent 5-hour or daily window also reports "credit", and marking the monthly
+  // report as reached then would contradict the cap it just printed.
+  return surface.windows.some(
+    (window) => window.period === "month" && capReached(window.credit),
   );
 }
 
@@ -867,7 +870,7 @@ export function renderCodexQuotaHeaders(surface: QuotaSurface): Record<string, s
     ["secondary", secondary],
   ] as const) {
     if (!window) continue;
-    headers[`x-codex-${name}-used-percent`] = String(round(window.usedPercent, 2));
+    headers[`x-codex-${name}-used-percent`] = round(window.usedPercent, 2).toFixed(2);
     headers[`x-codex-${name}-window-minutes`] = String(
       Math.max(0, Math.round(window.windowSeconds / 60)),
     );
