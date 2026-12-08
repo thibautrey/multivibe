@@ -648,6 +648,16 @@ export type PaymentsSettings = {
   };
 };
 
+/**
+ * Single-use password recovery token. Only the hash is stored, so a leaked
+ * `accounts.json` cannot be replayed against the reset endpoint.
+ */
+export type UserPasswordReset = {
+  tokenHash: string;
+  createdAt: number;
+  expiresAt: number;
+};
+
 export type UserInvite = {
   tokenHash: string;
   createdAt: number;
@@ -776,6 +786,8 @@ export type User = {
   updatedAt: number;
   lastLoginAt?: number;
   invite?: UserInvite | null;
+  /** Pending self-service or administrator-triggered password recovery. */
+  passwordReset?: UserPasswordReset | null;
 };
 
 export type PublicUser = {

@@ -615,3 +615,106 @@ test("a member created with a password receives no invitation email", async () =
     { notifyUser, publicBaseUrl: "https://dash.example.test" },
   );
 });
+
+test("an admin sends a single-use recovery link for a member", async () => {
+  const events: NotificationEvent[] = [];
+  const notifyUser: AdminUserNotifier = async (_store, userId, event) => {
+    assert.equal(userId, createdId);
+    events.push(event);
+    return { status: "sent", type: event.type, to: "member@example.com" };
+  };
+  let createdId = "";
+
+  await withUsersServer(
+    async (baseUrl, store) => {
+      const created = await json(
+        await fetch(`${baseUrl}/admin/users`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ email: "member@example.com", password: "secret12" }),
+        }),
+      );
+      createdId = created.body.user.id as string;
+
+      const reset = await json(
+        await fetch(`${baseUrl}/admin/users/${createdId}/password-reset`, {
+          method: "POST",
+        }),
+      );
+      assert.equal(reset.status, 200);
+      assert.match(reset.body.passwordResetPath, /^\/\?reset=/);
+      assert.equal(reset.body.passwordResetEmail.status, "sent");
+      assert.equal(events.length, 1);
+      assert.equal(events[0].type, "password_reset");
+      const event = events[0];
+      if (event.type !== "password_reset") return;
+      assert.equal(event.data.resetUrl.startsWith("https://dash.example.test/?reset="), true);
+
+      // The raw token is returned for manual sharing but only its hash is stored.
+      const stored = await store.findUser(createdId);
+      assert.ok(stored?.passwordReset?.tokenHash);
+      assert.notEqual(stored?.passwordReset?.tokenHash, reset.body.passwordResetToken);
+      assert.equal(reset.body.passwordResetPath.includes(reset.body.passwordResetToken), true);
+    },
+    { notifyUser, publicBaseUrl: "https://dash.example.test" },
+  );
+});
+
+test("a password or email change retires a pending recovery link", async () => {
+  const notifyUser: AdminUserNotifier = async (_store, _userId, event) => ({
+    status: "sent",
+    type: event.type,
+    to: "member@example.com",
+  });
+  await withUsersServer(
+    async (baseUrl, store) => {
+      const created = await json(
+        await fetch(`${baseUrl}/admin/users`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ email: "member@example.com", password: "secret12" }),
+        }),
+      );
+      const id = created.body.user.id as string;
+
+      await fetch(`${baseUrl}/admin/users/${id}/password-reset`, { method: "POST" });
+      assert.ok((await store.findUser(id))?.passwordReset?.tokenHash);
+
+      await fetch(`${baseUrl}/admin/users/${id}`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ password: "another-secret" }),
+      });
+      assert.equal((await store.findUser(id))?.passwordReset, null);
+
+      await fetch(`${baseUrl}/admin/users/${id}/password-reset`, { method: "POST" });
+      assert.ok((await store.findUser(id))?.passwordReset?.tokenHash);
+
+      await fetch(`${baseUrl}/admin/users/${id}`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ email: "moved@example.com" }),
+      });
+      assert.equal((await store.findUser(id))?.passwordReset, null);
+    },
+    { notifyUser, publicBaseUrl: "https://dash.example.test" },
+  );
+});
+
+test("a recovery link for a missing member is not found and sends nothing", async () => {
+  let calls = 0;
+  const notifyUser: AdminUserNotifier = async () => {
+    calls += 1;
+    return { status: "sent", type: "password_reset", to: "member@example.com" };
+  };
+  await withUsersServer(
+    async (baseUrl) => {
+      const reset = await json(
+        await fetch(`${baseUrl}/admin/users/usr_missing/password-reset`, { method: "POST" }),
+      );
+      assert.equal(reset.status, 404);
+      assert.equal(calls, 0);
+    },
+    { notifyUser, publicBaseUrl: "https://dash.example.test" },
+  );
+});

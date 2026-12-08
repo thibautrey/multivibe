@@ -162,6 +162,18 @@ export type NotificationPayloads = {
     /** Display name of the inviting instance, when known. */
     instanceName?: string;
   };
+  /**
+   * A member asked to recover their password, or an administrator triggered the
+   * recovery from the Users tab. The link is single-use and short-lived.
+   */
+  password_reset: {
+    /** Absolute reset link containing the one-time token. */
+    resetUrl: string;
+    /** Epoch ms when the reset link stops working. */
+    expiresAt?: number;
+    /** Display name of the instance, when known. */
+    instanceName?: string;
+  };
 };
 
 export type NotificationEventType = keyof NotificationPayloads;

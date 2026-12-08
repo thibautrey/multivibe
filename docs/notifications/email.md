@@ -139,6 +139,7 @@ English subject, an HTML alternative and a plain-text alternative.
 | `weekly_digest` | `{ periodLabel, requests, successRate, activeDays, tokensInput, tokensOutput, tokensTotal, costUsd, avgLatencyMs, topModel?, topModelRequests?, busiestDay?, busiestDayRequests?, tokensRankWeek?, tokensRankMonth?, ctaUrl?, unsubscribeUrl? }` | `Your MultiVibe week in numbers` |
 | `yearly_recap` | `{ year, periodLabel, requests, successRate, activeDays, tokensInput, tokensOutput, tokensTotal, costUsd, avgLatencyMs, topModel?, topModelRequests?, modelsUsed?, busiestMonth?, busiestMonthRequests?, favoriteWeekday?, favoriteWeekdayRequests?, longestStreakDays?, tokensRank?, ctaUrl?, unsubscribeUrl? }` | `Your MultiVibe year in review` |
 | `member_invite` | `{ inviteUrl, expiresAt?, instanceName? }` | `You're invited to MultiVibe` |
+| `password_reset` | `{ resetUrl, expiresAt?, instanceName? }` | `Reset your MultiVibe password` |
 
 Amounts are rendered in USD with `Intl.NumberFormat("en-US", { style:
 "currency", currency: "USD" })`. `ctaUrl` is optional; only absolute `http:` or
@@ -156,6 +157,13 @@ when it leaves the remaining credit at or below the member's threshold.
 or presses **Invite** for an existing member. The account is created either way,
 the response still carries the single-use link for manual sharing, and a failed
 or disabled mailbox never turns the admin action into an error.
+
+`password_reset` is sent when a member uses **Forgot password?** on the sign-in
+form or when an administrator presses **Send password reset** in the Users tab.
+The link is single-use and expires after one hour; accepting it replaces the
+password and invalidates the member's other sessions. A request for an unknown
+or suspended account sends nothing and still answers successfully, so the public
+endpoint cannot be used to enumerate accounts.
 
 ### Onboarding journey
 

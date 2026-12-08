@@ -539,6 +539,40 @@ export function hashInviteToken(token: string): string {
   return crypto.createHash("sha256").update(token).digest("hex");
 }
 
+/**
+ * Recovery links are deliberately shorter-lived than invitations: an inbox can
+ * keep an invite for a week, but a password reset is usually acted on at once.
+ */
+export const PASSWORD_RESET_TTL_MS = 60 * 60 * 1000;
+
+/**
+ * Minimum delay between two self-service emails for the same account. It keeps
+ * an unauthenticated form from being used to flood a member's inbox; an admin
+ * action deliberately bypasses it.
+ */
+export const PASSWORD_RESET_RESEND_COOLDOWN_MS = 60 * 1000;
+
+export function newPasswordReset(): {
+  token: string;
+  tokenHash: string;
+  expiresAt: number;
+} {
+  const token = crypto.randomBytes(32).toString("base64url");
+  return {
+    token,
+    tokenHash: hashPasswordResetToken(token),
+    expiresAt: Date.now() + PASSWORD_RESET_TTL_MS,
+  };
+}
+
+export function hashPasswordResetToken(token: string): string {
+  return crypto.createHash("sha256").update(token).digest("hex");
+}
+
+export function passwordResetPath(token: string): string {
+  return `/?reset=${encodeURIComponent(token)}`;
+}
+
 function sessionMac(payload: string, secret: string): string {
   return crypto
     .createHmac("sha256", secret)

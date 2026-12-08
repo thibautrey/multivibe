@@ -314,6 +314,15 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
   const [inviteName, setInviteName] = useState("");
   const [invitePassword, setInvitePassword] = useState("");
   const [inviteBusy, setInviteBusy] = useState(false);
+  const [resetToken, setResetToken] = useState(() => new URLSearchParams(window.location.search).get("reset") ?? "");
+  const [resetEmail, setResetEmail] = useState("");
+  const [resetPassword, setResetPassword] = useState("");
+  const [resetConfirm, setResetConfirm] = useState("");
+  const [resetBusy, setResetBusy] = useState(false);
+  const [resetRequestOpen, setResetRequestOpen] = useState(false);
+  const [resetRequestEmail, setResetRequestEmail] = useState("");
+  const [resetRequestBusy, setResetRequestBusy] = useState(false);
+  const [resetRequestNotice, setResetRequestNotice] = useState("");
   const [sessionRole, setSessionRole] = useState<"admin" | "member" | null>(null);
   const [sessionUser, setSessionUser] = useState<DashboardUser | null>(null);
   const sessionRoleRef = useRef<"admin" | "member" | null>(null);
@@ -1173,6 +1182,101 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
   };
 
   useEffect(() => {
+    if (!resetToken) return;
+    void (async () => {
+      try {
+        const info = await api(`auth/password-reset?token=${encodeURIComponent(resetToken)}`);
+        setResetEmail(String(info?.email ?? ""));
+      } catch (err: any) {
+        setError(
+          err instanceof ApiError && (err.status === 404 || err.status === 410)
+            ? t("This password reset link is invalid or expired.")
+            : err?.message ?? String(err),
+        );
+      }
+    })();
+  }, [resetToken]);
+
+  const acceptReset = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError("");
+    if (resetPassword !== resetConfirm) {
+      setError(t("The passwords do not match."));
+      return;
+    }
+    setResetBusy(true);
+    let accepted = false;
+    try {
+      const session = await api("auth/password-reset/accept", {
+        method: "POST",
+        body: JSON.stringify({ token: resetToken, password: resetPassword }),
+      });
+      await applyAuthSession(session as DashboardSession);
+      setResetToken("");
+      setResetPassword("");
+      setResetConfirm("");
+      const url = new URL(window.location.href);
+      url.searchParams.delete("reset");
+      window.history.replaceState({}, "", url.toString());
+      setLocationSearch(url.search);
+      setAuthenticated(true);
+      accepted = true;
+    } catch (err: any) {
+      setError(
+        err instanceof ApiError && (err.status === 404 || err.status === 410)
+          ? t("This password reset link is invalid or expired.")
+          : err instanceof ApiError && err.status === 403
+            ? t("This account is suspended.")
+            : err instanceof ApiError && err.status === 400
+              ? t("Use at least 8 characters for the password.")
+              : err?.message ?? String(err),
+      );
+    } finally {
+      setResetBusy(false);
+    }
+    if (!accepted) return;
+    try {
+      await Promise.all([loadBase(), loadTraceStats(traceRangeRef.current)]);
+    } catch (err) {
+      handleError(err);
+    }
+  };
+
+  const cancelReset = () => {
+    setResetToken("");
+    setResetPassword("");
+    setResetConfirm("");
+    setError("");
+    const url = new URL(window.location.href);
+    url.searchParams.delete("reset");
+    window.history.replaceState({}, "", url.toString());
+    setLocationSearch(url.search);
+  };
+
+  const requestPasswordReset = async () => {
+    setResetRequestBusy(true);
+    setError("");
+    setResetRequestNotice("");
+    try {
+      await api("auth/password-reset/request", {
+        method: "POST",
+        body: JSON.stringify({ email: resetRequestEmail.trim() }),
+      });
+      // The server never reveals whether the address exists, and neither does
+      // this confirmation.
+      setResetRequestNotice(t("If an account exists for that address, a reset email has been sent."));
+    } catch (err: any) {
+      setError(
+        err instanceof ApiError && err.status === 429
+          ? t("Too many attempts. Try again later.")
+          : err?.message ?? String(err),
+      );
+    } finally {
+      setResetRequestBusy(false);
+    }
+  };
+
+  useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const code = params.get("code");
     const state = params.get("state");
@@ -1684,6 +1788,65 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
     );
   }
 
+  if (resetToken) {
+    return (
+      <div className="auth-page">
+        <LanguageSwitcher className="auth-language" />
+        <form className="auth-shell panel" onSubmit={acceptReset}>
+          <div className="auth-wordmark" aria-hidden="true" />
+          <div>
+            <h1 className="sr-only">MultiVibe</h1>
+            <span className="eyebrow">{t("Reset your password")}</span>
+            <p className="muted">
+              {resetEmail
+                ? t("Choose a new password for {email}.", { email: resetEmail })
+                : t("Choose a new password for your account.")}
+            </p>
+          </div>
+          <label className="control-field">
+            <span className="control-label">{t("New password")}</span>
+            <input
+              autoFocus
+              type="password"
+              required
+              minLength={8}
+              value={resetPassword}
+              onChange={(e) => setResetPassword(e.target.value)}
+              placeholder={t("At least 8 characters")}
+              autoComplete="new-password"
+            />
+          </label>
+          <label className="control-field">
+            <span className="control-label">{t("Confirm password")}</span>
+            <input
+              type="password"
+              required
+              minLength={8}
+              value={resetConfirm}
+              onChange={(e) => setResetConfirm(e.target.value)}
+              placeholder={t("At least 8 characters")}
+              autoComplete="new-password"
+            />
+          </label>
+          {resetConfirm && resetPassword !== resetConfirm && (
+            <p className="muted">{t("The passwords do not match.")}</p>
+          )}
+          {error && <div className="error auth-error">{error}</div>}
+          <button
+            className="btn"
+            type="submit"
+            disabled={resetBusy || resetPassword.length < 8 || resetPassword !== resetConfirm}
+          >
+            {resetBusy ? t("Saving...") : t("Set new password")}
+          </button>
+          <button className="btn ghost" type="button" onClick={cancelReset}>
+            {t("Cancel")}
+          </button>
+        </form>
+      </div>
+    );
+  }
+
   if (!authenticated && !capabilities.localAuthentication) {
     return <div className="auth-page"><LanguageSwitcher className="auth-language" /><div className="auth-shell panel" role="alert"><p>{t("Your session is unavailable.")}</p><button className="btn" onClick={() => adapter.onAuthenticationRequired?.()}>{t("Sign in")}</button></div></div>;
   }
@@ -1751,6 +1914,53 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
                   autoComplete="current-password"
                 />
               </label>
+              <div className="inline" style={{ justifyContent: "flex-end" }}>
+                <button
+                  className="btn text"
+                  type="button"
+                  onClick={() => {
+                    setResetRequestOpen((open) => !open);
+                    setResetRequestNotice("");
+                    setError("");
+                    if (!resetRequestEmail.trim()) setResetRequestEmail(loginEmail);
+                  }}
+                >
+                  {t("Forgot password?")}
+                </button>
+              </div>
+              {resetRequestOpen && (
+                <div className="auth-reset-request">
+                  <p className="muted">
+                    {t("Enter your email address and we will send a reset link if the account exists.")}
+                  </p>
+                  <label className="control-field">
+                    <span className="control-label">{t("Email")}</span>
+                    <input
+                      type="email"
+                      value={resetRequestEmail}
+                      onChange={(e) => setResetRequestEmail(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key !== "Enter") return;
+                        e.preventDefault();
+                        if (resetRequestEmail.trim()) void requestPasswordReset();
+                      }}
+                      placeholder={t("you@example.com")}
+                      autoComplete="email"
+                    />
+                  </label>
+                  {resetRequestNotice && (
+                    <div className="notice" role="status">{resetRequestNotice}</div>
+                  )}
+                  <button
+                    className="btn secondary"
+                    type="button"
+                    disabled={resetRequestBusy || !resetRequestEmail.trim()}
+                    onClick={() => void requestPasswordReset()}
+                  >
+                    {resetRequestBusy ? t("Sending...") : t("Send reset link")}
+                  </button>
+                </div>
+              )}
             </>
           ) : (
             <label className="control-field">

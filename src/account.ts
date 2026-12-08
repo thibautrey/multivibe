@@ -91,6 +91,8 @@ export async function updateOwnAccount(
         return { ok: false, status: 409, error: "email_taken" };
       }
       patch.email = email;
+      // A pending recovery link was mailed to the address being replaced.
+      patch.passwordReset = null;
     }
   }
 
