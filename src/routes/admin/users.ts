@@ -8,6 +8,7 @@ import { getAuth, requireAdmin } from "../../auth-context.js";
 import { adminTokenLoginState, hasUsableAdminAccount } from "../../admin-token-login.js";
 import { notifyUserEvent } from "../../notifications/service.js";
 import type { NotificationEvent, NotificationResult } from "../../notifications/types.js";
+import { issuePasswordReset, type IssuedPasswordReset } from "../../password-reset.js";
 import {
   hashPassword,
   isValidEmail,
@@ -15,6 +16,7 @@ import {
   newInvite,
   normalizeEmail,
   normalizePlan,
+  passwordResetPath,
   publicUser,
 } from "../../users.js";
 
@@ -162,6 +164,29 @@ export function createAdminUsersRouter({
     }
   };
 
+  /**
+   * Administrator-triggered recovery email. The link is returned as well so an
+   * instance without mail delivery can still hand the member a working URL.
+   */
+  const sendPasswordReset = async (
+    req: express.Request,
+    user: User,
+    reset: IssuedPasswordReset,
+  ): Promise<NotificationResult> => {
+    const event: NotificationEvent = {
+      type: "password_reset",
+      data: {
+        resetUrl: `${dashboardOrigin(req, publicBaseUrl)}${passwordResetPath(reset.token)}`,
+        expiresAt: reset.expiresAt,
+      },
+    };
+    try {
+      return await notifyUser(store, user.id, event);
+    } catch {
+      return { status: "failed", type: "password_reset", error: "notification_failed" };
+    }
+  };
+
   const activeAdmins = () =>
     store
       .getCachedUsers()
@@ -297,6 +322,8 @@ export function createAdminUsersRouter({
         return res.status(409).json({ error: "email_in_use" });
       }
       patch.email = email;
+      // A pending recovery link was mailed to the previous address.
+      if (email !== before.email) patch.passwordReset = null;
     }
     if ("name" in body) {
       const name = cleanName(body.name);
@@ -339,6 +366,7 @@ export function createAdminUsersRouter({
         }
         patch.password = await hashPassword(password);
         patch.invite = null;
+        patch.passwordReset = null;
       }
     }
     if ("quota" in body) {
@@ -403,6 +431,8 @@ export function createAdminUsersRouter({
         createdAt: Date.now(),
         expiresAt: invite.expiresAt,
       },
+      // The fresh invitation supersedes any recovery link already sent.
+      passwordReset: null,
     });
     const inviteEmail = await sendInvite(req, updated ?? user, invite);
     res.json({
@@ -410,6 +440,24 @@ export function createAdminUsersRouter({
       invitePath: invitePath(invite.token),
       inviteToken: invite.token,
       inviteEmail,
+    });
+  });
+
+  /**
+   * Send a short-lived recovery link. Unlike an invitation it never activates
+   * an account, and accepting it replaces the password and closes every open
+   * session for that member.
+   */
+  router.post("/:id/password-reset", async (req, res) => {
+    const user = await store.findUser(req.params.id);
+    if (!user) return res.status(404).json({ error: "not_found" });
+    const reset = await issuePasswordReset(store, user);
+    if (!reset) return res.status(404).json({ error: "not_found" });
+    const passwordResetEmail = await sendPasswordReset(req, user, reset);
+    res.json({
+      passwordResetPath: passwordResetPath(reset.token),
+      passwordResetToken: reset.token,
+      passwordResetEmail,
     });
   });
 

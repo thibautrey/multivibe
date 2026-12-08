@@ -3603,6 +3603,19 @@ body:has(> .modal-backdrop) {
   font-weight: 600;
 }
 
+.auth-reset-request {
+  display: grid;
+  gap: 12px;
+  padding: 14px;
+  border: 1px solid var(--border, rgba(127, 127, 127, 0.3));
+  border-radius: 12px;
+  background: var(--surface-muted);
+}
+
+.auth-reset-request .notice {
+  font-size: 12px;
+}
+
 
 .auth-wordmark {
   width: min(290px, 100%);

@@ -59,6 +59,7 @@ import { MultivibeTeamSyncService } from "./team-sync.js";
 import { AccountStoreManagedEnrollmentInstaller, ManagedTeamEnrollmentService } from "./managed-team-enrollment.js";
 import { createAdminRouter } from "./routes/admin/index.js";
 import { createAdminUsersRouter } from "./routes/admin/users.js";
+import { createPasswordResetRouter } from "./routes/password-reset.js";
 import { createAdminSubscriptionPlansRouter } from "./routes/admin/subscription-plans.js";
 import { createAdminModelBillingRouter } from "./routes/admin/model-billing.js";
 import { createPricingRouter } from "./routes/pricing.js";
@@ -1166,6 +1167,7 @@ app.post(
     const updated = await store.patchUser(user.id, {
       password: await hashPassword(password),
       invite: null,
+      passwordReset: null,
       status: "active",
       lastLoginAt: Date.now(),
       ...(name ? { name } : {}),
@@ -1213,6 +1215,27 @@ app.post("/admin/auth/logout", (req, res) => {
   res.setHeader("cache-control", "no-store");
   res.json({ authenticated: false });
 });
+
+// --- Password recovery (users) --------------------------------------------
+// A member may request a recovery link from the login form, and an
+// administrator can trigger the same sequence from the Users tab. Requesting a
+// link for an unrelated address always answers `{ ok: true }`, so the endpoint
+// cannot be used to enumerate accounts.
+app.use(
+  "/admin/auth/password-reset",
+  createPasswordResetRouter({
+    store,
+    ...(PUBLIC_DASHBOARD_URL ? { publicBaseUrl: PUBLIC_DASHBOARD_URL } : {}),
+    startSession: (req, res, user) => {
+      setSessionCookie(req, res, {
+        userId: user.id,
+        role: user.role,
+        expiresAt: Date.now() + USER_SESSION_MAX_AGE_MS,
+        sessionVersion: user.sessionVersion,
+      });
+    },
+  }),
+);
 
 function passkeyFailure(res: express.Response, error: unknown) {
   if (error instanceof PasskeyError) {
@@ -1351,6 +1374,7 @@ app.post(
     const sessionVersion = (user.sessionVersion ?? 0) + 1;
     const updated = await store.patchUser(user.id, {
       password: await hashPassword(next),
+      passwordReset: null,
       sessionVersion,
     });
     // Keep the current tab signed in while every other cookie for this user

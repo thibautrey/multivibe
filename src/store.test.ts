@@ -36,6 +36,34 @@ test("a mutation arriving during a flush is included before the flush resolves",
   await fs.rm(directory, { recursive: true, force: true });
 });
 
+test("a patch that keeps the email refreshes the email lookup", async (t) => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "multivibe-store-"));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const store = new AccountStore(path.join(directory, "accounts.json"));
+  await store.init();
+  const now = Date.now();
+  await store.addUser({
+    id: "usr_patch",
+    email: "member@example.com",
+    name: "Before",
+    role: "member",
+    status: "active",
+    quota: { period: "month" },
+    usage: { periodStart: undefined, requests: 0, tokens: 0, costUsd: 0, updatedAt: now },
+    createdAt: now,
+    updatedAt: now,
+  });
+
+  await store.patchUser("usr_patch", {
+    name: "After",
+    passwordReset: { tokenHash: "hash", createdAt: now, expiresAt: now + 60_000 },
+  });
+
+  const byEmail = await store.findUserByEmail("member@example.com");
+  assert.equal(byEmail?.name, "After");
+  assert.equal(byEmail?.passwordReset?.tokenHash, "hash");
+});
+
 test("token CAS rejects stale writers and preserves unrelated account fields", async (t) => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "multivibe-store-"));
   t.after(() => fs.rm(directory, { recursive: true, force: true }));

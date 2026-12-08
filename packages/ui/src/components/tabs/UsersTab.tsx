@@ -405,6 +405,7 @@ export function UsersTab({ api, readOnly = false, onSession, onViewAnalytics }: 
   const [ledger, setLedger] = useState<DashboardCreditEntry[]>([]);
   const [busy, setBusy] = useState(false);
   const [inviteLink, setInviteLink] = useState("");
+  const [passwordResetLink, setPasswordResetLink] = useState("");
   const [copied, setCopied] = useState(false);
   const addUserButtonRef = useRef<HTMLButtonElement | null>(null);
   const createEmailRef = useRef<HTMLInputElement | null>(null);
@@ -491,6 +492,7 @@ export function UsersTab({ api, readOnly = false, onSession, onViewAnalytics }: 
   // so it is cleared only when the admin selects another user.
   useEffect(() => {
     setInviteLink("");
+    setPasswordResetLink("");
     setCopied(false);
   }, [selectedId]);
 
@@ -736,6 +738,24 @@ export function UsersTab({ api, readOnly = false, onSession, onViewAnalytics }: 
           : delivery === "failed"
             ? tr("The invitation email could not be sent. Copy the link below.")
             : tr("Invite link generated. Email delivery is not configured, so copy the link below."),
+      );
+      await refresh();
+    });
+  };
+
+  const sendPasswordReset = () => {
+    if (!selected) return;
+    if (!window.confirm(tr("Send a password reset email to {email}?", { email: selected.email }))) return;
+    void run(async () => {
+      const result = await api(`users/${selected.id}/password-reset`, { method: "POST" });
+      setPasswordResetLink(inviteUrl(result?.passwordResetPath));
+      const delivery = result?.passwordResetEmail?.status;
+      setNotice(
+        delivery === "sent"
+          ? tr("Password reset email sent. The link expires in 1 hour.")
+          : delivery === "failed"
+            ? tr("The password reset email could not be sent. Copy the link below.")
+            : tr("Password reset link generated. Email delivery is not configured, so copy the link below."),
       );
       await refresh();
     });
@@ -1049,12 +1069,28 @@ export function UsersTab({ api, readOnly = false, onSession, onViewAnalytics }: 
               <button className="btn secondary" type="button" disabled={readOnly || busy} onClick={resetUsage}>
                 {tr("Reset usage")}
               </button>
+              <button className="btn secondary" type="button" disabled={readOnly || busy} onClick={sendPasswordReset}>
+                {tr("Send password reset")}
+              </button>
               <button className="btn danger" type="button" disabled={readOnly || busy} onClick={remove}>
                 {tr("Delete user")}
               </button>
             </div>
           </div>
           {statusMessages}
+          {passwordResetLink && (
+            <div className="user-invite-link" style={{ marginTop: 12 }}>
+              <input
+                readOnly
+                value={passwordResetLink}
+                aria-label={tr("Password reset link")}
+                onFocus={(event) => event.currentTarget.select()}
+              />
+              <button className="btn secondary" type="button" onClick={() => void copyInvite(passwordResetLink)}>
+                {copied ? tr("Copied") : tr("Copy")}
+              </button>
+            </div>
+          )}
 
           <div className="alias-tabs user-detail-tabs" role="tablist" aria-label={tr("User sections")}>
             {DETAIL_TABS.map((tab) => (

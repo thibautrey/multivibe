@@ -560,6 +560,36 @@ const TEMPLATES: {
       ctaUrl: inviteUrl,
     };
   },
+  password_reset: (data, context) => {
+    const resetUrl = safeHttpUrl(data.resetUrl) ?? `${appBaseUrl(context.appUrl)}/`;
+    const details: DetailRow[] = [];
+    if (Number.isFinite(data.expiresAt)) {
+      details.push({
+        label: "Reset link expires",
+        value: DATE_FORMATTER.format(new Date(data.expiresAt ?? 0)),
+      });
+    }
+    const instance = plainText(data.instanceName);
+    if (!instance) {
+      try {
+        details.push({ label: "Instance", value: new URL(resetUrl).host });
+      } catch {
+        // The reset URL was validated above; this only guards odd host forms.
+      }
+    } else {
+      details.push({ label: "Instance", value: instance });
+    }
+    return {
+      subject: "Reset your MultiVibe password",
+      preheader: "Choose a new password for your MultiVibe account.",
+      heading: "Reset your password",
+      intro: `${greeting(context.recipientName)} a password reset was requested for your MultiVibe account. Choose a new password with the button below. If you did not ask for this, you can ignore this email: your password has not changed.`,
+      details,
+      ctaLabel: "Choose a new password",
+      ctaUrl: resetUrl,
+      footerNote: "This link is single-use and expires after one hour.",
+    };
+  },
 };
 
 function buildTemplate(
@@ -591,6 +621,8 @@ function buildTemplate(
       return TEMPLATES.onboarding_explore_features(event.data, context);
     case "member_invite":
       return TEMPLATES.member_invite(event.data, context);
+    case "password_reset":
+      return TEMPLATES.password_reset(event.data, context);
     default: {
       // Compile-time exhaustiveness gate for newly added event types.
       const exhaustive: never = event;

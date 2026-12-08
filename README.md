@@ -98,6 +98,13 @@ single-use invitation automatically when account email is configured, and the
 resulting link is still shown so the admin can share it manually. Members only
 see their own providers, API keys, activity and quota.
 
+Members can also recover a forgotten password from the sign-in form: the
+dashboard emails a single-use link that expires after one hour. An administrator
+can trigger the same email from **Users → Manage → Send password reset**, and
+the generated link is shown for manual sharing when mail delivery is not
+configured. Accepting a recovery link replaces the password, signs the member
+in, and closes their other sessions.
+
 The legacy `ADMIN_TOKEN` browser form is a first-run fallback. Once an active
 admin account has a password or a passkey it is retired automatically, so the
 dashboard never keeps a shared secret usable as a login. `MULTIVIBE_ADMIN_TOKEN_LOGIN`

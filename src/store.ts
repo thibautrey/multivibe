@@ -1002,8 +1002,11 @@ export class AccountStore {
     this.userById.set(id, updated);
     if (email !== existing.email) {
       this.userByEmail.delete(existing.email);
-      this.userByEmail.set(email, updated);
     }
+    // Always re-point the index: an update that keeps the same address must not
+    // leave the map on the previous object, or a later lookup by email would
+    // read stale credentials, quota or token state.
+    this.userByEmail.set(email, updated);
     // An explicit replay-ring replacement wins over the in-memory index.
     if (patch.accountedTraceIds !== undefined) {
       this.accountedTraces.delete(id);
