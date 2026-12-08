@@ -3,6 +3,7 @@ import type {
   NotificationEvent,
   NotificationPayloads,
   RenderedEmail,
+  TokenRankSummary,
 } from "./types.js";
 
 const USD_FORMATTER = new Intl.NumberFormat("en-US", {
@@ -152,6 +153,40 @@ type DetailRow = { label: string; value: string };
 
 /** A rounded tile in the two-column metrics grid used by data-heavy emails. */
 type MetricTile = { label: string; value: string; hint?: string };
+
+/**
+ * Render an anonymous position as a metric tile.
+ *
+ * Only the recipient's rank, the cohort size and the share of members behind
+ * them are read; no other member's name, amount or identifier is available.
+ * A missing or inconsistent rank is simply omitted.
+ */
+function rankTile(
+  rank: TokenRankSummary | undefined,
+  label: string,
+): MetricTile | undefined {
+  if (!rank) return undefined;
+  const participants = Math.round(Number(rank.participants));
+  const position = Math.round(Number(rank.rank));
+  if (
+    !Number.isFinite(participants) ||
+    participants < 1 ||
+    !Number.isFinite(position) ||
+    position < 1 ||
+    position > participants
+  ) {
+    return undefined;
+  }
+  const ahead = Math.max(
+    0,
+    Math.min(100, Math.round(Number(rank.aheadPercent) || 0)),
+  );
+  return {
+    label,
+    value: `#${formatCount(position)} of ${formatCount(participants)}`,
+    hint: `ahead of ${formatCount(ahead)}% of members`,
+  };
+}
 
 type TemplateOutput = {
   subject: string;
@@ -330,6 +365,10 @@ const TEMPLATES: {
       { label: "Estimated cost", value: formatUsd(data.costUsd) },
       { label: "Average response", value: formatLatency(data.avgLatencyMs) },
     ];
+    const weekRank = rankTile(data.tokensRankWeek, "Rank this week");
+    if (weekRank) metrics.push(weekRank);
+    const monthRank = rankTile(data.tokensRankMonth, "Rank this month");
+    if (monthRank) metrics.push(monthRank);
     const details: DetailRow[] = [
       {
         label: "Period",
@@ -367,10 +406,125 @@ const TEMPLATES: {
       ...(unsubscribeUrl
         ? {
             footerLink: {
-              label: "Unsubscribe from weekly recaps",
+              label: "Unsubscribe from usage recaps",
               url: unsubscribeUrl,
             },
             // Native unsubscribe affordance in clients that honor RFC 2369.
+            headers: { "List-Unsubscribe": `<${unsubscribeUrl}>` },
+          }
+        : {}),
+    };
+  },
+  yearly_recap: (data, context) => {
+    const year =
+      Math.round(Number(data.year)) || new Date().getFullYear();
+    const requests = Math.max(
+      0,
+      Math.round(Number.isFinite(data.requests) ? data.requests : 0),
+    );
+    const activeDays = Math.max(
+      0,
+      Math.round(Number.isFinite(data.activeDays) ? data.activeDays : 0),
+    );
+    const tokensTotal = Number.isFinite(data.tokensTotal) ? data.tokensTotal : 0;
+    const tokensInput = Number.isFinite(data.tokensInput) ? data.tokensInput : 0;
+    const tokensOutput = Number.isFinite(data.tokensOutput) ? data.tokensOutput : 0;
+    const successRate = Number.isFinite(data.successRate) ? data.successRate : 100;
+    const streak = Math.max(
+      0,
+      Math.round(Number(data.longestStreakDays ?? 0)),
+    );
+
+    const metrics: MetricTile[] = [
+      { label: "Requests", value: formatCount(requests) },
+      {
+        label: "Tokens",
+        value: formatCompact(tokensTotal),
+        hint: `${formatCompact(tokensInput)} in · ${formatCompact(tokensOutput)} out`,
+      },
+      { label: "Estimated cost", value: formatUsd(data.costUsd) },
+      { label: "Active days", value: formatCount(activeDays) },
+      { label: "Average response", value: formatLatency(data.avgLatencyMs) },
+    ];
+    if (streak > 0) {
+      metrics.push({
+        label: "Longest streak",
+        value: `${formatCount(streak)} ${streak === 1 ? "day" : "days"}`,
+      });
+    }
+    const yearRank = rankTile(data.tokensRank, "Rank this year");
+    if (yearRank) metrics.push(yearRank);
+
+    const details: DetailRow[] = [
+      {
+        label: "Period",
+        value: plainText(data.periodLabel) || `Jan 1 – Dec 24, ${year}`,
+      },
+    ];
+    const topModel = typeof data.topModel === "string" ? shortLabel(data.topModel) : "";
+    if (topModel) {
+      const modelRequests = Math.max(0, Math.round(Number(data.topModelRequests ?? 0)));
+      details.push({
+        label: "Top model",
+        value: modelRequests
+          ? `${topModel} · ${formatCount(modelRequests)} requests`
+          : topModel,
+      });
+    }
+    const busiestMonth =
+      typeof data.busiestMonth === "string" ? shortLabel(data.busiestMonth, 20) : "";
+    if (busiestMonth) {
+      const monthRequests = Math.max(
+        0,
+        Math.round(Number(data.busiestMonthRequests ?? 0)),
+      );
+      details.push({
+        label: "Busiest month",
+        value: monthRequests
+          ? `${busiestMonth} · ${formatCount(monthRequests)} requests`
+          : busiestMonth,
+      });
+    }
+    const favoriteWeekday =
+      typeof data.favoriteWeekday === "string"
+        ? shortLabel(data.favoriteWeekday, 20)
+        : "";
+    if (favoriteWeekday) {
+      const weekdayRequests = Math.max(
+        0,
+        Math.round(Number(data.favoriteWeekdayRequests ?? 0)),
+      );
+      details.push({
+        label: "Favorite day",
+        value: weekdayRequests
+          ? `${favoriteWeekday} · ${formatCount(weekdayRequests)} requests`
+          : favoriteWeekday,
+      });
+    }
+    const modelsUsed = Math.max(0, Math.round(Number(data.modelsUsed ?? 0)));
+    if (modelsUsed > 0) {
+      details.push({
+        label: "Models explored",
+        value: `${formatCount(modelsUsed)} ${modelsUsed === 1 ? "model" : "models"}`,
+      });
+    }
+
+    const unsubscribeUrl = safeHttpUrl(data.unsubscribeUrl);
+    return {
+      subject: "Your MultiVibe year in review",
+      preheader: `${formatCount(requests)} requests, ${formatCompact(tokensTotal)} tokens and ${activeDays} active days in ${year}.`,
+      heading: `Your ${year} on MultiVibe`,
+      intro: `${greeting(context.recipientName)} here is your ${year} on MultiVibe: ${formatCount(requests)} ${requests === 1 ? "request" : "requests"}, ${formatCompact(tokensTotal)} tokens across ${formatCount(activeDays)} ${activeDays === 1 ? "day" : "days"}, a ${formatPercent(successRate)} success rate${streak > 0 ? `, and a ${formatCount(streak)}-day streak` : ""}.`,
+      details,
+      metrics,
+      ctaLabel: "Open Activity",
+      ctaUrl: safeHttpUrl(data.ctaUrl) ?? `${appBaseUrl(context.appUrl)}/?tab=tracing`,
+      ...(unsubscribeUrl
+        ? {
+            footerLink: {
+              label: "Unsubscribe from usage recaps",
+              url: unsubscribeUrl,
+            },
             headers: { "List-Unsubscribe": `<${unsubscribeUrl}>` },
           }
         : {}),
@@ -423,6 +577,8 @@ function buildTemplate(
       return TEMPLATES.spend_limit_reached(event.data, context);
     case "weekly_digest":
       return TEMPLATES.weekly_digest(event.data, context);
+    case "yearly_recap":
+      return TEMPLATES.yearly_recap(event.data, context);
     case "test_email":
       return TEMPLATES.test_email(event.data, context);
     case "onboarding_connect_provider":

@@ -3,6 +3,7 @@ import { MULTIVIBE_CLOUD_API_BASE_URL } from "../config.js";
 import type {
   NotificationEvent,
   NotificationResult,
+  TokenRankSummary,
 } from "../notifications/types.js";
 import type { User, UserWeeklyDigestEmails } from "../types.js";
 
@@ -96,6 +97,86 @@ export function weeklyDigestPeriodLabel(
   schedule: WeeklyDigestSchedule,
 ): string {
   return `${PERIOD_FORMATTER.format(new Date(schedule.sinceMs))} – ${PERIOD_FORMATTER.format(new Date(schedule.untilMs))}`;
+}
+
+/** Calendar month to date at `at`, used for the monthly token ranking. */
+export function monthToDateWindow(at: number): {
+  sinceMs: number;
+  untilMs: number;
+} {
+  const date = new Date(at);
+  return {
+    sinceMs: new Date(
+      date.getFullYear(),
+      date.getMonth(),
+      1,
+      0,
+      0,
+      0,
+      0,
+    ).getTime(),
+    untilMs: at,
+  };
+}
+
+/**
+ * Smallest cohort that can carry a rank.
+ *
+ * A two-member instance would turn "rank 1 of 2" into a statement about the
+ * only other person, so ranks are omitted below this size instead of being
+ * merely anonymized.
+ */
+export const DIGEST_RANK_MIN_PARTICIPANTS = 3;
+
+export type DigestTokenEntry = { userId: string; tokensTotal: number };
+
+/**
+ * Rank members by total tokens, anonymously.
+ *
+ * The result describes the recipient's own position only: callers must never
+ * place another member's identity or totals in an email. Members without a
+ * positive token count are excluded, because a member who only sent unpriced
+ * requests has nothing to rank. Ties share the best rank, and a cohort smaller
+ * than `DIGEST_RANK_MIN_PARTICIPANTS` or with a single token value yields no
+ * ranks at all: a ranking where everyone is first says nothing.
+ */
+export function tokenRanks(
+  entries: readonly DigestTokenEntry[],
+): Map<string, TokenRankSummary> {
+  const ranked = entries
+    .filter(
+      (entry) =>
+        Number.isFinite(entry.tokensTotal) && entry.tokensTotal > 0,
+    )
+    .sort((a, b) => b.tokensTotal - a.tokensTotal);
+  const ranks = new Map<string, TokenRankSummary>();
+  if (ranked.length < DIGEST_RANK_MIN_PARTICIPANTS) return ranks;
+  if (ranked[0].tokensTotal === ranked[ranked.length - 1].tokensTotal) {
+    return ranks;
+  }
+
+  const participants = ranked.length;
+  let index = 0;
+  while (index < ranked.length) {
+    const total = ranked[index].tokensTotal;
+    let end = index;
+    while (end + 1 < ranked.length && ranked[end + 1].tokensTotal === total) {
+      end += 1;
+    }
+    // Members strictly behind this group. Tied members are never counted as
+    // behind one another, so a partial tie cannot inflate the percentage.
+    const behind = participants - (end + 1);
+    const summary: TokenRankSummary = {
+      rank: index + 1,
+      participants,
+      aheadPercent: Math.round((behind / participants) * 100),
+    };
+    for (let tied = index; tied <= end; tied += 1) {
+      ranks.set(ranked[tied].userId, summary);
+    }
+    index = end + 1;
+  }
+  return ranks;
 }
 
 function count(value: unknown): number {
@@ -267,6 +348,11 @@ export type WeeklyDigestRunResult = {
 export type RunWeeklyDigestOptions = {
   store: WeeklyDigestStore;
   report: WeeklyDigestReport;
+  /**
+   * Optional month-to-date report used for the server-side monthly token rank.
+   * When it is missing, the email simply carries no monthly rank.
+   */
+  monthlyReport?: WeeklyDigestReport;
   send: WeeklyDigestSender;
   /** Milliseconds since the epoch; injectable for tests. */
   now?: number;
@@ -283,7 +369,7 @@ function stateFor(user: User): UserWeeklyDigestEmails {
   return user.weeklyEmails ?? {};
 }
 
-function isDigestCandidate(user: User): boolean {
+export function isDigestCandidate(user: User): boolean {
   return (
     user.role === "member" &&
     user.status === "active" &&
@@ -294,6 +380,11 @@ function isDigestCandidate(user: User): boolean {
 
 /**
  * Email the weekly recap to every member who used the API during the window.
+ *
+ * Reports run first so the anonymous token ranks see the whole cohort, then the
+ * emails are rendered. Only the recipient's own rank and the cohort size are
+ * placed in a message; no other member's identity or usage is ever available to
+ * the template.
  *
  * Idempotent per week: `weeklyEmails.lastSentFor` is written only after the
  * transport reports `sent`, so a failed delivery is retried on the next
@@ -329,9 +420,19 @@ export async function runWeeklyDigest(
     return { ...result, skipped: "not_configured" };
   }
 
+  const cohort: Array<{
+    user: User;
+    stats: WeeklyDigestStats;
+  }> = [];
+  const pending: Array<{
+    user: User;
+    stats: WeeklyDigestStats;
+  }> = [];
+
   for (const user of candidates) {
-    let state = stateFor(user);
-    if (state.lastSentFor === schedule.key) continue;
+    // Members already served on an earlier tick still belong to the cohort:
+    // otherwise a retry would silently change every recipient's rank.
+    const alreadySent = stateFor(user).lastSentFor === schedule.key;
 
     let stats: WeeklyDigestStats | undefined;
     try {
@@ -343,17 +444,73 @@ export async function runWeeklyDigest(
         }),
       );
     } catch (error) {
-      result.failed.push({ userId: user.id, error: errorText(error) });
       options.logger?.warn(
         `weekly digest: usage report failed for ${user.id}: ${errorText(error)}`,
       );
+      // A member already served must not fail the whole run again.
+      if (!alreadySent) {
+        result.failed.push({ userId: user.id, error: errorText(error) });
+      }
       continue;
     }
     if (!stats) {
-      result.withoutUsage += 1;
+      if (!alreadySent) result.withoutUsage += 1;
       continue;
     }
 
+    const entry = { user, stats };
+    cohort.push(entry);
+    if (!alreadySent) pending.push(entry);
+  }
+
+  if (pending.length === 0) return result;
+
+  // Ranks need the whole cohort before one email is rendered, so the reports
+  // run first and the sends follow. Only the recipient's own position and the
+  // cohort size reach the template; another member's identity or totals never
+  // leave the server.
+  const weeklyRanks = tokenRanks(
+    cohort.map((entry) => ({
+      userId: entry.user.id,
+      tokensTotal: entry.stats.tokensTotal,
+    })),
+  );
+  let monthlyRanks: Map<string, TokenRankSummary> | undefined;
+  if (options.monthlyReport) {
+    // The monthly cohort is every recap candidate, not only this week's
+    // recipients, so a member active earlier in the month still counts. The
+    // window ends at the recap instant even when delivery is caught up later,
+    // which keeps the numbers consistent with the week they describe.
+    const month = monthToDateWindow(schedule.untilMs);
+    const monthlyTotals: DigestTokenEntry[] = [];
+    for (const user of candidates) {
+      try {
+        const monthlyStats = digestStatsFromAnalytics(
+          await options.monthlyReport({
+            userId: user.id,
+            sinceMs: month.sinceMs,
+            untilMs: month.untilMs,
+          }),
+        );
+        monthlyTotals.push({
+          userId: user.id,
+          tokensTotal: monthlyStats?.tokensTotal ?? 0,
+        });
+      } catch (error) {
+        // The monthly rank is decorative: an unavailable extra report must
+        // never withhold the weekly recap itself.
+        options.logger?.warn(
+          `weekly digest: monthly report failed for ${user.id}: ${errorText(error)}`,
+        );
+        monthlyTotals.push({ userId: user.id, tokensTotal: 0 });
+      }
+    }
+    monthlyRanks = tokenRanks(monthlyTotals);
+    if (monthlyRanks.size === 0) monthlyRanks = undefined;
+  }
+
+  for (const { user, stats } of pending) {
+    let state = stateFor(user);
     let token = state.token;
     if (!token) {
       token = randomBytes(32).toString("base64url");
@@ -361,6 +518,7 @@ export async function runWeeklyDigest(
       try {
         await options.store.patchUser(user.id, { weeklyEmails: state });
       } catch (error) {
+        result.failed.push({ userId: user.id, error: errorText(error) });
         options.logger?.warn(
           `weekly digest: could not store the unsubscribe token for ${user.id}: ${errorText(error)}`,
         );
@@ -369,6 +527,8 @@ export async function runWeeklyDigest(
     }
 
     const links = weeklyDigestLinks(options.appUrl, token);
+    const weekRank = weeklyRanks.get(user.id);
+    const monthRank = monthlyRanks?.get(user.id);
     const event: NotificationEvent = {
       type: "weekly_digest",
       data: {
@@ -376,6 +536,8 @@ export async function runWeeklyDigest(
         periodLabel: weeklyDigestPeriodLabel(schedule),
         ctaUrl: links.activityUrl,
         unsubscribeUrl: links.unsubscribeUrl,
+        ...(weekRank ? { tokensRankWeek: weekRank } : {}),
+        ...(monthRank ? { tokensRankMonth: monthRank } : {}),
       },
     };
 

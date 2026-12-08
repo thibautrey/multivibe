@@ -670,15 +670,21 @@ export type UserOnboardingEmails = {
 };
 
 /**
- * Per-member state of the weekly usage recap email.
+ * Per-member state of the usage recap emails (weekly recap and annual review).
  *
  * `lastSentFor` is the ISO instant (UTC) of the recap already delivered, which
  * makes the weekly run idempotent across restarts and repeated scheduler ticks.
- * The token authenticates the one-click unsubscribe link and is written before
- * the first send so the footer link works as soon as the message arrives.
+ * `lastYearSentFor` stores the annual review year. The token authenticates the
+ * one-click unsubscribe link and is written before the first send so the footer
+ * link works as soon as the message arrives.
  */
 export type UserWeeklyDigestEmails = {
   lastSentFor?: string;
+  /**
+   * Calendar year (`"2026"`) of the annual review already delivered, so the
+   * December 24 run is idempotent across restarts and repeated ticks.
+   */
+  lastYearSentFor?: string;
   optedOutAt?: number;
   token?: string;
 };

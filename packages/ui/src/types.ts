@@ -787,7 +787,7 @@ export type DashboardUser = {
   inviteExpiresAt?: number;
   /** False when the member opted out of onboarding product tips. */
   productTips: boolean;
-  /** False when the member opted out of the weekly usage recap. */
+  /** False when the member opted out of the weekly and yearly usage recaps. */
   weeklyRecap: boolean;
   /** Low-balance alert preference, resolved to the $5 default when unset. */
   lowBalanceAlert: { enabled: boolean; thresholdUsd: number };

@@ -24,6 +24,8 @@ const EMAIL_TYPE_LABELS: Record<string, string> = {
   onboarding_create_api_key: "Onboarding · API key",
   onboarding_first_request: "Onboarding · first request",
   onboarding_explore_features: "Onboarding · features",
+  weekly_digest: "Weekly recap",
+  yearly_recap: "Year in review",
   member_invite: "Member invitation",
 };
 

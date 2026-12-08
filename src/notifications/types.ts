@@ -1,6 +1,22 @@
 import type { AccountStore } from "../store.js";
 
 /**
+ * Anonymous token ranking shown in a usage recap.
+ *
+ * A recap only ever carries the recipient's own position and the size of the
+ * anonymous cohort. No other member's name, amount or identifier is available
+ * to the template, so a forwarded email cannot expose anyone else's usage.
+ */
+export type TokenRankSummary = {
+  /** 1-based position among the cohort, best first. Ties share a rank. */
+  rank: number;
+  /** Members with a positive token count in the cohort. */
+  participants: number;
+  /** Share of the cohort strictly behind this member, from 0 to 100. */
+  aheadPercent: number;
+};
+
+/**
  * Payloads for every account email MultiVibe can send.
  *
  * The map is the extension point: add a key here, then add its renderer in
@@ -95,6 +111,47 @@ export type NotificationPayloads = {
     topModelRequests?: number;
     busiestDay?: string;
     busiestDayRequests?: number;
+    /** Position among members by total tokens generated this week. */
+    tokensRankWeek?: TokenRankSummary;
+    /** Position among members by total tokens generated this month. */
+    tokensRankMonth?: TokenRankSummary;
+  };
+  /**
+   * Annual usage recap, sent on December 24 to members who used the API during
+   * the year. It replaces nothing: the regular weekly recap keeps its own
+   * schedule.
+   */
+  yearly_recap: {
+    /** Absolute http(s) link override; defaults to the Activity page. */
+    ctaUrl?: string;
+    /** Absolute http(s) one-click unsubscribe link for usage recaps. */
+    unsubscribeUrl?: string;
+    /** Calendar year covered, for example 2026. */
+    year: number;
+    /** Human label for the covered window, computed by the recap engine. */
+    periodLabel: string;
+    requests: number;
+    /** Share of requests that succeeded, from 0 to 100. */
+    successRate: number;
+    /** Distinct days in the year with at least one request. */
+    activeDays: number;
+    tokensInput: number;
+    tokensOutput: number;
+    tokensTotal: number;
+    costUsd: number;
+    avgLatencyMs: number;
+    topModel?: string;
+    topModelRequests?: number;
+    /** Distinct models used during the year. */
+    modelsUsed?: number;
+    busiestMonth?: string;
+    busiestMonthRequests?: number;
+    favoriteWeekday?: string;
+    favoriteWeekdayRequests?: number;
+    /** Longest run of consecutive days with at least one request. */
+    longestStreakDays?: number;
+    /** Position among members by total tokens generated this year. */
+    tokensRank?: TokenRankSummary;
   };
   /** An administrator created or refreshed a single-use account invitation. */
   member_invite: {
