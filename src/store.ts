@@ -972,14 +972,14 @@ export class AccountStore {
     if (this.userByEmail.has(normalizeEmail(user.email))) {
       throw new Error("user email already exists");
     }
-    const stored = structuredClone(user);
+    const stored = structuredClone({ ...user, email: normalizeEmail(user.email) });
     this.inMemoryUsers.push(stored);
     this.userById.set(stored.id, stored);
     this.userByEmail.set(stored.email, stored);
     this.dirty = true;
     this.revision += 1;
     await this.flushIfDirty();
-    return structuredClone(user);
+    return structuredClone(stored);
   }
 
   async patchUser(id: string, patch: Partial<User>): Promise<User | null> {

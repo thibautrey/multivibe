@@ -44,7 +44,7 @@ test("a patch that keeps the email refreshes the email lookup", async (t) => {
   const now = Date.now();
   await store.addUser({
     id: "usr_patch",
-    email: "member@example.com",
+    email: "Member@Example.com",
     name: "Before",
     role: "member",
     status: "active",
@@ -53,6 +53,9 @@ test("a patch that keeps the email refreshes the email lookup", async (t) => {
     createdAt: now,
     updatedAt: now,
   });
+
+  const added = await store.findUserByEmail("member@example.com");
+  assert.equal(added?.email, "member@example.com");
 
   await store.patchUser("usr_patch", {
     name: "After",

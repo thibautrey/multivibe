@@ -161,9 +161,13 @@ or disabled mailbox never turns the admin action into an error.
 `password_reset` is sent when a member uses **Forgot password?** on the sign-in
 form or when an administrator presses **Send password reset** in the Users tab.
 The link is single-use and expires after one hour; accepting it replaces the
-password and invalidates the member's other sessions. A request for an unknown
-or suspended account sends nothing and still answers successfully, so the public
-endpoint cannot be used to enumerate accounts.
+password and invalidates the member's other sessions without removing their
+registered passkeys. A request for an unknown or suspended account sends nothing
+and still answers successfully, so the public endpoint cannot be used to
+enumerate accounts. The emailed link is built only from `MULTIVIBE_PUBLIC_URL`;
+without it, the public request still succeeds but no email is sent, because a
+request-derived link would either be unreachable behind the edge or controlled
+by the caller.
 
 ### Onboarding journey
 

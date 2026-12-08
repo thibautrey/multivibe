@@ -27,6 +27,7 @@ const EMAIL_TYPE_LABELS: Record<string, string> = {
   weekly_digest: "Weekly recap",
   yearly_recap: "Year in review",
   member_invite: "Member invitation",
+  password_reset: "Password reset",
 };
 
 const SKIP_REASON_LABELS: Record<string, string> = {

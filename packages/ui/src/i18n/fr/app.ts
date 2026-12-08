@@ -97,6 +97,7 @@ const catalog: Record<string, string> = {
   "Sending...": "Envoi...",
   "Send reset link": "Envoyer le lien de réinitialisation",
   "Too many attempts. Try again later.": "Trop de tentatives. Réessayez plus tard.",
+  "Back to sign in": "Retour à la connexion",
 
   "Email & password": "E-mail et mot de passe",
   "Sign in to manage your providers, keys and request activity.": "Connectez-vous pour gérer vos fournisseurs, vos clés et l’activité de vos requêtes.",
