@@ -183,8 +183,8 @@ x-multivibe-quota-weekly-remaining-percent: 64.00
 x-multivibe-quota-monthly-remaining-percent: 39.00
 ```
 
-Codex parses its own family from the same responses. It mirrors the WHAM body
-window for window, so the GET and the headers cannot disagree:
+Codex parses its own family from the same responses. It follows the same binding
+window as the WHAM body, from provider usage snapshots:
 
 ```
 x-codex-primary-used-percent: 18
@@ -203,6 +203,10 @@ three credits headers are always written together, because Codex ignores a
 partial credits block. Upstream `x-codex-*` headers are removed before the
 MultiVibe values are inserted: a shared upstream account answers with its own
 quota family, and relaying it would describe another account's limits.
+
+The edge renders this family from provider usage snapshots. A window enforced
+only by plan counters, with no provider snapshot yet, is therefore absent from
+the headers while the WHAM body still reports it.
 
 See [codex-quota-compatibility.md](codex-quota-compatibility.md) for the pinned
 upstream contract.

@@ -80,7 +80,7 @@ empty for a `usage_url` provider, so these clients show the monthly figure only.
 | `period_end` | `period.resetsAt`, or the start of the next UTC month |
 | `current_usage_amount` | `quota.credit.usedUsd` (or the tightest monthly window's used amount) |
 | `effective_usage_limit` | `quota.credit.limitUsd` of the binding monthly cap, else `null` |
-| `reached` | `quota.reasons` contains `credit`, or a monthly window cap is spent |
+| `reached` | a month-scoped window's cap is spent |
 
 Two deliberate omissions:
 
@@ -148,24 +148,34 @@ x-codex-credits-balance: 24.80
 - The primary window is the short one, normally five hours; the secondary window
   is the long one, normally seven days. Lengths come from the provider's
   `windowSeconds` when reported and fall back to those two canonical durations.
-- Percentages are the used share, clamped to 0-100. They are computed with the
-  same helper as the WHAM body, so the two never diverge.
+- Percentages are the used share, clamped to 0-100, written with two decimals.
+  They are computed with the same rules as the WHAM body: the binding provider
+  window per family, with the plan windows as fallback in the control plane.
 - A window nobody reported is omitted. Codex already discards an all-zero
-  window, and a synthesized reset date would be a lie.
+  window, and a synthesized reset date would be a lie. The edge reads provider
+  usage snapshots, so a member whose windows are enforced only by plan windows
+  and have no provider snapshot yet gets no headers for them; the WHAM document,
+  rendered by the control plane, still reports those windows.
 - The three credits headers are always written together: the parser ignores the
   block unless both booleans are present.
 - Headers are set before the SSE body starts, so a streaming response carries the
   snapshot from the moment the stream opened. They cannot be updated mid-stream,
   and the next request reads the refreshed snapshot instead.
 
+The edge owns runtime emission because it terminates inference. The control
+plane exports `renderCodexQuotaHeaders` as the reference projection with the same
+rules, covered by unit tests and used by any future Node inference path.
+
 ### Upstream headers are stripped
 
 The transport copies provider response headers verbatim. Before inserting the
 MultiVibe values, the edge removes every `x-codex-*` header the provider sent,
-matched case-insensitively. This matters most for the TLS relay and for shared
-accounts: an upstream account answers with its own quota family, and forwarding
-it would show one member another account's limits. The `x-multivibe-*` family is
-sanitized the same way.
+matched case-insensitively. This matters on shared accounts: an upstream account
+answers with its own quota family, and forwarding it would show one member
+another account's limits. The `x-multivibe-*` family is sanitized the same way.
+
+The TLS backend relay is out of scope: it deliberately forwards `/backend-api/*`
+untouched and never injects the member-scoped family.
 
 `x-ratelimit-*` headers are neither emitted nor synthesized: MultiVibe does not
 impose a per-key request budget.
@@ -215,6 +225,9 @@ and every capability it lists is one the deployment actually serves.
   entitlement claim.
 - Querying the usage routes stays possible after the allowance is spent: the edge
   exempts them from its `429`, so a blocked member can still read why.
+- A pool key has no member plan, so its spend report sums the usable accounts'
+  provider balances against no cap. That is the existing pool semantics, not a
+  member quota.
 
 ## Diagnostics
 

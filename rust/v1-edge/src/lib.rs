@@ -2527,8 +2527,6 @@ fn remaining_percent(value: Option<&UsageWindow>) -> Option<f64> {
     usage_percent(value).map(|used| 100.0 - used)
 }
 
-/// Remaining share of one provider window across the accounts this caller may
-/// use. The minimum is the headroom routing itself would consider.
 /// The accounts whose usage a member may see: the shared pool plus their own.
 fn account_in_scope(account: &Account, user_id: Option<&str>) -> bool {
     account.enabled
@@ -2537,6 +2535,8 @@ fn account_in_scope(account: &Account, user_id: Option<&str>) -> bool {
         && (account.owner_id.is_none() || account.owner_id.as_deref() == user_id)
 }
 
+/// Remaining share of one provider window across the accounts this caller may
+/// use. The minimum is the headroom routing itself would consider.
 fn quota_remaining_for(
     store: &StoreFile,
     user_id: Option<&str>,
@@ -2729,7 +2729,7 @@ fn apply_quota_surface_headers(
         insert_named(
             response,
             &format!("x-codex-{name}-window-minutes"),
-            (window_seconds / 60).to_string(),
+            ((window_seconds + 30) / 60).to_string(),
         );
         if let Some(reset_at) = reset_at {
             insert_named(

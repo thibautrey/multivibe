@@ -552,7 +552,20 @@ test("the well-known document advertises every implemented route", () => {
   assert.equal(body.endpoints.openrouter.key, "/v1/key");
   assert.equal(body.endpoints.codex.usage, "/backend-api/wham/usage");
   assert.equal(body.endpoints.codex.providerUsage, "/v1/usage/me");
-  assert.deepEqual(body.endpoints.codex.usageAliases, CODEX_USAGE_PATHS.slice(1));
+  // Literal list: asserting against the constant would pass on a typo.
+  assert.deepEqual(body.endpoints.codex.usageAliases, [
+    "/backend-api/codex/usage",
+    "/api/codex/usage",
+    "/wham/usage",
+    "/codex/usage",
+  ]);
+  assert.deepEqual([...CODEX_USAGE_PATHS], [
+    "/backend-api/wham/usage",
+    "/backend-api/codex/usage",
+    "/api/codex/usage",
+    "/wham/usage",
+    "/codex/usage",
+  ]);
   assert.equal(body.capabilities.credits, true);
   assert.equal(body.capabilities.codexProviderUsage, true);
   assert.equal(body.capabilities.chatgptConversationInit, false);
@@ -646,6 +659,39 @@ test("Codex provider usage separates a spent cap from a covering wallet", () => 
   });
 });
 
+test("Codex provider usage ignores a spent window that is not the monthly cap", () => {
+  const surface = buildQuotaSurface(
+    {
+      accounts: [],
+      users: [
+        user({
+          quota: { period: "month", creditUsd: 100 },
+          usage: { periodStart: "2026-12-01T00:00:00.000Z", requests: 1, tokens: 10, costUsd: 1 },
+          plan: {
+            mode: "subscription",
+            name: "Pro",
+            windows: [{ id: "day", label: "Daily", period: "day", creditUsd: 1 }],
+          },
+          windowUsage: {
+            day: { startedAt: NOW - HOUR, requests: 1, tokens: 10, costUsd: 1 },
+          },
+        }),
+      ],
+    },
+    { kind: "member", userId: "usr_member", application: "codex" },
+    NOW,
+  );
+  // The daily window is spent, so the member is blocked, but the monthly cap is
+  // not: the spend report must not claim otherwise.
+  assert.equal(surface.quota.blocked, true);
+  const body = renderCodexProviderUsage(surface) as any;
+  assert.equal(body.reached, false);
+  assert.deepEqual(body.usage_periods[0].effective_usage_limit, {
+    amount: "100.000000",
+    unit: "usd",
+  });
+});
+
 test("Codex quota headers mirror the WHAM body window for window", () => {
   const surface = buildQuotaSurface(
     { accounts: [account("a1")], users: [user()] },
@@ -654,10 +700,10 @@ test("Codex quota headers mirror the WHAM body window for window", () => {
   );
   const headers = renderCodexQuotaHeaders(surface);
   const body = renderCodexWhamUsage(surface) as any;
-  assert.equal(headers["x-codex-primary-used-percent"], "80");
+  assert.equal(headers["x-codex-primary-used-percent"], "80.00");
   assert.equal(headers["x-codex-primary-window-minutes"], "300");
   assert.equal(headers["x-codex-primary-reset-at"], String(Math.floor((NOW + 2 * HOUR) / 1000)));
-  assert.equal(headers["x-codex-secondary-used-percent"], "40");
+  assert.equal(headers["x-codex-secondary-used-percent"], "40.00");
   assert.equal(headers["x-codex-secondary-window-minutes"], "10080");
   assert.equal(
     Number(headers["x-codex-primary-used-percent"]),
