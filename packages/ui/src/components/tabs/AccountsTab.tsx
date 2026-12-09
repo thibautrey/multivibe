@@ -21,6 +21,7 @@ import {
 import { tracksSubscriptionQuota } from "../../lib/accountQuota";
 import { providerAccess } from "../../lib/providerAccess";
 import { providerAccountTarget, type OpenAIConnectionMode } from "../../lib/providerConnection";
+import { completedSetupAccountId } from "../../lib/providerSetupCompletion";
 
 import { modelsExposedByAccount } from "../../lib/modelCatalog";
 import { AccountModelsSection } from "../AccountModelsSection";
@@ -67,6 +68,8 @@ type Props = {
   oauthRedirectUri: string;
   /** Forces a fresh upstream discovery round before the catalog is re-read. */
   onRefreshModels?: () => Promise<void>;
+  /** Reloads accounts and the model catalog, e.g. after a sign-in finished in another tab. */
+  onRefreshAccounts?: () => Promise<void>;
   providerSetupRequest?: number;
   modelSetupTarget?: ModelRoute;
   onModelSetupConsumed?: () => void;
@@ -260,6 +263,7 @@ export function AccountsTab(props: Props) {
     onProviderSetupClosed,
     onSkipOnboarding,
     onRefreshModels,
+    onRefreshAccounts,
   } = props;
   // The Cloud account belongs to the instance operator. Members never see it
   // in their provider list, even if it reaches this component.
@@ -377,6 +381,19 @@ export function AccountsTab(props: Props) {
   const [oauthBusyId, setOauthBusyId] = useState<string | null>(null);
   const [oauthDialog, setOauthDialog] = useState<OAuthDialogState | null>(null);
   const devicePollInFlight = useRef(false);
+  // A device flow outlives a render: the dashboard re-renders whenever an
+  // account, model or usage refresh lands, and every callback from App is a new
+  // function. Keeping the live values in refs lets one flow be polled to the end
+  // instead of being cancelled and re-armed by that churn.
+  const oauthDialogRef = useRef(oauthDialog);
+  const pollDeviceOAuthRef = useRef(pollDeviceOAuth);
+  const patchRef = useRef(patch);
+  // Accounts that already existed when a setup was submitted, so the dialog can
+  // close as soon as the provider account it was creating appears.
+  const pendingSetupRef = useRef<{ provider: string; accountIds: Set<string> } | null>(null);
+  useEffect(() => { oauthDialogRef.current = oauthDialog; }, [oauthDialog]);
+  useEffect(() => { pollDeviceOAuthRef.current = pollDeviceOAuth; }, [pollDeviceOAuth]);
+  useEffect(() => { patchRef.current = patch; }, [patch]);
   const [openMenu, setOpenMenu] = useState<OpenAccountMenu | null>(null);
   const accountActionMenuRef = useRef<HTMLDivElement | null>(null);
   const accountActionTriggerRef = useRef<HTMLButtonElement | null>(null);
@@ -523,78 +540,118 @@ export function AccountsTab(props: Props) {
   }, [oauthDialog]);
 
   useEffect(() => {
-    if (!oauthDialog || oauthDialog.method !== "device" || oauthDialog.pollingError) return;
+    if (!oauthDialog?.flowId || oauthDialog.method !== "device" || oauthDialog.pollingError) return;
 
+    const flowId = oauthDialog.flowId;
     let cancelled = false;
-    const delayMs = Math.max(1, oauthDialog.intervalSeconds ?? 5) * 1000;
-    const timer = window.setTimeout(async () => {
+    let timer: number | undefined;
+    let intervalSeconds = Math.max(1, oauthDialogRef.current?.intervalSeconds ?? 5);
+
+    const arm = () => {
       if (cancelled) return;
-      if (devicePollInFlight.current) return;
+      timer = window.setTimeout(tick, intervalSeconds * 1000);
+    };
+
+    const tick = async () => {
+      if (cancelled) return;
+      if (devicePollInFlight.current) { arm(); return; }
       devicePollInFlight.current = true;
       try {
-        console.log("[oauth-device] polling approval", {
-          intervalSeconds: oauthDialog.intervalSeconds ?? 5,
-        });
-        const result = await pollDeviceOAuth(oauthDialog.flowId);
+        console.log("[oauth-device] polling approval", { intervalSeconds });
+        const result = await pollDeviceOAuthRef.current(flowId);
         console.log("[oauth-device] poll result", {
           status: result?.status,
           hasAccount: Boolean(result?.account),
         });
-        if (cancelled) return;
         if (result?.status === "success") {
+          // The provider account exists at this point, so the flow is over even
+          // when a re-render, or the account watcher, already moved the dialog
+          // state on. Read the latest dialog to keep pending routing options.
+          const dialog = oauthDialogRef.current?.flowId === flowId
+            ? oauthDialogRef.current
+            : oauthDialog;
+          cancelled = true;
           const accountId = String(
-            result?.account?.id ?? oauthDialog.accountId ?? "",
+            result?.account?.id ?? dialog.accountId ?? "",
           ).trim();
           if (
-            oauthDialog.mode === "create" &&
+            dialog.mode === "create" &&
             accountId &&
-            (capabilities.providerPriority && (oauthDialog.pendingPriority ?? 0) !== 0 ||
-              oauthDialog.pendingEnabled === false)
+            (capabilities.providerPriority && (dialog.pendingPriority ?? 0) !== 0 ||
+              dialog.pendingEnabled === false)
           ) {
-            await patch(accountId, providerMutationFields({
-              priority: oauthDialog.pendingPriority ?? 0,
-              enabled: oauthDialog.pendingEnabled ?? true,
+            await patchRef.current(accountId, providerMutationFields({
+              priority: dialog.pendingPriority ?? 0,
+              enabled: dialog.pendingEnabled ?? true,
             }, capabilities, "update"));
           }
           closeOauthDialog();
           closeModal();
-        } else {
-          setOauthDialog((current) =>
-            current
-              ? {
-                  ...current,
-                  isSubmitting: false,
-                  intervalSeconds:
-                    Number(result?.intervalSeconds) ||
-                    current.intervalSeconds ||
-                    5,
-                }
-              : current,
-          );
+          return;
         }
+        intervalSeconds = Math.max(
+          1,
+          Number(result?.intervalSeconds) || intervalSeconds,
+        );
+        setOauthDialog((current) =>
+          current && current.flowId === flowId
+            ? { ...current, isSubmitting: false, intervalSeconds }
+            : current,
+        );
       } catch (err) {
         console.error("[oauth-device] poll failed", {
           error: err,
         });
-        if (!cancelled) {
-          setOauthDialog((current) =>
-            current ? {
-              ...current, isSubmitting: false,
-              ...((err instanceof ApiError && [400, 404, 410, 500].includes(err.status))
-                ? { pollingError: translate("Sign-in could not be completed. Close this dialog and start a new sign-in.") } : {}),
-            } : current,
-          );
-        }
+        setOauthDialog((current) =>
+          current && current.flowId === flowId ? {
+            ...current, isSubmitting: false,
+            ...((err instanceof ApiError && [400, 404, 410, 500].includes(err.status))
+              ? { pollingError: translate("Sign-in could not be completed. Close this dialog and start a new sign-in.") } : {}),
+          } : current,
+        );
       } finally {
         devicePollInFlight.current = false;
+        arm();
       }
-    }, delayMs);
+    };
+
+    arm();
 
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [oauthDialog, pollDeviceOAuth, patch]);
+  }, [oauthDialog?.flowId, oauthDialog?.method, oauthDialog?.pollingError]);
+
+  // Setup can finish where this window cannot see it: a browser sign-in opened
+  // in another tab, or a create that failed after the server stored the account.
+  // The account showing up is the completion signal, so close the dialog that
+  // started the setup instead of leaving it open in front of the new account.
+  useEffect(() => {
+    const pending = pendingSetupRef.current;
+    if (!pending) return;
+    if (!completedSetupAccountId(accounts, pending.accountIds, pending.provider)) return;
+    pendingSetupRef.current = null;
+    closeOauthDialog();
+    closeModal();
+  }, [accounts]);
+
+  // Returning to the dashboard is the moment a sign-in finished in another tab
+  // becomes visible. Refresh the account list so the pending setup sees it
+  // without waiting for the next usage refresh.
+  useEffect(() => {
+    if (!showAddAccount || !onRefreshAccounts) return;
+    const refresh = () => {
+      if (document.hidden) return;
+      void onRefreshAccounts().catch(() => {});
+    };
+    window.addEventListener("focus", refresh);
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      window.removeEventListener("focus", refresh);
+      document.removeEventListener("visibilitychange", refresh);
+    };
+  }, [showAddAccount, onRefreshAccounts]);
 
   const selectProvider = useCallback((next: SetupProvider, nextSdk?: string) => {
     if (next === provider && (next !== "ai-sdk" || nextSdk === sdkProvider)) return;
@@ -678,6 +735,7 @@ export function AccountsTab(props: Props) {
   }, [providerStep]);
 
   const closeModal = () => {
+    pendingSetupRef.current = null;
     setShowAddAccount(false);
     setProviderStep(0);
     setProviderError("");
@@ -717,6 +775,7 @@ export function AccountsTab(props: Props) {
   };
 
   const closeOauthDialog = () => {
+    pendingSetupRef.current = null;
     setOauthDialog(null);
     sessionStorage.removeItem("multivibe-oauth-pending");
   };
@@ -751,6 +810,17 @@ export function AccountsTab(props: Props) {
     }
     if (options.method === "device" && (!verificationUrl || !userCode)) {
       throw new Error(t("Missing device code details from start response"));
+    }
+
+    // Remember which accounts already existed: the setup is over as soon as an
+    // account for this provider appears, whichever window finished the sign-in.
+    if (options.mode === "create") {
+      pendingSetupRef.current = {
+        provider: options.provider,
+        accountIds: new Set(accounts.map((account) => account.id)),
+      };
+    } else {
+      pendingSetupRef.current = null;
     }
 
     setOauthDialog({
@@ -816,6 +886,10 @@ export function AccountsTab(props: Props) {
     setIsSubmitting(true);
     try {
       const accountTarget = providerAccountTarget(provider, sdkProvider, openAIConnectionMode);
+      pendingSetupRef.current = {
+        provider: accountTarget.provider,
+        accountIds: new Set(accounts.map((account) => account.id)),
+      };
       await createAccount(providerMutationFields({
         provider: accountTarget.provider,
         sdkProvider: accountTarget.sdkProvider,

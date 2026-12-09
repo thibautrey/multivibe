@@ -2394,6 +2394,7 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
             completeOAuth={completeOAuth}
             oauthRedirectUri={oauthRedirectUri}
             onRefreshModels={refreshProviderModels}
+            onRefreshAccounts={loadBase}
             providerSetupRequest={providerSetupRequest}
             modelSetupTarget={modelSetupTarget}
             onModelSetupConsumed={() => { setModelSetupTarget(undefined); setProviderSetupRequest(0); }}
