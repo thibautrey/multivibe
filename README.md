@@ -9,10 +9,6 @@
 </p>
 
 <p align="center">
-  <strong>Run your own AI cloud.</strong>
-</p>
-
-<p align="center">
   <a href="https://github.com/thibautrey/multivibe/releases/latest"><img alt="Latest MultiVibe release" src="https://img.shields.io/github/v/release/thibautrey/multivibe?display_name=tag&amp;sort=semver&amp;style=flat-square&amp;color=147D72" /></a>
   <a href="https://github.com/thibautrey/multivibe/releases"><img alt="MultiVibe downloads" src="https://img.shields.io/github/downloads/thibautrey/multivibe/total?style=flat-square&amp;color=147D72" /></a>
   <a href="https://github.com/thibautrey/multivibe"><img alt="GitHub stars" src="https://img.shields.io/github/stars/thibautrey/multivibe?style=flat-square&amp;color=147D72" /></a>
@@ -21,8 +17,8 @@
 </p>
 
 <p align="center">
-  The open-source stack for running your own AI inference cloud.<br />
-  Connect provider accounts and local runtimes, route around quotas, and operate the control plane.
+  <strong>One endpoint for every AI subscription you already pay for.</strong><br />
+  Connect the accounts you already pay for, route around quotas, and never lose a coding session to a rate limit again.
 </p>
 
 <p align="center">
@@ -35,10 +31,49 @@
 
 
 <p align="center">
-  <a href="https://multivibe.cloud/docs/"><img src="./assets/screenshots/home.png" alt="Current MultiVibe Overview dashboard with fictional demo data" width="1100" /></a>
+  <img src="./assets/screenshots/routing.gif" alt="MultiVibe dashboard: per-account quota windows, headroom routing and request traces" width="1100" />
   <br />
-  <sub>Current dashboard · Fictional data from the local demo instance</sub>
+  <sub>Real dashboard, fictional demo data · per-account quota windows, headroom routing, per-request traces</sub>
 </p>
+
+## The problem
+
+You pay for ChatGPT, Claude, Copilot, Mistral, Qwen. Each one has its own key, its
+own opaque quota window, and its own way of failing mid-stream. When one runs out
+you switch accounts by hand — or you stop working.
+
+## What MultiVibe does
+
+**It knows what is left, and it routes on it.**
+
+- **One endpoint.** Responses, Chat Completions and Anthropic Messages, plus SSE,
+  WebSocket and Realtime. Point existing clients at `/v1`; nothing else changes.
+- **Quota-aware routing.** Reads the remaining headroom per account before
+  dispatch, fails over before the request dies, and redeems banked resets instead
+  of letting them expire.
+- **Per-person access.** A key per member, a cap per member, usage and cost per
+  member. Optional prepaid wallets and Stripe Connect if you bill for access.
+- **Yours.** Apache-2.0 and self-hosted: Docker Compose, Unraid, or a signed
+  macOS/Linux/Windows Host with a signed update feed and rollback.
+
+## Quick start
+
+```sh
+git clone https://github.com/thibautrey/multivibe.git
+cd multivibe
+cp .env.example .env    # set ADMIN_TOKEN and PROXY_API_KEY
+./scripts/deploy.sh     # dashboard → http://localhost:1455
+```
+
+```sh
+curl -H "Authorization: Bearer $MULTIVIBE_API_KEY" localhost:1455/v1/models
+```
+
+Requirements: Docker with Compose v2, Git, curl and Node.js 22+.
+
+> MultiVibe does not grant free access to anything. It operates accounts you are
+> entitled to use; the API-key and local-model paths are the ones we recommend
+> for anything beyond personal use.
 
 ## ✨ At a glance
 
