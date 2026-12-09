@@ -168,3 +168,55 @@ with the former 3650-day default therefore has to be reissued: move
 files exist the script never overwrites them; it only warns when the existing
 leaf is too long-lived to be accepted.
 
+## Capturing relay traffic
+
+The relay is a pass-through, so the shapes a real client sends to `chatgpt.com`
+can only be learned by recording them as they pass. Capture is off by default
+and opt-in per deployment:
+
+```env
+RELAY_TRACE_DIR=/data/relay-trace
+RELAY_TRACE_MAX_BODY_BYTES=65536
+```
+
+With a directory set, each relayed request appends one line to
+`relay-<UTC date>.jsonl` in that directory:
+
+```json
+{
+  "at": "2026-12-09T11:02:44.120Z",
+  "method": "POST",
+  "path": "/backend-api/conversation/init?x=1",
+  "status": 200,
+  "durationMs": 34,
+  "requestHeaders": {
+    "authorization": "Bearer <redacted>",
+    "chatgpt-account-id": "<redacted>",
+    "content-type": "application/json"
+  },
+  "requestBody": { "…": "parsed JSON when the caller sent JSON" },
+  "requestBodyBytes": 4096,
+  "requestBodyTruncated": false
+}
+```
+
+The record is built for format review, not replay:
+
+- `authorization`, `cookie`, `set-cookie`, `x-api-key`, `api-key`,
+  `cf-access-client-id`, `cf-access-client-secret`, `x-multivibe-internal-token`
+  and `chatgpt-account-id` keep their name and lose their value. The
+  authorization scheme (`Bearer`, `Basic`) survives because it is part of the
+  shape.
+- Bodies are parsed as JSON when they are valid JSON and cut at
+  `RELAY_TRACE_MAX_BODY_BYTES` otherwise; `requestBodyTruncated` says which
+  happened.
+- Files are created `0600`, one per UTC day, and a failed write drops the entry
+  instead of failing the relayed request. Nothing is written when
+  `RELAY_TRACE_DIR` is unset.
+- Only requests are captured. Response bodies stream through untouched and are
+  not recorded; status and duration are.
+
+Treat the directory as sensitive: it contains conversation prompts and account
+metadata even without credentials. Delete the files once the formats are
+documented.
+

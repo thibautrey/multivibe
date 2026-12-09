@@ -24,6 +24,7 @@ mod realtime_voice;
 mod systemone;
 mod token_refresh;
 mod backend_relay;
+mod relay_trace;
 
 // The request path is dominated by short-lived allocations (JSON trees, header
 // strings, SSE frames). mimalloc keeps per-thread arenas instead of the system
@@ -130,6 +131,10 @@ pub struct EdgeConfig {
     pub trace_journal_max_bytes: u64,
     pub trace_include_body: bool,
     pub trace_include_headers: bool,
+    /// Opt-in capture directory for relayed ChatGPT requests. Empty keeps the
+    /// relay capture off, and no file is ever created without it.
+    pub relay_trace_dir: Option<PathBuf>,
+    pub relay_trace_max_body_bytes: usize,
     pub request_body_limit: usize,
     pub realtime_body_limit: usize,
     /// Bodies at or above this many bytes are parsed on the blocking pool
@@ -270,6 +275,8 @@ impl Default for EdgeConfig {
             trace_journal_max_bytes: 0,
             trace_include_body: false,
             trace_include_headers: false,
+            relay_trace_dir: None,
+            relay_trace_max_body_bytes: relay_trace::DEFAULT_MAX_BODY_BYTES,
             request_body_limit: 100 * 1024 * 1024,
             realtime_body_limit: 2 * 1024 * 1024,
             blocking_json_threshold_bytes: 64 * 1024,
@@ -423,6 +430,13 @@ impl EdgeConfig {
                 .is_some_and(|value| value.eq_ignore_ascii_case("true")),
             trace_include_headers: env("TRACE_INCLUDE_HEADERS")
                 .is_some_and(|value| value.eq_ignore_ascii_case("true")),
+            relay_trace_dir: env("RELAY_TRACE_DIR")
+                .filter(|value| !value.trim().is_empty())
+                .map(PathBuf::from),
+            relay_trace_max_body_bytes: env("RELAY_TRACE_MAX_BODY_BYTES")
+                .and_then(|value| value.parse::<usize>().ok())
+                .filter(|value| *value > 0)
+                .unwrap_or(relay_trace::DEFAULT_MAX_BODY_BYTES),
             request_body_limit: request_body_limit.max(1),
             realtime_body_limit: 2 * 1024 * 1024,
             blocking_json_threshold_bytes,

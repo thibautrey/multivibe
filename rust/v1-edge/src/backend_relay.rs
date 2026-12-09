@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use std::time::Instant;
 use tokio::time::timeout;
 
-use crate::{EdgeConfig, EdgeState, trim_slashes};
+use crate::{EdgeConfig, EdgeState, relay_trace, trim_slashes};
 
 const HOP_BY_HOP_HEADERS: &[&str] = &[
     "connection",
@@ -149,6 +149,13 @@ async fn relay_request(
     );
     let is_usage = path_only == "/backend-api/wham/usage";
 
+    // Snapshot the caller's shape before the headers move into the upstream
+    // request. Credentials are redacted inside the recorder.
+    let trace_headers = config.relay_trace_dir.as_ref().map(|_| {
+        relay_trace::headers_value(request.headers().iter().filter_map(|(name, value)| {
+            Some((name.as_str(), value.to_str().ok()?))
+        }))
+    });
     let mut headers = HeaderMap::new();
     for (name, value) in request.headers() {
         let lower = name.as_str().to_ascii_lowercase();
@@ -180,6 +187,11 @@ async fn relay_request(
         }
     };
 
+    let traced_body = config
+        .relay_trace_dir
+        .as_ref()
+        .map(|_| relay_trace::body_value(&body, config.relay_trace_max_body_bytes));
+    let body_len = body.len();
     let mut builder = client
         .request(method.clone(), upstream_url.clone())
         .headers(headers);
@@ -222,6 +234,25 @@ async fn relay_request(
         "duration_ms": started.elapsed().as_millis() as u64,
         "usage_rewritten": rewrite_usage,
     }));
+
+    if let (Some(dir), Some(request_headers), Some((request_body, truncated))) = (
+        config.relay_trace_dir.clone(),
+        trace_headers,
+        traced_body,
+    ) {
+        let entry = relay_trace::Entry {
+            method: method.as_str().to_owned(),
+            path: path_and_query.clone(),
+            status: status.as_u16(),
+            duration_ms: started.elapsed().as_millis() as u64,
+            request_headers,
+            request_body,
+            request_body_bytes: body_len,
+            request_body_truncated: truncated,
+        };
+        // The capture is best effort and must never delay the relayed response.
+        tokio::spawn(async move { relay_trace::record(&dir, entry).await });
+    }
 
     if rewrite_usage {
         let raw = match timeout(config.backend_relay_timeout, upstream.bytes()).await {
@@ -409,6 +440,69 @@ mod tests {
             .map(|value| Body::from(value.to_owned()))
             .unwrap_or_else(Body::empty);
         relay_request(config, client, builder.body(body).unwrap()).await
+    }
+
+    #[tokio::test]
+    async fn captures_relayed_requests_only_when_a_directory_is_configured() {
+        let mock = MockState::default();
+        let (base, handle) = spawn_mock(mock).await;
+        let dir = std::env::temp_dir().join(format!(
+            "relay-capture-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut config = test_config(&base);
+        config.relay_trace_dir = Some(dir.clone());
+        let client = test_client();
+
+        let response = call(
+            &config,
+            &client,
+            "POST",
+            "/backend-api/conversation/init",
+            &[
+                ("authorization", "Bearer real-token"),
+                ("cookie", "session=abc"),
+                ("content-type", "application/json"),
+            ],
+            Some(r#"{"model":"gpt-5","messages":[]}"#),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        // The capture runs on its own task: poll briefly for the file.
+        let mut contents = String::new();
+        for _ in 0..100 {
+            if let Ok(entries) = std::fs::read_dir(&dir)
+                && let Some(Ok(entry)) = entries.into_iter().next()
+            {
+                contents = std::fs::read_to_string(entry.path()).unwrap();
+                if !contents.is_empty() {
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let line: serde_json::Value =
+            serde_json::from_str(contents.lines().next().expect("one captured line")).unwrap();
+        assert_eq!(line["method"], "POST");
+        assert_eq!(line["path"], "/backend-api/conversation/init");
+        assert_eq!(line["status"], StatusCode::UNAUTHORIZED.as_u16());
+        assert_eq!(line["requestHeaders"]["authorization"], "Bearer <redacted>");
+        assert_eq!(line["requestHeaders"]["cookie"], "<redacted>");
+        assert_eq!(line["requestBody"]["model"], "gpt-5");
+        assert!(!contents.contains("real-token"));
+        assert!(!contents.contains("session=abc"));
+
+        // Without the directory nothing is written, even for the same request.
+        let quiet = test_config(&base);
+        call(&quiet, &client, "POST", "/backend-api/me", &[], Some("{}")).await;
+        assert!(std::fs::read_dir(&dir).unwrap().count() == 1);
+        let _ = std::fs::remove_dir_all(&dir);
+        handle.abort();
     }
 
     #[tokio::test]
