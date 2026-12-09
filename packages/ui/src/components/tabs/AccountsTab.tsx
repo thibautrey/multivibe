@@ -21,7 +21,7 @@ import {
 import { tracksSubscriptionQuota } from "../../lib/accountQuota";
 import { providerAccess } from "../../lib/providerAccess";
 import { providerAccountTarget, type OpenAIConnectionMode } from "../../lib/providerConnection";
-import { completedSetupAccountId } from "../../lib/providerSetupCompletion";
+import { completedSetupAccountId, isActiveSetupFlow } from "../../lib/providerSetupCompletion";
 
 import { modelsExposedByAccount } from "../../lib/modelCatalog";
 import { AccountModelsSection } from "../AccountModelsSection";
@@ -33,6 +33,8 @@ import { createPortal } from "react-dom";
 import { t as translate, useT } from "../../i18n";
 
 const CODEX_QUOTA_RESET_FORECAST_URL = "https://www.willcodexquotareset.com/";
+/** A submitted setup that never reports back stops owning the dialog after this. */
+const PENDING_SETUP_TTL_MS = 10 * 60_000;
 
 type Props = {
   traceStats: TraceStats;
@@ -380,7 +382,7 @@ export function AccountsTab(props: Props) {
   const [isSavingEdit, setIsSavingEdit] = useState(false);
   const [oauthBusyId, setOauthBusyId] = useState<string | null>(null);
   const [oauthDialog, setOauthDialog] = useState<OAuthDialogState | null>(null);
-  const devicePollInFlight = useRef(false);
+  const devicePollFlow = useRef<string | null>(null);
   // A device flow outlives a render: the dashboard re-renders whenever an
   // account, model or usage refresh lands, and every callback from App is a new
   // function. Keeping the live values in refs lets one flow be polled to the end
@@ -389,8 +391,16 @@ export function AccountsTab(props: Props) {
   const pollDeviceOAuthRef = useRef(pollDeviceOAuth);
   const patchRef = useRef(patch);
   // Accounts that already existed when a setup was submitted, so the dialog can
-  // close as soon as the provider account it was creating appears.
-  const pendingSetupRef = useRef<{ provider: string; accountIds: Set<string> } | null>(null);
+  // close as soon as the provider account it was creating appears. The routing
+  // options are replayed on that path because the window that observed the
+  // account never ran the completion handler.
+  const pendingSetupRef = useRef<{
+    provider: string;
+    accountIds: Set<string>;
+    appliedAt: number;
+    priority?: number;
+    enabled?: boolean;
+  } | null>(null);
   useEffect(() => { oauthDialogRef.current = oauthDialog; }, [oauthDialog]);
   useEffect(() => { pollDeviceOAuthRef.current = pollDeviceOAuth; }, [pollDeviceOAuth]);
   useEffect(() => { patchRef.current = patch; }, [patch]);
@@ -554,8 +564,10 @@ export function AccountsTab(props: Props) {
 
     const tick = async () => {
       if (cancelled) return;
-      if (devicePollInFlight.current) { arm(); return; }
-      devicePollInFlight.current = true;
+      // One request per flow: an abandoned flow whose request never settles must
+      // not starve a sign-in started afterwards.
+      if (devicePollFlow.current === flowId) { arm(); return; }
+      devicePollFlow.current = flowId;
       try {
         console.log("[oauth-device] polling approval", { intervalSeconds });
         const result = await pollDeviceOAuthRef.current(flowId);
@@ -570,23 +582,20 @@ export function AccountsTab(props: Props) {
           const dialog = oauthDialogRef.current?.flowId === flowId
             ? oauthDialogRef.current
             : oauthDialog;
+          const activeFlowId = oauthDialogRef.current?.flowId ?? null;
           cancelled = true;
           const accountId = String(
             result?.account?.id ?? dialog.accountId ?? "",
           ).trim();
-          if (
-            dialog.mode === "create" &&
-            accountId &&
-            (capabilities.providerPriority && (dialog.pendingPriority ?? 0) !== 0 ||
-              dialog.pendingEnabled === false)
-          ) {
-            await patchRef.current(accountId, providerMutationFields({
-              priority: dialog.pendingPriority ?? 0,
-              enabled: dialog.pendingEnabled ?? true,
-            }, capabilities, "update"));
+          if (dialog.mode === "create") {
+            await applyPendingSetupOptions(dialog, accountId);
           }
-          closeOauthDialog();
-          closeModal();
+          // A result that lands after the user cancelled this flow and started
+          // another one must not close the newer dialog.
+          if (isActiveSetupFlow(activeFlowId, flowId)) {
+            closeOauthDialog();
+            closeModal();
+          }
           return;
         }
         intervalSeconds = Math.max(
@@ -610,7 +619,7 @@ export function AccountsTab(props: Props) {
           } : current,
         );
       } finally {
-        devicePollInFlight.current = false;
+        if (devicePollFlow.current === flowId) devicePollFlow.current = null;
         arm();
       }
     };
@@ -630,8 +639,14 @@ export function AccountsTab(props: Props) {
   useEffect(() => {
     const pending = pendingSetupRef.current;
     if (!pending) return;
-    if (!completedSetupAccountId(accounts, pending.accountIds, pending.provider)) return;
+    const accountId = completedSetupAccountId(accounts, pending.accountIds, pending.provider);
+    if (!accountId) {
+      // A setup the user moved on from must not close a later form.
+      if (Date.now() - pending.appliedAt > PENDING_SETUP_TTL_MS) pendingSetupRef.current = null;
+      return;
+    }
     pendingSetupRef.current = null;
+    void applyPendingSetupOptions(pending, accountId);
     closeOauthDialog();
     closeModal();
   }, [accounts]);
@@ -641,13 +656,24 @@ export function AccountsTab(props: Props) {
   // without waiting for the next usage refresh.
   useEffect(() => {
     if (!showAddAccount || !onRefreshAccounts) return;
+    let timer: number | undefined;
+    let inFlight = false;
     const refresh = () => {
       if (document.hidden) return;
-      void onRefreshAccounts().catch(() => {});
+      // Focus and visibilitychange both fire on the same return.
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        if (inFlight) return;
+        inFlight = true;
+        void onRefreshAccounts()
+          .catch(() => {})
+          .finally(() => { inFlight = false; });
+      }, 250);
     };
     window.addEventListener("focus", refresh);
     document.addEventListener("visibilitychange", refresh);
     return () => {
+      window.clearTimeout(timer);
       window.removeEventListener("focus", refresh);
       document.removeEventListener("visibilitychange", refresh);
     };
@@ -780,6 +806,33 @@ export function AccountsTab(props: Props) {
     sessionStorage.removeItem("multivibe-oauth-pending");
   };
 
+  // Replays the routing options chosen in the setup form when the account is
+  // discovered after the fact. The account already exists at this point, so a
+  // rejected update is logged instead of keeping the setup open.
+  const applyPendingSetupOptions = async (
+    setup: {
+      priority?: number;
+      enabled?: boolean;
+      pendingPriority?: number;
+      pendingEnabled?: boolean;
+    },
+    accountId: string,
+  ) => {
+    if (!accountId) return;
+    const priority = setup.priority ?? setup.pendingPriority ?? 0;
+    const enabled = setup.enabled ?? setup.pendingEnabled ?? true;
+    if (!(capabilities.providerPriority && priority !== 0) && enabled !== false) return;
+    try {
+      await patchRef.current(accountId, providerMutationFields(
+        { priority, enabled },
+        capabilities,
+        "update",
+      ));
+    } catch (error) {
+      console.error("[provider-setup] pending routing options failed", { error });
+    }
+  };
+
   const openOAuthDialog = async (options: {
     email: string;
     method: OAuthMethod;
@@ -818,6 +871,9 @@ export function AccountsTab(props: Props) {
       pendingSetupRef.current = {
         provider: options.provider,
         accountIds: new Set(accounts.map((account) => account.id)),
+        appliedAt: Date.now(),
+        priority: options.pendingPriority,
+        enabled: options.pendingEnabled,
       };
     } else {
       pendingSetupRef.current = null;
@@ -889,6 +945,7 @@ export function AccountsTab(props: Props) {
       pendingSetupRef.current = {
         provider: accountTarget.provider,
         accountIds: new Set(accounts.map((account) => account.id)),
+        appliedAt: Date.now(),
       };
       await createAccount(providerMutationFields({
         provider: accountTarget.provider,
@@ -1034,16 +1091,8 @@ export function AccountsTab(props: Props) {
       const accountId = String(
         result?.account?.id ?? oauthDialog.accountId ?? "",
       ).trim();
-      if (
-        oauthDialog.mode === "create" &&
-        accountId &&
-        (capabilities.providerPriority && (oauthDialog.pendingPriority ?? 0) !== 0 ||
-          oauthDialog.pendingEnabled === false)
-      ) {
-        await patch(accountId, providerMutationFields({
-          priority: oauthDialog.pendingPriority ?? 0,
-          enabled: oauthDialog.pendingEnabled ?? true,
-        }, capabilities, "update"));
+      if (oauthDialog.mode === "create") {
+        await applyPendingSetupOptions(oauthDialog, accountId);
       }
       closeOauthDialog();
       closeModal();

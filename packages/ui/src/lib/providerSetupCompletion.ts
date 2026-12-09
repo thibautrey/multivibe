@@ -28,3 +28,17 @@ export function completedSetupAccountId(
       (account.provider ?? "openai") === provider,
   )?.id;
 }
+
+/**
+ * True when a completion result still belongs to the dialog on screen.
+ *
+ * A poll can land after the user cancelled the flow and started another
+ * sign-in; that late result must not close the newer dialog. No active flow
+ * means the watcher already closed it, so closing again is harmless.
+ */
+export function isActiveSetupFlow(
+  activeFlowId: string | null | undefined,
+  flowId: string,
+): boolean {
+  return activeFlowId == null || activeFlowId === flowId;
+}
