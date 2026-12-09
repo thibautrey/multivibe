@@ -693,6 +693,12 @@ pub struct UsageWindow {
     pub window_seconds: Option<u64>,
 }
 
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct UsageBalance {
+    pub remaining: Option<f64>,
+    pub unit: Option<String>,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct UsageSnapshot {
@@ -700,6 +706,7 @@ pub struct UsageSnapshot {
     pub secondary: Option<UsageWindow>,
     pub monthly: Option<UsageWindow>,
     pub credits: Option<UsageWindow>,
+    pub balance: Option<UsageBalance>,
     pub fetched_at: Option<u64>,
 }
 
@@ -1636,6 +1643,11 @@ fn readable_when_exhausted(path: &str) -> bool {
             | "/v1/notifications"
             | "/v1/notifications/stream"
             | "/backend-api/wham/usage"
+            | "/backend-api/codex/usage"
+            | "/api/codex/usage"
+            | "/wham/usage"
+            | "/codex/usage"
+            | "/v1/usage/me"
             | "/api/oauth/usage"
             | "/user/balance"
             | "/key/info"
@@ -2515,6 +2527,14 @@ fn remaining_percent(value: Option<&UsageWindow>) -> Option<f64> {
     usage_percent(value).map(|used| 100.0 - used)
 }
 
+/// The accounts whose usage a member may see: the shared pool plus their own.
+fn account_in_scope(account: &Account, user_id: Option<&str>) -> bool {
+    account.enabled
+        && account.local_runtime.is_none()
+        && account.multivibe_cloud != Some(true)
+        && (account.owner_id.is_none() || account.owner_id.as_deref() == user_id)
+}
+
 /// Remaining share of one provider window across the accounts this caller may
 /// use. The minimum is the headroom routing itself would consider.
 fn quota_remaining_for(
@@ -2525,12 +2545,7 @@ fn quota_remaining_for(
     store
         .accounts
         .iter()
-        .filter(|account| {
-            account.enabled
-                && account.local_runtime.is_none()
-                && account.multivibe_cloud != Some(true)
-                && (account.owner_id.is_none() || account.owner_id.as_deref() == user_id)
-        })
+        .filter(|account| account_in_scope(account, user_id))
         .filter_map(|account| {
             let usage = account.usage.as_ref()?;
             let window = window(usage)?;
@@ -2538,6 +2553,60 @@ fn quota_remaining_for(
             Some((remaining, window.reset_at))
         })
         .min_by(|left, right| left.0.partial_cmp(&right.0).unwrap_or(Ordering::Equal))
+}
+
+/// The binding window for one Codex quota family: remaining share, the length
+/// the provider reported (falling back to the canonical duration), and reset.
+fn codex_window_for(
+    store: &StoreFile,
+    user_id: Option<&str>,
+    window: for<'a> fn(&'a UsageSnapshot) -> Option<&'a UsageWindow>,
+    fallback_seconds: u64,
+) -> Option<(f64, u64, Option<u64>)> {
+    store
+        .accounts
+        .iter()
+        .filter(|account| account_in_scope(account, user_id))
+        .filter_map(|account| {
+            let usage = account.usage.as_ref()?;
+            let window = window(usage)?;
+            let remaining = remaining_percent(Some(window))?;
+            Some((
+                remaining,
+                window.window_seconds.unwrap_or(fallback_seconds),
+                window.reset_at,
+            ))
+        })
+        .min_by(|left, right| left.0.partial_cmp(&right.0).unwrap_or(Ordering::Equal))
+}
+
+/// USD the caller can still spend: provider balances plus the prepaid wallet.
+fn codex_credit_balance_usd(store: &StoreFile, user_id: Option<&str>) -> f64 {
+    let provider: f64 = store
+        .accounts
+        .iter()
+        .filter(|account| account_in_scope(account, user_id))
+        .filter_map(|account| {
+            let balance = account.usage.as_ref()?.balance.as_ref()?;
+            let unit = balance.unit.as_deref()?.trim();
+            if !unit.eq_ignore_ascii_case("USD") {
+                return None;
+            }
+            balance.remaining
+        })
+        .sum();
+    let wallet = user_id
+        .and_then(|id| {
+            store
+                .users
+                .iter()
+                .find(|user| user.get("id").and_then(Value::as_str) == Some(id))
+        })
+        .and_then(|user| user.get("walletUsd"))
+        .and_then(Value::as_f64)
+        .filter(|value| value.is_finite())
+        .unwrap_or(0.0);
+    (provider + wallet).max(0.0)
 }
 
 /// Proprietary quota headers for every successful inference response. They
@@ -2551,12 +2620,16 @@ fn apply_quota_surface_headers(
 ) {
     // A provider response is copied verbatim by the transport. Remove any
     // header that could impersonate the accounting surface before inserting
-    // the values MultiVibe actually owns.
+    // the values MultiVibe actually owns. That includes the Codex quota family:
+    // a shared upstream account answers with its own `x-codex-*` values, and
+    // presenting them as this member's quota would leak another account.
     let injected: Vec<HeaderName> = response
         .headers()
         .keys()
         .filter(|name| {
-            name.as_str() == "x-multivibe-plan" || name.as_str().starts_with("x-multivibe-quota-")
+            name.as_str() == "x-multivibe-plan"
+                || name.as_str().starts_with("x-multivibe-quota-")
+                || name.as_str().starts_with("x-codex-")
         })
         .cloned()
         .collect();
@@ -2571,6 +2644,14 @@ fn apply_quota_surface_headers(
             response
                 .headers_mut()
                 .insert(HeaderName::from_static(name), value);
+        }
+    };
+    let insert_named = |response: &mut Response, name: &str, value: String| {
+        if let (Ok(name), Ok(value)) = (
+            HeaderName::try_from(name),
+            HeaderValue::from_str(&value),
+        ) {
+            response.headers_mut().insert(name, value);
         }
     };
     if let Some(name) = user_id
@@ -2617,6 +2698,57 @@ fn apply_quota_surface_headers(
             );
         }
     }
+    // Codex reads its quota family from every model response
+    // (`codex-rs/codex-api/src/rate_limits.rs`): used percent, window length in
+    // minutes and reset in Unix seconds. The values mirror the WHAM document,
+    // and a window nobody reported stays absent rather than reading as zero.
+    let codex_windows: [(&str, for<'a> fn(&'a UsageSnapshot) -> Option<&'a UsageWindow>, u64); 2] = [
+        (
+            "primary",
+            |usage: &UsageSnapshot| usage.primary.as_ref(),
+            5 * 60 * 60,
+        ),
+        (
+            "secondary",
+            |usage: &UsageSnapshot| usage.secondary.as_ref(),
+            7 * 24 * 60 * 60,
+        ),
+    ];
+    for (name, pick, fallback) in codex_windows {
+        let Some((remaining, window_seconds, reset_at)) =
+            codex_window_for(store, user_id, pick, fallback)
+        else {
+            continue;
+        };
+        let used = (100.0 - remaining).clamp(0.0, 100.0);
+        insert_named(
+            response,
+            &format!("x-codex-{name}-used-percent"),
+            format!("{used:.2}"),
+        );
+        insert_named(
+            response,
+            &format!("x-codex-{name}-window-minutes"),
+            ((window_seconds + 30) / 60).to_string(),
+        );
+        if let Some(reset_at) = reset_at {
+            insert_named(
+                response,
+                &format!("x-codex-{name}-reset-at"),
+                (reset_at / 1000).to_string(),
+            );
+        }
+    }
+    // Codex ignores a credits block unless both booleans are present, so the
+    // three headers are always written together.
+    let balance = codex_credit_balance_usd(store, user_id);
+    insert_named(
+        response,
+        "x-codex-credits-has-credits",
+        (balance > 0.0).to_string(),
+    );
+    insert_named(response, "x-codex-credits-unlimited", "false".to_owned());
+    insert_named(response, "x-codex-credits-balance", format!("{balance:.2}"));
 }
 
 fn account_headroom(account: &Account) -> Option<f64> {
@@ -20802,8 +20934,15 @@ fn build_base_router(state: &EdgeState) -> Router<EdgeState> {
         .route("/v1/quota", get(quota_surface_proxy))
         .route("/v1/subscription", get(quota_surface_proxy))
         .route("/v1/usage", get(quota_surface_proxy))
+        // The endpoint a Codex custom provider reads through `usage_url`.
+        .route("/v1/usage/me", get(quota_surface_proxy))
         .route("/v1/key", get(quota_surface_proxy))
         .route("/v1/credits", get(quota_surface_proxy))
+        // Alias paths a Codex build may probe for the WHAM document. They are
+        // distinct routes, not redirects: Codex rejects redirects outright.
+        .route("/api/codex/usage", get(quota_surface_proxy))
+        .route("/wham/usage", get(quota_surface_proxy))
+        .route("/codex/usage", get(quota_surface_proxy))
         // OpenCode provisioning and client notifications are rendered by the
         // control plane; the edge only authorizes the key before relaying.
         .route("/v1/opencode/config", get(quota_surface_proxy))
@@ -20853,6 +20992,9 @@ pub fn build_router(state: EdgeState) -> Router {
         // clients that probe the Codex path have a chance to work. The TLS
         // relay keeps its own pass-through route and is unaffected.
         .route("/backend-api/wham/usage", get(quota_surface_proxy))
+        // The `/backend-api` sibling is public-only too: the TLS relay keeps
+        // forwarding `/backend-api/*` untouched.
+        .route("/backend-api/codex/usage", get(quota_surface_proxy))
         .with_state(state)
 }
 
@@ -21153,6 +21295,7 @@ mod tests {
         first.usage = Some(UsageSnapshot {
             primary: Some(UsageWindow { used_percent: Some(30.0), reset_at: Some(1_800_000_000_000), window_seconds: Some(18_000) }),
             secondary: Some(UsageWindow { used_percent: Some(60.0), reset_at: None, window_seconds: Some(604_800) }),
+            balance: Some(UsageBalance { remaining: Some(12.5), unit: Some("USD".to_owned()) }),
             ..UsageSnapshot::default()
         });
         let mut other = account("quota-other");
@@ -21162,7 +21305,7 @@ mod tests {
             ..UsageSnapshot::default()
         });
         let mut store = store_with_accounts(vec![first, other]);
-        store.users = vec![json!({"id": "usr_member", "plan": {"name": "Pro"}})];
+        store.users = vec![json!({"id": "usr_member", "plan": {"name": "Pro"}, "walletUsd": 4.0})];
         let mut response = Response::new(Body::empty());
         response
             .headers_mut()
@@ -21170,6 +21313,15 @@ mod tests {
         response.headers_mut().insert(
             "x-multivibe-quota-5h-remaining-percent",
             HeaderValue::from_static("100.00"),
+        );
+        // A shared upstream account answers with its own Codex quota family.
+        response.headers_mut().insert(
+            "x-codex-primary-used-percent",
+            HeaderValue::from_static("99"),
+        );
+        response.headers_mut().insert(
+            "x-codex-secondary-reset-at",
+            HeaderValue::from_static("1"),
         );
         apply_quota_surface_headers(&mut response, &store, Some("usr_member"));
         assert_eq!(response.headers()["x-multivibe-plan"], "Pro");
@@ -21185,6 +21337,53 @@ mod tests {
             response.headers()["x-multivibe-quota-5h-reset"],
             "2027-01-15T08:00:00Z"
         );
+        // The Codex family describes this member's binding window, never the
+        // upstream account's, and keeps the upstream reset out of the way.
+        assert_eq!(response.headers()["x-codex-primary-used-percent"], "30.00");
+        assert_eq!(response.headers()["x-codex-primary-window-minutes"], "300");
+        assert_eq!(
+            response.headers()["x-codex-primary-reset-at"],
+            (1_800_000_000_000_u64 / 1000).to_string()
+        );
+        assert_eq!(response.headers()["x-codex-secondary-used-percent"], "60.00");
+        assert_eq!(
+            response.headers()["x-codex-secondary-window-minutes"],
+            "10080"
+        );
+        assert!(response.headers().get("x-codex-secondary-reset-at").is_none());
+        assert_eq!(response.headers()["x-codex-credits-has-credits"], "true");
+        assert_eq!(response.headers()["x-codex-credits-unlimited"], "false");
+        assert_eq!(response.headers()["x-codex-credits-balance"], "16.50");
+    }
+
+    #[test]
+    fn usage_aliases_stay_readable_when_the_allowance_is_spent() {
+        for path in [
+            "/v1/usage/me",
+            "/backend-api/wham/usage",
+            "/backend-api/codex/usage",
+            "/api/codex/usage",
+            "/wham/usage",
+            "/codex/usage",
+        ] {
+            assert!(readable_when_exhausted(path), "{path}");
+        }
+        assert!(!readable_when_exhausted("/v1/responses"));
+    }
+
+    #[test]
+    fn codex_headers_omit_windows_nobody_reported() {        let store = store_with_accounts(vec![]);
+        let mut response = Response::new(Body::empty());
+        apply_quota_surface_headers(&mut response, &store, None);
+        assert!(response.headers().get("x-codex-primary-used-percent").is_none());
+        assert!(response.headers().get("x-codex-secondary-used-percent").is_none());
+        // Both booleans are mandatory for Codex to read the credits block.
+        assert_eq!(
+            response.headers()["x-codex-credits-has-credits"],
+            "false"
+        );
+        assert_eq!(response.headers()["x-codex-credits-unlimited"], "false");
+        assert_eq!(response.headers()["x-codex-credits-balance"], "0.00");
     }
 
     #[tokio::test]
@@ -21251,6 +21450,32 @@ mod tests {
             }))
             .route("/v1internal:retrieveUserQuota", post(|| async {
                 Json(json!({"buckets": []}))
+            }))
+            .route("/v1/usage/me", get(|| async {
+                Json(json!({
+                    "reached": false,
+                    "usage_periods": [{
+                        "period": "month",
+                        "period_start": 1_793_491_200,
+                        "period_end": 1_796_083_200,
+                        "current_usage_amount": {"amount": "12.34", "unit": "usd"},
+                        "effective_usage_limit": null
+                    }]
+                }))
+            }))
+            // Aliases answer with the same document; the edge must reach them
+            // directly instead of redirecting, because Codex rejects redirects.
+            .route("/backend-api/codex/usage", get(|| async {
+                Json(json!({"plan_type": "pro", "rate_limit": {"allowed": true}}))
+            }))
+            .route("/api/codex/usage", get(|| async {
+                Json(json!({"plan_type": "pro", "rate_limit": {"allowed": true}}))
+            }))
+            .route("/wham/usage", get(|| async {
+                Json(json!({"plan_type": "pro", "rate_limit": {"allowed": true}}))
+            }))
+            .route("/codex/usage", get(|| async {
+                Json(json!({"plan_type": "pro", "rate_limit": {"allowed": true}}))
             }));
         let (runtime_url, runtime_task) = start_server(runtime).await;
         let store_path = temporary_path("quota-surface-store");
@@ -21306,6 +21531,33 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(gemini.status(), StatusCode::OK);
+
+        for path in [
+            "/backend-api/codex/usage",
+            "/api/codex/usage",
+            "/wham/usage",
+            "/codex/usage",
+        ] {
+            let alias = client
+                .get(format!("{url}{path}"))
+                .bearer_auth("secret")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(alias.status(), StatusCode::OK, "{path}");
+            assert_eq!(alias.json::<Value>().await.unwrap()["plan_type"], "pro");
+        }
+
+        let spend = client
+            .get(format!("{url}/v1/usage/me"))
+            .bearer_auth("secret")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(spend.status(), StatusCode::OK);
+        let spend = spend.json::<Value>().await.unwrap();
+        assert_eq!(spend["usage_periods"][0]["period"], "month");
+        assert_eq!(spend["usage_periods"][0]["effective_usage_limit"], Value::Null);
 
         let unknown = client
             .get(format!("{url}/v1/not-a-quota-route"))

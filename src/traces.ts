@@ -1644,10 +1644,15 @@ export function isHiddenTraceRoute(route: string | undefined): boolean {
     // or the stats history with diagnostic traffic.
     pathOnly === "/v1/quota" ||
     pathOnly === "/v1/usage" ||
+    pathOnly === "/v1/usage/me" ||
     pathOnly === "/v1/subscription" ||
     pathOnly === "/v1/key" ||
     pathOnly === "/v1/credits" ||
     pathOnly === "/backend-api/wham/usage" ||
+    pathOnly === "/backend-api/codex/usage" ||
+    pathOnly === "/api/codex/usage" ||
+    pathOnly === "/wham/usage" ||
+    pathOnly === "/codex/usage" ||
     pathOnly === "/api/oauth/usage" ||
     pathOnly === "/user/balance" ||
     pathOnly === "/key/info" ||
