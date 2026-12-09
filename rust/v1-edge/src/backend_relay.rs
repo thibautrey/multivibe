@@ -152,8 +152,13 @@ async fn relay_request(
     // Snapshot the caller's shape before the headers move into the upstream
     // request. Credentials are redacted inside the recorder.
     let trace_headers = config.relay_trace_dir.as_ref().map(|_| {
-        relay_trace::headers_value(request.headers().iter().filter_map(|(name, value)| {
-            Some((name.as_str(), value.to_str().ok()?))
+        relay_trace::headers_value(request.headers().iter().map(|(name, value)| {
+            // Keep the header visible even when its bytes are not text: a
+            // reviewer must be able to tell "absent" from "unreadable".
+            (
+                name.as_str(),
+                value.to_str().unwrap_or("<non-utf8>"),
+            )
         }))
     });
     let mut headers = HeaderMap::new();
@@ -236,22 +241,27 @@ async fn relay_request(
     }));
 
     if let (Some(dir), Some(request_headers), Some((request_body, truncated))) = (
-        config.relay_trace_dir.clone(),
+        config.relay_trace_dir.as_deref(),
         trace_headers,
         traced_body,
     ) {
-        let entry = relay_trace::Entry {
-            method: method.as_str().to_owned(),
-            path: path_and_query.clone(),
-            status: status.as_u16(),
-            duration_ms: started.elapsed().as_millis() as u64,
-            request_headers,
-            request_body,
-            request_body_bytes: body_len,
-            request_body_truncated: truncated,
-        };
-        // The capture is best effort and must never delay the relayed response.
-        tokio::spawn(async move { relay_trace::record(&dir, entry).await });
+        // Parameter values are never captured: some clients carry a token in
+        // the query, and the shape of a call is its keys.
+        let query_keys = relay_trace::query_keys(uri.query());
+        relay_trace::record(
+            dir,
+            relay_trace::Entry {
+                method: method.as_str().to_owned(),
+                path: path_only.clone(),
+                query_keys,
+                status: status.as_u16(),
+                duration_ms: started.elapsed().as_millis() as u64,
+                request_headers,
+                request_body,
+                request_body_bytes: body_len,
+                request_body_truncated: truncated,
+            },
+        );
     }
 
     if rewrite_usage {
@@ -462,46 +472,87 @@ mod tests {
             &config,
             &client,
             "POST",
-            "/backend-api/conversation/init",
+            "/backend-api/conversation/init?token=query-secret&tenant=acme",
             &[
                 ("authorization", "Bearer real-token"),
                 ("cookie", "session=abc"),
+                ("x-openai-attestation", "attest-secret"),
                 ("content-type", "application/json"),
             ],
-            Some(r#"{"model":"gpt-5","messages":[]}"#),
+            Some(r#"{"model":"gpt-5","messages":[],"access_token":"body-secret"}"#),
         )
         .await;
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 
-        // The capture runs on its own task: poll briefly for the file.
+        // The capture runs on its own task: poll until a complete line lands.
         let mut contents = String::new();
-        for _ in 0..100 {
+        for _ in 0..500 {
             if let Ok(entries) = std::fs::read_dir(&dir)
                 && let Some(Ok(entry)) = entries.into_iter().next()
+                && let Ok(read) = std::fs::read_to_string(entry.path())
+                && read.ends_with('\n')
             {
-                contents = std::fs::read_to_string(entry.path()).unwrap();
-                if !contents.is_empty() {
-                    break;
-                }
+                contents = read;
+                break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        let line: serde_json::Value =
-            serde_json::from_str(contents.lines().next().expect("one captured line")).unwrap();
+        let line: serde_json::Value = serde_json::from_str(
+            contents
+                .lines()
+                .next()
+                .expect("a relay trace entry must be written"),
+        )
+        .unwrap();
         assert_eq!(line["method"], "POST");
+        // The path is recorded without its query, and only the keys remain.
         assert_eq!(line["path"], "/backend-api/conversation/init");
+        assert_eq!(line["queryKeys"][0], "tenant");
+        assert_eq!(line["queryKeys"][1], "token");
         assert_eq!(line["status"], StatusCode::UNAUTHORIZED.as_u16());
         assert_eq!(line["requestHeaders"]["authorization"], "Bearer <redacted>");
         assert_eq!(line["requestHeaders"]["cookie"], "<redacted>");
+        assert_eq!(line["requestHeaders"]["x-openai-attestation"], "<redacted>");
         assert_eq!(line["requestBody"]["model"], "gpt-5");
-        assert!(!contents.contains("real-token"));
-        assert!(!contents.contains("session=abc"));
+        assert_eq!(line["requestBody"]["access_token"], "<redacted>");
+        for secret in ["real-token", "session=abc", "query-secret", "attest-secret", "body-secret"] {
+            assert!(!contents.contains(secret), "{secret}");
+        }
 
-        // Without the directory nothing is written, even for the same request.
+        // A second directory must stay empty: without configuration nothing is
+        // created, and the same request still reaches upstream.
+        let quiet_dir = dir.with_extension("off");
         let quiet = test_config(&base);
         call(&quiet, &client, "POST", "/backend-api/me", &[], Some("{}")).await;
-        assert!(std::fs::read_dir(&dir).unwrap().count() == 1);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!quiet_dir.exists());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+
         let _ = std::fs::remove_dir_all(&dir);
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn an_unwritable_capture_directory_never_breaks_the_relay() {
+        let mock = MockState::default();
+        let (base, handle) = spawn_mock(mock).await;
+        // Point the capture at a path that is a file, so the directory can
+        // never be created.
+        let dir = std::env::temp_dir().join(format!(
+            "relay-capture-file-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&dir, b"not a directory").unwrap();
+        let mut config = test_config(&base);
+        config.relay_trace_dir = Some(dir.clone());
+
+        let response = call(&config, &test_client(), "GET", "/backend-api/me", &[], None).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let _ = std::fs::remove_file(&dir);
         handle.abort();
     }
 
