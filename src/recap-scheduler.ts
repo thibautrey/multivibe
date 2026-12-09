@@ -14,8 +14,10 @@ export type RecapRunOutcome = {
   /**
    * `not_configured` means the relay is disabled or incomplete: the period is
    * not remembered, so a later tick retries once the mailbox works.
+   * `no_plans` means the instance has nothing to offer yet: the period stays
+   * open so publishing a plan later in the catch-up window still sends.
    */
-  skipped?: "not_configured";
+  skipped?: "not_configured" | "no_plans";
 };
 
 /**

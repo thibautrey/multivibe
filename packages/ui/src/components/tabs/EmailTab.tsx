@@ -25,6 +25,7 @@ const EMAIL_TYPE_LABELS: Record<string, string> = {
   onboarding_first_request: "Onboarding · first request",
   onboarding_explore_features: "Onboarding · features",
   weekly_digest: "Weekly recap",
+  subscription_offer: "Subscription offer",
   yearly_recap: "Year in review",
   member_invite: "Member invitation",
   password_reset: "Password reset",

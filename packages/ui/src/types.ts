@@ -789,6 +789,8 @@ export type DashboardUser = {
   productTips: boolean;
   /** False when the member opted out of the weekly and yearly usage recaps. */
   weeklyRecap: boolean;
+  /** False when the member opted out of promotional subscription offers. */
+  subscriptionOffers: boolean;
   /** Low-balance alert preference, resolved to the $5 default when unset. */
   lowBalanceAlert: { enabled: boolean; thresholdUsd: number };
   /** Auto top-up policy, with the threshold resolved to its default. */

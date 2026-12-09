@@ -28,6 +28,8 @@ export type AccountUpdateInput = {
   productTips?: unknown;
   /** Opt in or out of the weekly and yearly usage recaps. */
   weeklyRecap?: unknown;
+  /** Opt in or out of promotional subscription offers. */
+  subscriptionOffers?: unknown;
   /**
    * Low-balance email alert. `enabled` toggles it and `thresholdUsd` moves the
    * USD amount; omitted fields keep their current value.
@@ -132,6 +134,23 @@ export async function updateOwnAccount(
       if (wantsRecap) delete next.optedOutAt;
       else next.optedOutAt = Date.now();
       patch.weeklyEmails = next;
+    }
+  }
+
+  if (input.subscriptionOffers !== undefined) {
+    if (typeof input.subscriptionOffers !== "boolean") {
+      return { ok: false, status: 400, error: "invalid_subscription_offers" };
+    }
+    const wantsOffers = input.subscriptionOffers;
+    const optedOut = Boolean(user.subscriptionOffers?.optedOutAt);
+    // The token and the delivered week survive an opt-out, so turning offers
+    // back on resumes the schedule without breaking old unsubscribe links.
+    if (wantsOffers === optedOut) {
+      const current = user.subscriptionOffers ?? {};
+      const next = { ...current };
+      if (wantsOffers) delete next.optedOutAt;
+      else next.optedOutAt = Date.now();
+      patch.subscriptionOffers = next;
     }
   }
 

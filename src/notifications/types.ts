@@ -117,6 +117,30 @@ export type NotificationPayloads = {
     tokensRankMonth?: TokenRankSummary;
   };
   /**
+   * Promotional monthly offer for members still billed pay-as-you-go, showing
+   * what an enabled plan would have cost against their own usage. The numbers
+   * are an estimate from the analytics index and the plan's published price.
+   */
+  subscription_offer: {
+    /** Absolute http(s) link override; defaults to the pricing page. */
+    ctaUrl?: string;
+    /** Absolute http(s) one-click unsubscribe link for subscription offers. */
+    unsubscribeUrl?: string;
+    /** Human label for the covered window, computed by the nudge engine. */
+    periodLabel: string;
+    /** Days of usage compared, normally 28. */
+    windowDays: number;
+    requests: number;
+    tokensTotal: number;
+    /** Pay-as-you-go spend over the window, in USD. */
+    costUsd: number;
+    planName: string;
+    /** Published monthly price of the recommended plan, in USD. */
+    planPriceUsd: number;
+    /** `costUsd` minus `planPriceUsd`, in USD. */
+    savingsUsd: number;
+  };
+  /**
    * Annual usage recap, sent on December 24 to members who used the API during
    * the year. It replaces nothing: the regular weekly recap keeps its own
    * schedule.

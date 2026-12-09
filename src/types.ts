@@ -700,6 +700,22 @@ export type UserWeeklyDigestEmails = {
 };
 
 /**
+ * Per-member state of the promotional subscription offers.
+ *
+ * Offers are opt-out and separate from usage recaps and product tips, so a
+ * member can stop them without losing either. `lastSentFor` is the ISO instant
+ * of the offer already delivered, which makes the monthly run idempotent across
+ * restarts and repeated scheduler ticks. The token authenticates the one-click
+ * unsubscribe link and is written before the first send so the footer link
+ * works as soon as the message arrives.
+ */
+export type UserSubscriptionOffers = {
+  lastSentFor?: string;
+  optedOutAt?: number;
+  token?: string;
+};
+
+/**
  * Per-member low-balance email preference and state.
  *
  * The alert is on by default at `DEFAULT_LOW_BALANCE_THRESHOLD_USD`. `optedOutAt`
@@ -772,6 +788,8 @@ export type User = {
   onboardingEmails?: UserOnboardingEmails;
   /** Weekly usage recap state; absent means no recap sent and no opt-out. */
   weeklyEmails?: UserWeeklyDigestEmails;
+  /** Promotional subscription offers state; absent means no offer and no opt-out. */
+  subscriptionOffers?: UserSubscriptionOffers;
   /** Low-balance email preference and state; absent means on at the default. */
   lowBalanceEmails?: UserLowBalanceEmails;
   /** Automatic top-up policy and attempt state; absent means disabled. */
@@ -814,6 +832,8 @@ export type PublicUser = {
   productTips: boolean;
   /** False when the member opted out of the weekly usage recap. */
   weeklyRecap: boolean;
+  /** False when the member opted out of promotional subscription offers. */
+  subscriptionOffers: boolean;
   /** Low-balance alert preference, resolved to the $5 default when unset. */
   lowBalanceAlert: { enabled: boolean; thresholdUsd: number };
   /** Auto top-up policy, with the threshold resolved to its default. */

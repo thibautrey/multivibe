@@ -169,6 +169,52 @@ test("the weekly recap rejects a value that is not a boolean", async (t) => {
   );
 });
 
+test("subscription offers can be turned off and on without losing their token", async (t) => {
+  const { store, user } = await makeStore(t);
+  await store.patchUser(user.id, {
+    subscriptionOffers: {
+      lastSentFor: "2026-12-07T08:00:00.000Z",
+      token: "offer-unsubscribe-token-value",
+    },
+  });
+
+  const off = await updateOwnAccount(store, user.id, {
+    subscriptionOffers: false,
+  });
+  assert.equal(off.ok, true);
+  if (!off.ok) return;
+  assert.ok(off.user.subscriptionOffers?.optedOutAt);
+  assert.equal(
+    off.user.subscriptionOffers?.lastSentFor,
+    "2026-12-07T08:00:00.000Z",
+  );
+  assert.equal(
+    off.user.subscriptionOffers?.token,
+    "offer-unsubscribe-token-value",
+  );
+  assert.equal(publicUser(off.user).subscriptionOffers, false);
+
+  const on = await updateOwnAccount(store, user.id, {
+    subscriptionOffers: true,
+  });
+  assert.equal(on.ok, true);
+  if (!on.ok) return;
+  assert.equal(on.user.subscriptionOffers?.optedOutAt, undefined);
+  assert.equal(
+    on.user.subscriptionOffers?.token,
+    "offer-unsubscribe-token-value",
+  );
+  assert.equal(publicUser(on.user).subscriptionOffers, true);
+});
+
+test("subscription offers reject a value that is not a boolean", async (t) => {
+  const { store, user } = await makeStore(t);
+  assert.deepEqual(
+    await updateOwnAccount(store, user.id, { subscriptionOffers: "yes" }),
+    { ok: false, status: 400, error: "invalid_subscription_offers" },
+  );
+});
+
 test("the low-balance alert defaults to $5 and a member can change it", async (t) => {
   const { store, user } = await makeStore(t);
   assert.deepEqual(publicUser((await store.findUser(user.id))!).lowBalanceAlert, {
