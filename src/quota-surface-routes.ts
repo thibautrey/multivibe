@@ -5,7 +5,9 @@ import { bearerTokenFromAuthorization } from "./string-utils.js";
 import type { User } from "./types.js";
 import {
   buildQuotaSurface,
+  CODEX_USAGE_PATHS,
   renderAnthropicOAuthUsage,
+  renderCodexProviderUsage,
   renderCodexWhamUsage,
   renderCopilotUser,
   renderDeepSeekBalance,
@@ -149,10 +151,36 @@ export function createQuotaSurfaceRouter(
     "/v1/subscription",
     withSurface((surface) => renderNativeSubscription(surface)),
   );
-  router.get(
-    "/backend-api/wham/usage",
-    withSurface((surface) => renderCodexWhamUsage(surface)),
-  );
+  // Codex reads the same usage document from several paths depending on the
+  // build and the base URL. Each one answers 200 directly: Codex rejects
+  // redirects, so these are routes and not a redirect to the WHAM path.
+  for (const path of CODEX_USAGE_PATHS) {
+    router.get(
+      path,
+      withSurface((surface) => renderCodexWhamUsage(surface)),
+    );
+  }
+  router.get("/v1/usage/me", (req, res) => {
+    const identity = resolveQuotaIdentity(options.store, options, tokenFromRequest(req));
+    if (!identity) return unauthorized(res);
+    const surface = buildQuotaSurface(surfaceStore(options.store), identity, now());
+    res.set("cache-control", "no-store");
+    const body = renderCodexProviderUsage(surface);
+    if (body === null) {
+      // Codex's usage_url contract models exactly one monthly period. Sending
+      // a shaped body for a daily or lifetime allowance would misreport the
+      // cap, so the endpoint reports that no such report exists.
+      res.status(404).json({
+        error: {
+          message: "This allowance is not monthly, so no Codex spend report exists.",
+          type: "invalid_request_error",
+          code: "usage_unavailable",
+        },
+      });
+      return;
+    }
+    res.json(body);
+  });
   router.get(
     "/api/oauth/usage",
     withSurface((surface) => renderAnthropicOAuthUsage(surface)),

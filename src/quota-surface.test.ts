@@ -2,7 +2,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   buildQuotaSurface,
+  CODEX_USAGE_PATHS,
   renderAnthropicOAuthUsage,
+  renderCodexProviderUsage,
+  renderCodexQuotaHeaders,
   renderCodexWhamUsage,
   renderCopilotUser,
   renderDeepSeekBalance,
@@ -548,5 +551,185 @@ test("the well-known document advertises every implemented route", () => {
   assert.equal(body.endpoints.native.quota, "/v1/quota");
   assert.equal(body.endpoints.openrouter.key, "/v1/key");
   assert.equal(body.endpoints.codex.usage, "/backend-api/wham/usage");
+  assert.equal(body.endpoints.codex.providerUsage, "/v1/usage/me");
+  // Literal list: asserting against the constant would pass on a typo.
+  assert.deepEqual(body.endpoints.codex.usageAliases, [
+    "/backend-api/codex/usage",
+    "/api/codex/usage",
+    "/wham/usage",
+    "/codex/usage",
+  ]);
+  assert.deepEqual([...CODEX_USAGE_PATHS], [
+    "/backend-api/wham/usage",
+    "/backend-api/codex/usage",
+    "/api/codex/usage",
+    "/wham/usage",
+    "/codex/usage",
+  ]);
   assert.equal(body.capabilities.credits, true);
+  assert.equal(body.capabilities.codexProviderUsage, true);
+  assert.equal(body.capabilities.chatgptConversationInit, false);
+});
+
+/** Codex rejects any amount that is not a decimal string with 2 to 9 fraction digits. */
+const CODEX_AMOUNT = /^\d+\.\d{2,9}$/u;
+
+test("Codex provider usage reports one monthly spend period", () => {
+  const surface = buildQuotaSurface(
+    { accounts: [account("a1")], users: [user()] },
+    { kind: "member", userId: "usr_member", application: "codex" },
+    NOW,
+  );
+  const body = renderCodexProviderUsage(surface) as any;
+  assert.deepEqual(Object.keys(body).sort(), ["reached", "usage_periods"]);
+  assert.equal(body.reached, false);
+  assert.equal(body.usage_periods.length, 1);
+  const [period] = body.usage_periods;
+  assert.equal(period.period, "month");
+  assert.equal(period.period_start, Math.floor(Date.UTC(2026, 11, 1) / 1000));
+  assert.equal(period.period_end, Math.floor(Date.UTC(2027, 0, 1) / 1000));
+  assert.match(period.current_usage_amount.amount, CODEX_AMOUNT);
+  assert.deepEqual(period.current_usage_amount, { amount: "4.000000", unit: "usd" });
+  // The prepaid wallet is not a monthly cap, so only the period allowance caps.
+  assert.deepEqual(period.effective_usage_limit, { amount: "10.000000", unit: "usd" });
+});
+
+test("Codex provider usage sends an explicit null cap instead of inventing one", () => {
+  const surface = buildQuotaSurface(
+    {
+      accounts: [],
+      users: [
+        user({
+          quota: { period: "month" },
+          usage: { periodStart: "2026-12-01T00:00:00.000Z", requests: 1, tokens: 10, costUsd: 2 },
+          plan: undefined,
+        }),
+      ],
+    },
+    { kind: "member", userId: "usr_member", application: "codex" },
+    NOW,
+  );
+  const body = renderCodexProviderUsage(surface) as any;
+  // Codex only treats a present-plus-null limit as uncapped; the key must exist.
+  assert.ok("effective_usage_limit" in body.usage_periods[0]);
+  assert.equal(body.usage_periods[0].effective_usage_limit, null);
+  assert.equal(body.usage_periods[0].current_usage_amount.amount, "2.000000");
+});
+
+test("Codex provider usage refuses to dress a non-monthly allowance as monthly", () => {
+  for (const period of ["day", "total"] as const) {
+    const surface = buildQuotaSurface(
+      {
+        accounts: [],
+        users: [user({ quota: { period, creditUsd: 5 } })],
+      },
+      { kind: "member", userId: "usr_member", application: "codex" },
+      NOW,
+    );
+    assert.equal(renderCodexProviderUsage(surface), null, period);
+  }
+});
+
+test("Codex provider usage separates a spent cap from a covering wallet", () => {
+  const surface = buildQuotaSurface(
+    {
+      accounts: [],
+      users: [
+        user({
+          quota: { period: "month", creditUsd: 10 },
+          usage: { periodStart: "2026-12-01T00:00:00.000Z", requests: 1, tokens: 10, costUsd: 12 },
+          walletUsd: 5,
+        }),
+      ],
+    },
+    { kind: "member", userId: "usr_member", application: "codex" },
+    NOW,
+  );
+  const body = renderCodexProviderUsage(surface) as any;
+  // The cap is spent even though the wallet keeps the member serving.
+  assert.equal(body.reached, true);
+  assert.equal(surface.quota.blocked, false);
+  assert.deepEqual(body.usage_periods[0].effective_usage_limit, {
+    amount: "10.000000",
+    unit: "usd",
+  });
+  assert.deepEqual(body.usage_periods[0].current_usage_amount, {
+    amount: "12.000000",
+    unit: "usd",
+  });
+});
+
+test("Codex provider usage ignores a spent window that is not the monthly cap", () => {
+  const surface = buildQuotaSurface(
+    {
+      accounts: [],
+      users: [
+        user({
+          quota: { period: "month", creditUsd: 100 },
+          usage: { periodStart: "2026-12-01T00:00:00.000Z", requests: 1, tokens: 10, costUsd: 1 },
+          plan: {
+            mode: "subscription",
+            name: "Pro",
+            windows: [{ id: "day", label: "Daily", period: "day", creditUsd: 1 }],
+          },
+          windowUsage: {
+            day: { startedAt: NOW - HOUR, requests: 1, tokens: 10, costUsd: 1 },
+          },
+        }),
+      ],
+    },
+    { kind: "member", userId: "usr_member", application: "codex" },
+    NOW,
+  );
+  // The daily window is spent, so the member is blocked, but the monthly cap is
+  // not: the spend report must not claim otherwise.
+  assert.equal(surface.quota.blocked, true);
+  const body = renderCodexProviderUsage(surface) as any;
+  assert.equal(body.reached, false);
+  assert.deepEqual(body.usage_periods[0].effective_usage_limit, {
+    amount: "100.000000",
+    unit: "usd",
+  });
+});
+
+test("Codex quota headers mirror the WHAM body window for window", () => {
+  const surface = buildQuotaSurface(
+    { accounts: [account("a1")], users: [user()] },
+    { kind: "member", userId: "usr_member", application: "codex" },
+    NOW,
+  );
+  const headers = renderCodexQuotaHeaders(surface);
+  const body = renderCodexWhamUsage(surface) as any;
+  assert.equal(headers["x-codex-primary-used-percent"], "80.00");
+  assert.equal(headers["x-codex-primary-window-minutes"], "300");
+  assert.equal(headers["x-codex-primary-reset-at"], String(Math.floor((NOW + 2 * HOUR) / 1000)));
+  assert.equal(headers["x-codex-secondary-used-percent"], "40.00");
+  assert.equal(headers["x-codex-secondary-window-minutes"], "10080");
+  assert.equal(
+    Number(headers["x-codex-primary-used-percent"]),
+    body.rate_limit.primary_window.used_percent,
+  );
+  assert.equal(
+    Number(headers["x-codex-secondary-used-percent"]),
+    body.rate_limit.secondary_window.used_percent,
+  );
+  // Codex ignores a credits block unless both boolean headers are present.
+  assert.equal(headers["x-codex-credits-has-credits"], "true");
+  assert.equal(headers["x-codex-credits-unlimited"], "false");
+  assert.equal(headers["x-codex-credits-balance"], "17.50");
+});
+
+test("Codex quota headers omit windows nobody reported", () => {
+  const surface = buildQuotaSurface(
+    { accounts: [], users: [] },
+    { kind: "pool", application: "default" },
+    NOW,
+  );
+  const headers = renderCodexQuotaHeaders(surface);
+  assert.deepEqual(Object.keys(headers).sort(), [
+    "x-codex-credits-balance",
+    "x-codex-credits-has-credits",
+    "x-codex-credits-unlimited",
+  ]);
+  assert.equal(headers["x-codex-credits-has-credits"], "false");
 });

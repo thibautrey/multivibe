@@ -30,6 +30,10 @@ and credits, Codex WHAM, Anthropic OAuth usage, DeepSeek balance, LiteLLM key
 info, Z.ai, Copilot and Gemini shapes, plus native `/v1/usage` and
 `/v1/subscription` views.
 
+Codex clients additionally read a monthly spend report through `usage_url` and a
+quota header family on every model response; the pinned upstream contract and
+its mapping are in [Codex quota compatibility](codex-quota-compatibility.md).
+
 OpenCode clients can also discover the instance and configure themselves: see
 [OpenCode plug-and-play provider](opencode-provisioning.md).
 

@@ -109,6 +109,18 @@ export type QuotaSpend = {
 
 export type QuotaSurfaceStore = Pick<StoreFile, "accounts" | "users" | "settings">;
 
+/**
+ * Paths a Codex build may read its WHAM usage document from, depending on the
+ * backend base URL it was built with. Every one serves the same snapshot.
+ */
+export const CODEX_USAGE_PATHS = [
+  "/backend-api/wham/usage",
+  "/backend-api/codex/usage",
+  "/api/codex/usage",
+  "/wham/usage",
+  "/codex/usage",
+] as const;
+
 export type QuotaSurfaceIdentity = {
   kind: "member" | "pool";
   userId?: string;
@@ -693,19 +705,39 @@ function windowFromSurface(
   };
 }
 
-export function renderCodexWhamUsage(surface: QuotaSurface): Record<string, unknown> {
+/** The two rolling windows Codex renders, provider data first, plan windows second. */
+function codexWindowSet(surface: QuotaSurface): {
+  primary?: { usedPercent: number; resetsAt?: number; windowSeconds: number };
+  secondary?: { usedPercent: number; resetsAt?: number; windowSeconds: number };
+} {
   const planWindow = (period: string) =>
     surface.windows.find((window) => window.period === period && window.id !== "usage");
-  const primary = windowFromSurface(surface.provider.fiveHour, planWindow("5h"), "5h", 5 * 60 * 60);
-  const secondary = windowFromSurface(
-    surface.provider.weekly,
-    planWindow("week"),
-    "week",
-    7 * 24 * 60 * 60,
+  return {
+    primary: windowFromSurface(surface.provider.fiveHour, planWindow("5h"), "5h", 5 * 60 * 60),
+    secondary: windowFromSurface(
+      surface.provider.weekly,
+      planWindow("week"),
+      "week",
+      7 * 24 * 60 * 60,
+    ),
+  };
+}
+
+/** USD the member can still spend: provider balances plus the prepaid wallet. */
+function codexCreditBalanceUsd(surface: QuotaSurface): number {
+  return Math.max(
+    0,
+    money(
+      surface.balances
+        .filter((entry) => entry.unit.toUpperCase() === "USD")
+        .reduce((total, entry) => total + entry.remaining, 0),
+    ),
   );
-  const balance = surface.balances
-    .filter((entry) => entry.unit.toUpperCase() === "USD")
-    .reduce((total, entry) => total + entry.remaining, 0);
+}
+
+export function renderCodexWhamUsage(surface: QuotaSurface): Record<string, unknown> {
+  const { primary, secondary } = codexWindowSet(surface);
+  const balance = codexCreditBalanceUsd(surface);
   const planName = surface.subject.plan?.name?.toLowerCase() ?? "";
   const planType = ["free", "plus", "pro", "team", "business", "enterprise"].find((candidate) =>
     planName.includes(candidate),
@@ -733,6 +765,124 @@ export function renderCodexWhamUsage(surface: QuotaSurface): Record<string, unkn
       balance: money(balance).toFixed(2),
     },
   };
+}
+
+/**
+ * `GET /v1/usage/me`: the current-user spend endpoint a Codex custom provider
+ * reads through `usage_url` (openai/codex `codex-rs/codex-api/src/endpoint/usage.rs`).
+ *
+ * Codex is strict about this body and offers no fallback: it deserializes
+ * exactly one period whose `period` is `"month"`, requires `period_end` to be
+ * after `period_start`, requires every amount to be a decimal string with two
+ * to nine fraction digits, and treats a missing `effective_usage_limit` as a
+ * protocol error -- only an explicit `null` means "no monthly cap".
+ *
+ * Returns null when MultiVibe's allowance for this caller is not monthly. A
+ * daily or lifetime cap is never dressed up as a monthly one.
+ */
+export function renderCodexProviderUsage(
+  surface: QuotaSurface,
+): Record<string, unknown> | null {
+  if (surface.period.kind !== "month") return null;
+  const now = new Date(surface.generatedAt);
+  const monthStart = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1);
+  const nextMonthStart = Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1);
+  const startMs = surface.period.startsAt ?? monthStart;
+  const endMs = surface.period.resetsAt ?? nextMonthStart;
+  // Codex rejects a non-positive reporting window outright.
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) return null;
+
+  const spend = codexMonthlySpend(surface);
+  const amount = (value: number | undefined): { amount: string; unit: "usd" } | null =>
+    value === undefined ? null : { amount: Math.max(0, money(value)).toFixed(6), unit: "usd" };
+  return {
+    reached: codexSpendCapReached(surface),
+    usage_periods: [
+      {
+        period: "month",
+        period_start: Math.floor(startMs / 1000),
+        period_end: Math.floor(endMs / 1000),
+        current_usage_amount: amount(spend.usedUsd) ?? { amount: "0.000000", unit: "usd" },
+        effective_usage_limit: amount(spend.limitUsd),
+      },
+    ],
+  };
+}
+
+/**
+ * The monthly cap Codex should render, plus the spend it is measured against.
+ * `limitUsd` stays undefined unless a real monthly cap exists: the prepaid
+ * wallet and daily or lifetime allowances are not monthly caps.
+ */
+function codexMonthlySpend(surface: QuotaSurface): {
+  limitUsd?: number;
+  usedUsd: number;
+} {
+  const candidates = [
+    surface.quota.credit,
+    ...surface.windows
+      .filter((window) => window.period === "month" && window.id !== "usage")
+      .map((window) => window.credit),
+  ].filter((credit): credit is QuotaMoneyAllowance => credit !== undefined);
+  const capped = candidates.filter(
+    (credit) => credit.limitUsd !== undefined && credit.limitUsd > 0,
+  );
+  const remaining = (credit: QuotaMoneyAllowance): number =>
+    (credit.limitUsd ?? 0) - (credit.coveredUsd ?? Math.min(credit.usedUsd, credit.limitUsd ?? 0));
+  const binding = capped.reduce<QuotaMoneyAllowance | undefined>(
+    (tightest, candidate) =>
+      tightest === undefined || remaining(candidate) < remaining(tightest) ? candidate : tightest,
+    undefined,
+  );
+  if (binding?.limitUsd !== undefined) {
+    return { limitUsd: binding.limitUsd, usedUsd: binding.usedUsd };
+  }
+  const spend = surface.spend.find((entry) => entry.unit.toUpperCase() === "USD");
+  return { usedUsd: surface.quota.credit?.usedUsd ?? spend?.amount ?? 0 };
+}
+
+/** Whether the monthly spend cap, rather than a suspension or a rolling window, is spent. */
+function codexSpendCapReached(surface: QuotaSurface): boolean {
+  const capReached = (credit: QuotaMoneyAllowance | undefined): boolean =>
+    credit?.limitUsd !== undefined &&
+    (credit.coveredUsd ?? credit.usedUsd) >= credit.limitUsd;
+  // Only month-scoped windows count. `quota.reasons` is not month-scoped: a
+  // spent 5-hour or daily window also reports "credit", and marking the monthly
+  // report as reached then would contradict the cap it just printed.
+  return surface.windows.some(
+    (window) => window.period === "month" && capReached(window.credit),
+  );
+}
+
+/**
+ * The `x-codex-*` header family Codex parses on every model response
+ * (`codex-rs/codex-api/src/rate_limits.rs`). It mirrors `renderCodexWhamUsage`
+ * window for window so the headers and the WHAM body cannot disagree.
+ *
+ * A window MultiVibe does not know is omitted, never filled with a zero, and
+ * the credits block is emitted whole because Codex ignores a partial one.
+ */
+export function renderCodexQuotaHeaders(surface: QuotaSurface): Record<string, string> {
+  const headers: Record<string, string> = {};
+  const { primary, secondary } = codexWindowSet(surface);
+  for (const [name, window] of [
+    ["primary", primary],
+    ["secondary", secondary],
+  ] as const) {
+    if (!window) continue;
+    headers[`x-codex-${name}-used-percent`] = round(window.usedPercent, 2).toFixed(2);
+    headers[`x-codex-${name}-window-minutes`] = String(
+      Math.max(0, Math.round(window.windowSeconds / 60)),
+    );
+    if (window.resetsAt) {
+      headers[`x-codex-${name}-reset-at`] = String(Math.floor(window.resetsAt / 1000));
+    }
+  }
+  const balance = codexCreditBalanceUsd(surface);
+  headers["x-codex-credits-has-credits"] = balance > 0 ? "true" : "false";
+  headers["x-codex-credits-unlimited"] = "false";
+  headers["x-codex-credits-balance"] = balance.toFixed(2);
+  return headers;
 }
 
 export function renderAnthropicOAuthUsage(surface: QuotaSurface): Record<string, unknown> {
@@ -931,6 +1081,9 @@ export function renderWellKnown(): Record<string, unknown> {
       credits: true,
       balances: true,
       windows: ["5h", "day", "week", "month"],
+      codexQuotaHeaders: true,
+      codexProviderUsage: true,
+      chatgptConversationInit: false,
     },
     auth: {
       type: "bearer",
@@ -947,7 +1100,11 @@ export function renderWellKnown(): Record<string, unknown> {
         key: "/v1/key",
         credits: "/v1/credits",
       },
-      codex: { usage: "/backend-api/wham/usage" },
+      codex: {
+        usage: "/backend-api/wham/usage",
+        providerUsage: "/v1/usage/me",
+        usageAliases: CODEX_USAGE_PATHS.slice(1),
+      },
       anthropic: { usage: "/api/oauth/usage" },
       deepseek: { balance: "/user/balance" },
       litellm: { keyInfo: "/key/info" },
