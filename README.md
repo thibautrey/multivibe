@@ -290,6 +290,13 @@ year's totals, longest streak, busiest month, favorite day and models explored.
 Operators can disable the weekly recap with `MULTIVIBE_WEEKLY_DIGEST=false` and
 the annual review on its own with `MULTIVIBE_YEARLY_RECAP=false`.
 
+When the administrator publishes at least one enabled subscription plan with a
+price, members still on pay-as-you-go also receive at most one promotional offer
+per month, on the first Monday at 09:00 in the server timezone. It compares their
+own four-week usage cost with the cheapest plan that covers it and only sends
+when the email states a real saving; it is opt-out, separate from recaps and
+product tips, and can be disabled with `MULTIVIBE_SUBSCRIPTION_NUDGE=false`.
+
 </details>
 
 ### Find your way

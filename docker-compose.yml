@@ -40,6 +40,9 @@ services:
       # enabled unless set to false.
       - MULTIVIBE_WEEKLY_DIGEST=${MULTIVIBE_WEEKLY_DIGEST:-}
       - MULTIVIBE_YEARLY_RECAP=${MULTIVIBE_YEARLY_RECAP:-}
+      # Monthly subscription offer (first Monday, 09:00) for pay-as-you-go
+      # members; enabled unless set to false and only sent when priced plans exist.
+      - MULTIVIBE_SUBSCRIPTION_NUDGE=${MULTIVIBE_SUBSCRIPTION_NUDGE:-}
       # Low-balance email alert; enabled unless set to false.
       - MULTIVIBE_LOW_BALANCE_ALERTS=${MULTIVIBE_LOW_BALANCE_ALERTS:-}
       # Server timezone, used by the weekly recap schedule.

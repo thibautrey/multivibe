@@ -109,6 +109,7 @@ export default {
   "Onboarding · first request": "Démarrage · première requête",
   "Onboarding · features": "Démarrage · fonctionnalités",
   "Weekly recap": "Récapitulatif hebdomadaire",
+  "Subscription offer": "Offre d'abonnement",
   "Year in review": "Bilan de l'année",
   "Member invitation": "Invitation de membre",
   "Password reset": "Réinitialisation de mot de passe",

@@ -2,7 +2,9 @@
 
 MultiVibe can send transactional account emails (low balance, successful
 top-up, administrator credit, spend limit) over SMTP or through a connected
-Google Workspace / Gmail mailbox. The feature is opt-in and safe to call from
+Google Workspace / Gmail mailbox. Once a mailbox is configured it can also send
+the opt-out onboarding tips, usage recaps, annual review and monthly subscription
+offers. The feature is opt-in and safe to call from
 billing code: a disabled or incomplete configuration returns a `skipped` result
 instead of throwing.
 
@@ -137,6 +139,7 @@ English subject, an HTML alternative and a plain-text alternative.
 | `onboarding_first_request` | `{ ctaUrl?, unsubscribeUrl? }` | `Make your first request through MultiVibe` |
 | `onboarding_explore_features` | `{ ctaUrl?, unsubscribeUrl? }` | `Get more out of MultiVibe` |
 | `weekly_digest` | `{ periodLabel, requests, successRate, activeDays, tokensInput, tokensOutput, tokensTotal, costUsd, avgLatencyMs, topModel?, topModelRequests?, busiestDay?, busiestDayRequests?, tokensRankWeek?, tokensRankMonth?, ctaUrl?, unsubscribeUrl? }` | `Your MultiVibe week in numbers` |
+| `subscription_offer` | `{ periodLabel, windowDays, requests, tokensTotal, costUsd, planName, planPriceUsd, savingsUsd, ctaUrl?, unsubscribeUrl? }` | `Start your week saving {amount} on MultiVibe` |
 | `yearly_recap` | `{ year, periodLabel, requests, successRate, activeDays, tokensInput, tokensOutput, tokensTotal, costUsd, avgLatencyMs, topModel?, topModelRequests?, modelsUsed?, busiestMonth?, busiestMonthRequests?, favoriteWeekday?, favoriteWeekdayRequests?, longestStreakDays?, tokensRank?, ctaUrl?, unsubscribeUrl? }` | `Your MultiVibe year in review` |
 | `member_invite` | `{ inviteUrl, expiresAt?, instanceName? }` | `You're invited to MultiVibe` |
 | `password_reset` | `{ resetUrl, expiresAt?, instanceName? }` | `Reset your MultiVibe password` |
@@ -310,6 +313,53 @@ therefore receive both messages.
 Disable the annual review with `MULTIVIBE_YEARLY_RECAP=false`; the weekly recap
 is controlled separately by `MULTIVIBE_WEEKLY_DIGEST`.
 
+### Monthly subscription offers
+
+`src/subscription-nudge/nudge.ts` sends a promotional offer to members who still
+pay as they go, using the same analytics report as the usage recap. It is
+inactive until an administrator publishes at least one enabled subscription
+plan with a price in the dashboard; with no such plan the scheduler does nothing.
+
+To avoid spamming anyone, a member receives **at most one offer per calendar
+month**. The send instant is the **first Monday of the month at 09:00 in the
+server timezone** and stays shippable for 12 hours, so an outage during the
+morning catches up the same day while enabling the feature later in the month
+waits for the next first Monday. The covered window is the 28 days ending at
+that instant (four weeks, to compare against a monthly plan price); a member who
+was already served cannot be served again in the same month.
+
+A member receives the offer only when all of the following hold:
+
+- role `member`, active account, valid email address;
+- the member is not on a subscription plan (`plan.mode !== "subscription"`);
+- the member did not opt out of subscription offers;
+- the analytics report shows a positive recorded cost in the window;
+- an enabled plan with a price leaves a saving of at least one dollar.
+
+The run recommends the **cheapest qualifying plan**. When a plan publishes
+weekly spend, token or request caps, those caps scaled to four weeks must cover
+the member's observed usage; otherwise the member could not reproduce the same
+usage under that plan and it is not recommended. The email states the four-week
+spend, the plan's published monthly price and the difference, and carries a
+footnote that the figure is an estimate and that plan usage limits may apply.
+Only the recipient's own usage is placed in the message.
+
+Idempotency is per member and per month: `subscriptionOffers.lastSentFor` stores
+the send instant and is written only after the transport reports `sent`, so a
+failed delivery is retried on a later tick and a restart never sends the same
+month twice. The unsubscribe token is written before the first send so the footer
+link works immediately.
+
+Delivery is opt-out and **separate from product tips and usage recaps**. Every
+offer links to `GET /unsubscribe/subscription-offers?token=…`, which only
+renders a confirmation page; the `POST` behind its button, or the **Send me
+subscription offers and plan suggestions** preference on the account's
+**Notifications** page, sets `subscriptionOffers.optedOutAt` and stops the
+monthly offers. The message also carries a `List-Unsubscribe` header.
+Transactional account emails are unaffected.
+
+Disable the whole sender with `MULTIVIBE_SUBSCRIPTION_NUDGE=false`.
+
 ### Low-balance alert
 
 `balance_low` is sent automatically while member usage is recorded. Every
@@ -460,6 +510,8 @@ npx tsx --test src/notifications/email.test.ts \
   src/routes/admin/notifications.test.ts \
   src/weekly-digest/digest.test.ts \
   src/weekly-digest/unsubscribe.test.ts \
+  src/subscription-nudge/nudge.test.ts \
+  src/subscription-nudge/unsubscribe.test.ts \
   src/yearly-recap/recap.test.ts
 ```
 

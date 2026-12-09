@@ -415,6 +415,64 @@ const TEMPLATES: {
         : {}),
     };
   },
+  subscription_offer: (data, context) => {
+    const windowDays = Math.max(
+      1,
+      Math.round(Number(data.windowDays) || 28),
+    );
+    const requests = Math.max(
+      0,
+      Math.round(Number.isFinite(data.requests) ? data.requests : 0),
+    );
+    const tokensTotal = Number.isFinite(data.tokensTotal) ? data.tokensTotal : 0;
+    const costUsd = Math.max(0, Number.isFinite(data.costUsd) ? data.costUsd : 0);
+    const planPriceUsd = Math.max(
+      0,
+      Number.isFinite(data.planPriceUsd) ? data.planPriceUsd : 0,
+    );
+    const savingsUsd = Math.max(
+      0,
+      Number.isFinite(data.savingsUsd) ? data.savingsUsd : 0,
+    );
+    const planName = shortLabel(data.planName, 48) || "the subscription plan";
+    const periodLabel = plainText(data.periodLabel) || `Last ${windowDays} days`;
+    const metrics: MetricTile[] = [
+      {
+        label: `Your spend (${windowDays} days)`,
+        value: formatUsd(costUsd),
+        hint: `${formatCount(requests)} ${requests === 1 ? "request" : "requests"} · ${formatCompact(tokensTotal)} tokens`,
+      },
+      { label: planName, value: `${formatUsd(planPriceUsd)}/month` },
+      { label: "Estimated saving", value: formatUsd(savingsUsd) },
+    ];
+    const details: DetailRow[] = [
+      { label: "Period", value: periodLabel },
+      { label: "Plan", value: planName },
+      { label: "Plan price", value: `${formatUsd(planPriceUsd)} per month` },
+    ];
+    const unsubscribeUrl = safeHttpUrl(data.unsubscribeUrl);
+    return {
+      subject: `Start your week saving ${formatUsd(savingsUsd)} on MultiVibe`,
+      preheader: `Your last ${windowDays} days cost ${formatUsd(costUsd)}; the ${planName} plan is ${formatUsd(planPriceUsd)}/month.`,
+      heading: "Start your week with lower usage costs",
+      intro: `${greeting(context.recipientName)} over the last ${windowDays} days your pay-as-you-go usage cost ${formatUsd(costUsd)}. Switching to the ${planName} plan at ${formatUsd(planPriceUsd)}/month would have cost ${formatUsd(planPriceUsd)} for the same period — about ${formatUsd(savingsUsd)} less. Start the week with your usage costs under control.`,
+      details,
+      metrics,
+      ctaLabel: "See the plans",
+      ctaUrl: safeHttpUrl(data.ctaUrl) ?? `${appBaseUrl(context.appUrl)}/?tab=pricing`,
+      footerNote:
+        "Estimate based on your recorded pay-as-you-go spend and the plan's published monthly price; plan usage limits may apply.",
+      ...(unsubscribeUrl
+        ? {
+            footerLink: {
+              label: "Unsubscribe from subscription offers",
+              url: unsubscribeUrl,
+            },
+            headers: { "List-Unsubscribe": `<${unsubscribeUrl}>` },
+          }
+        : {}),
+    };
+  },
   yearly_recap: (data, context) => {
     const year =
       Math.round(Number(data.year)) || new Date().getFullYear();
@@ -607,6 +665,8 @@ function buildTemplate(
       return TEMPLATES.spend_limit_reached(event.data, context);
     case "weekly_digest":
       return TEMPLATES.weekly_digest(event.data, context);
+    case "subscription_offer":
+      return TEMPLATES.subscription_offer(event.data, context);
     case "yearly_recap":
       return TEMPLATES.yearly_recap(event.data, context);
     case "test_email":

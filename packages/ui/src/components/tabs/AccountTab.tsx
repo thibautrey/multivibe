@@ -193,7 +193,11 @@ export function AccountTab({
   };
 
   const saveEmailPreference = async (
-    patch: { productTips?: boolean; weeklyRecap?: boolean },
+    patch: {
+      productTips?: boolean;
+      weeklyRecap?: boolean;
+      subscriptionOffers?: boolean;
+    },
     on: string,
     off: string,
     enabled: boolean,
@@ -229,6 +233,14 @@ export function AccountTab({
       { weeklyRecap: enabled },
       t("Usage recaps are on."),
       t("Usage recaps are off."),
+      enabled,
+    );
+
+  const saveSubscriptionOffers = (enabled: boolean) =>
+    saveEmailPreference(
+      { subscriptionOffers: enabled },
+      t("Subscription offers are on."),
+      t("Subscription offers are off."),
       enabled,
     );
 
@@ -489,6 +501,18 @@ export function AccountTab({
             </label>
             <p className="field-help">
               {t("Requests, tokens and spend for the last seven days, every Sunday at 18:00, plus a year in review on December 24.")}
+            </p>
+            <label className="inline">
+              <input
+                type="checkbox"
+                checked={user.subscriptionOffers !== false}
+                disabled={tipsBusy || readOnly}
+                onChange={(event) => void saveSubscriptionOffers(event.target.checked)}
+              />
+              <span>{t("Send me subscription offers and plan suggestions")}</span>
+            </label>
+            <p className="field-help">
+              {t("A monthly Monday-morning estimate of what a workspace plan would have saved on your usage.")}
             </p>
             {tipsError && <div className="error" role="alert">{tipsError}</div>}
             {tipsStatus && <div className="notice" role="status">{tipsStatus}</div>}

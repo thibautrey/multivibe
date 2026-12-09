@@ -357,6 +357,76 @@ test("the weekly digest shows anonymous token ranks", () => {
   assert.ok(!inconsistent.text.includes("Rank this week"));
 });
 
+test("the subscription offer renders the saving, plan and an unsubscribe footer", () => {
+  const rendered = renderNotification(
+    {
+      type: "subscription_offer",
+      data: {
+        periodLabel: "Nov 9 – Dec 7",
+        windowDays: 28,
+        requests: 142,
+        tokensTotal: 1_200_000,
+        costUsd: 30,
+        planName: "Starter",
+        planPriceUsd: 5,
+        savingsUsd: 25,
+        ctaUrl: "https://dash.example.test/?tab=pricing",
+        unsubscribeUrl:
+          "https://dash.example.test/unsubscribe/subscription-offers?token=abc123",
+      },
+    },
+    { recipientName: "Sam", appUrl: "https://dash.example.test" },
+  );
+
+  assert.equal(
+    rendered.subject,
+    "Start your week saving $25.00 on MultiVibe",
+  );
+  for (const value of [
+    "Start your week with lower usage costs",
+    "Your spend (28 days)",
+    "$30.00",
+    "$5.00/month",
+    "Estimated saving",
+    "$25.00",
+    "Nov 9 – Dec 7",
+    "Starter",
+  ]) {
+    assert.ok(rendered.html.includes(value), `HTML should include ${value}`);
+    assert.ok(rendered.text.includes(value), `text should include ${value}`);
+  }
+  assert.ok(
+    rendered.html.includes('href="https://dash.example.test/?tab=pricing"'),
+  );
+  assert.ok(rendered.html.includes("Unsubscribe from subscription offers"));
+  assert.deepEqual(rendered.headers, {
+    "List-Unsubscribe":
+      "<https://dash.example.test/unsubscribe/subscription-offers?token=abc123>",
+  });
+
+  const escaped = renderNotification({
+    type: "subscription_offer",
+    data: {
+      periodLabel: "<b>period</b>",
+      windowDays: 28,
+      requests: 1,
+      tokensTotal: 0,
+      costUsd: 12,
+      planName: "<script>alert(1)</script>",
+      planPriceUsd: 4,
+      savingsUsd: 8,
+      ctaUrl: "javascript:alert(1)",
+      unsubscribeUrl: "javascript:alert(1)",
+    },
+  }, { appUrl: "https://app.example.test" });
+  assert.ok(!escaped.html.includes("<script>alert(1)</script>"));
+  assert.ok(escaped.html.includes("&lt;script&gt;alert(1)&lt;/script&gt;"));
+  assert.ok(!escaped.html.includes("javascript:"));
+  assert.equal(escaped.headers, undefined);
+  // With no valid link the CTA opens the member's own pricing page.
+  assert.match(escaped.html, /https:\/\/app\.example\.test\/\?tab=pricing/);
+});
+
 test("the yearly recap renders the year in review, its ranks and an unsubscribe footer", () => {
   const rendered = renderNotification(
     {

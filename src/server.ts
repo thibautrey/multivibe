@@ -141,6 +141,7 @@ import {
   NOTIFICATION_DELIVERY_LOG_PATH,
   MULTIVIBE_LOW_BALANCE_ALERTS,
   MULTIVIBE_ONBOARDING_EMAILS,
+  MULTIVIBE_SUBSCRIPTION_NUDGE,
   MULTIVIBE_WEEKLY_DIGEST,
   MULTIVIBE_YEARLY_RECAP,
   PUBLIC_DASHBOARD_URL,
@@ -176,6 +177,16 @@ import {
   runYearlyRecap,
   yearlyRecapSchedule,
 } from "./yearly-recap/recap.js";
+import {
+  isSubscriptionNudgeDue,
+  runSubscriptionNudge,
+  subscriptionNudgeSchedule,
+} from "./subscription-nudge/nudge.js";
+import {
+  findUserBySubscriptionOfferToken,
+  optOutOfSubscriptionOffers,
+  renderSubscriptionOfferUnsubscribePage,
+} from "./subscription-nudge/unsubscribe.js";
 import {
   createRecapScheduler,
   createSerialQueue,
@@ -1570,17 +1581,18 @@ if (MULTIVIBE_ONBOARDING_EMAILS) {
 }
 
 /**
- * Usage recap scheduling. One quarter-hour tick delivers the Sunday 18:00
- * weekly digest and the December 24 10:00 annual review, each only inside its
- * own catch-up window. A completed period is remembered in memory and, per
- * member, in `weeklyEmails.lastSentFor` / `lastYearSentFor`, so repeated ticks
- * and a restart never send the same period twice. Members with no request in
- * the window are counted and left alone. Numbers come from the exact
- * user-scoped analytics report, not from the account counters, which cover a
- * billing period. The two runs share one serial queue because they patch the
- * same per-member recap state.
+ * Recap and offer scheduling. One quarter-hour tick delivers the Sunday 18:00
+ * weekly digest, the December 24 10:00 annual review and the first-Monday
+ * 09:00 subscription offer, each only inside its own catch-up window. A
+ * completed period is remembered in memory and, per member, in
+ * `weeklyEmails.lastSentFor` / `lastYearSentFor` /
+ * `subscriptionOffers.lastSentFor`, so repeated ticks and a restart never send
+ * the same period twice. Members with no request in the window are counted and
+ * left alone. Numbers come from the exact user-scoped analytics report, not
+ * from the account counters, which cover a billing period. The runs share one
+ * serial queue so a late retry cannot replace state another run just wrote.
  */
-if (MULTIVIBE_WEEKLY_DIGEST || MULTIVIBE_YEARLY_RECAP) {
+if (MULTIVIBE_WEEKLY_DIGEST || MULTIVIBE_YEARLY_RECAP || MULTIVIBE_SUBSCRIPTION_NUDGE) {
   const loadRecapMailConfig = () =>
     resolveMailConfig({
       credentialsPath: NOTIFICATION_CREDENTIALS_PATH,
@@ -1678,6 +1690,39 @@ if (MULTIVIBE_WEEKLY_DIGEST || MULTIVIBE_YEARLY_RECAP) {
       logger: console,
     }).start();
   }
+
+  if (MULTIVIBE_SUBSCRIPTION_NUDGE) {
+    createRecapScheduler({
+      label: "Subscription offers",
+      schedule: subscriptionNudgeSchedule,
+      isDue: isSubscriptionNudgeDue,
+      key: (schedule) => schedule.key,
+      ready: recapReadiness,
+      run: (schedule, at) =>
+        recapQueue(async () => {
+          const result = await runSubscriptionNudge({
+            store,
+            now: at,
+            schedule,
+            appUrl: PUBLIC_DASHBOARD_URL,
+            report: recapReport,
+            send: (user, event) =>
+              recapNotifications.notifyUserEvent(store, user.id, event),
+            mailReady: recapMailReady,
+            logger: { warn: (message) => console.warn(message) },
+          });
+          return {
+            sent: result.sent.length,
+            failed: result.failed.length,
+            ...(result.skipped === "not_configured" ||
+            result.skipped === "no_plans"
+              ? { skipped: result.skipped }
+              : {}),
+          };
+        }),
+      logger: console,
+    }).start();
+  }
 }
 
 function unsubscribeHeaders(res: express.Response): void {
@@ -1757,6 +1802,43 @@ app.post(
       .type("html")
       .send(
         renderWeeklyDigestUnsubscribePage({
+          status: user ? "done" : "invalid",
+          token,
+        }),
+      );
+  },
+);
+/** Same confirmation-then-POST contract as the other unsubscribe links. */
+app.get(
+  "/unsubscribe/subscription-offers",
+  async (req, res) => {
+    const token = typeof req.query.token === "string" ? req.query.token : "";
+    const user = findUserBySubscriptionOfferToken(await store.listUsers(), token);
+    const status = !user
+      ? "invalid"
+      : user.subscriptionOffers?.optedOutAt
+        ? "done"
+        : "confirm";
+    unsubscribeHeaders(res);
+    res
+      .status(user ? 200 : 404)
+      .type("html")
+      .send(renderSubscriptionOfferUnsubscribePage({ status, token }));
+  },
+);
+
+app.post(
+  "/unsubscribe/subscription-offers",
+  express.urlencoded({ extended: false, limit: "4kb" }),
+  async (req, res) => {
+    const token = typeof req.body?.token === "string" ? req.body.token : "";
+    const user = await optOutOfSubscriptionOffers(store, token);
+    unsubscribeHeaders(res);
+    res
+      .status(user ? 200 : 404)
+      .type("html")
+      .send(
+        renderSubscriptionOfferUnsubscribePage({
           status: user ? "done" : "invalid",
           token,
         }),
