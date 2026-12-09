@@ -186,7 +186,8 @@ With a directory set, each relayed request appends one line to
 {
   "at": "2026-12-09T11:02:44.120Z",
   "method": "POST",
-  "path": "/backend-api/conversation/init?x=1",
+  "path": "/backend-api/conversation/init",
+  "queryKeys": ["tenant"],
   "status": 200,
   "durationMs": 34,
   "requestHeaders": {
@@ -194,7 +195,7 @@ With a directory set, each relayed request appends one line to
     "chatgpt-account-id": "<redacted>",
     "content-type": "application/json"
   },
-  "requestBody": { "…": "parsed JSON when the caller sent JSON" },
+  "requestBody": { "model": "gpt-5", "access_token": "<redacted>" },
   "requestBodyBytes": 4096,
   "requestBodyTruncated": false
 }
@@ -202,19 +203,30 @@ With a directory set, each relayed request appends one line to
 
 The record is built for format review, not replay:
 
-- `authorization`, `cookie`, `set-cookie`, `x-api-key`, `api-key`,
-  `cf-access-client-id`, `cf-access-client-secret`, `x-multivibe-internal-token`
-  and `chatgpt-account-id` keep their name and lose their value. The
+- Header values that grant access lose their value and keep their name:
+  `authorization`, `cookie`, `set-cookie`, any `*token*`, `*secret*`,
+  `*password*`, `*credential*`, `*signature*`, `*assertion*`, `*proof*`,
+  `*attestation*`, `*sentinel*`, `*account-id*` and `*api-key*`. The
   authorization scheme (`Bearer`, `Basic`) survives because it is part of the
   shape.
-- Bodies are parsed as JSON when they are valid JSON and cut at
-  `RELAY_TRACE_MAX_BODY_BYTES` otherwise; `requestBodyTruncated` says which
-  happened.
-- Files are created `0600`, one per UTC day, and a failed write drops the entry
-  instead of failing the relayed request. Nothing is written when
-  `RELAY_TRACE_DIR` is unset.
-- Only requests are captured. Response bodies stream through untouched and are
-  not recorded; status and duration are.
+- The path is recorded without its query, and `queryKeys` lists the parameter
+  names only. Some clients carry a token in the query, so values are never
+  written.
+- `requestBody` is the parsed object when the caller sent JSON below the
+  ceiling, with sensitive fields blanked by the same name rules. Otherwise it is
+  a UTF-8 string. `requestBodyTruncated` is true when that text was cut at
+  `RELAY_TRACE_MAX_BODY_BYTES`; `requestBodyBytes` always reports the original
+  length.
+- JSON is only parsed below a fixed 256 KiB ceiling, whatever the retention
+  setting is, so one relayed request cannot pin a worker on a huge body.
+- The directory is created `0700` and the files `0600` at creation, one file per
+  UTC day. Entries go through one bounded queue drained by a single writer, so a
+  slow disk drops captures instead of delaying responses or fanning out tasks,
+  and two entries never interleave inside a line.
+
+Nothing is written when `RELAY_TRACE_DIR` is unset: no file, no task, no
+allocation. Response bodies stream through untouched and are not recorded;
+status and duration are.
 
 Treat the directory as sensitive: it contains conversation prompts and account
 metadata even without credentials. Delete the files once the formats are
