@@ -42,8 +42,15 @@ export function createDemoApi(now = Date.now(), workspace: "personal" | "owner" 
           { id: "pack_5", label: "5 € — 5 USD", amountCents: 500, currency: "EUR", creditUsd: 5 },
           { id: "pack_20", label: "20 € — 22 USD", amountCents: 2000, currency: "EUR", creditUsd: 20, bonusUsd: 2 },
         ],
+        plans: [
+          { id: "plus", name: "Plus", priceUsd: 9, amountCents: 900, fiveHour: { creditUsd: 3 }, week: { creditUsd: 15 } },
+          { id: "pro", name: "Pro", priceUsd: 19, amountCents: 1900, fiveHour: { creditUsd: 6 }, week: { creditUsd: 30 } },
+          { id: "max", name: "Max", priceUsd: 39, amountCents: 3900, fiveHour: { creditUsd: 12 }, week: { creditUsd: 60 } },
+        ],
+        subscription: null,
         payments: demoMemberPayments,
         connect: { status: "active", chargesEnabled: true, payoutsEnabled: true, requirementsDue: [] },
+        paymentMethod: { saved: false },
       });
     }
     if (path === "/admin/billing/history") {

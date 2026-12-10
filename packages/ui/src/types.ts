@@ -685,6 +685,8 @@ export type DashboardSubscriptionPlan = {
   id: string;
   name: string;
   priceUsd?: number;
+  /** Amount charged per period, in the instance sale currency. */
+  amountCents?: number;
   enabled?: boolean;
   fiveHour?: DashboardSubscriptionPlanLimits;
   week?: DashboardSubscriptionPlanLimits;
@@ -874,6 +876,36 @@ export type DashboardPayment = {
   invoicePdf?: string;
 };
 
+export type DashboardMemberPlanLimits = {
+  creditUsd?: number;
+  maxTokens?: number;
+  maxRequests?: number;
+};
+
+/** A plan a member can buy, as the instance publishes it. */
+export type DashboardMemberPlan = {
+  id: string;
+  name: string;
+  priceUsd?: number;
+  /** Amount charged per period, in the instance sale currency. */
+  amountCents?: number;
+  fiveHour?: DashboardMemberPlanLimits;
+  week?: DashboardMemberPlanLimits;
+};
+
+/** The member's recurring subscription, mirroring the broker state. */
+export type DashboardMemberSubscription = {
+  id: string;
+  planRef: string;
+  status: "active" | "past_due" | "unpaid" | "incomplete" | "canceled";
+  cancelAtPeriodEnd: boolean;
+  currentPeriodEnd?: number;
+  interval: "month" | "year";
+  amountCents: number;
+  currency: string;
+  paidPeriods: number;
+};
+
 export type DashboardMemberBilling = {
   enabled: boolean;
   connected: boolean;
@@ -881,6 +913,8 @@ export type DashboardMemberBilling = {
   walletUsd: number;
   remainingCreditUsd?: number;
   packs: DashboardPaymentPack[];
+  plans?: DashboardMemberPlan[];
+  subscription?: DashboardMemberSubscription | null;
   payments: DashboardPayment[];
   connect: DashboardConnectStatus;
   /** Card the broker keeps for an off-session auto top-up, when known. */

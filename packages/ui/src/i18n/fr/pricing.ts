@@ -29,6 +29,27 @@ const catalog: Record<string, string> = {
   "Price saved for the alias target {model}.": "Prix enregistré pour le modèle servi par l’alias : {model}.",
   "No public catalog price is known for {model}.": "Aucun prix public connu pour {model}.",
   "No billed rate is set for {models}. Without one, the affected usage stays at the upstream estimate, or is served for free when no estimate exists.": "Aucun tarif n’est défini pour {models}. Sans tarif, la consommation concernée reste à l’estimation du fournisseur, ou est servie gratuitement lorsqu’aucune estimation n’existe.",
+
+  // Payment page: plans a member can buy
+  "Payment": "Paiement",
+  "Plan, credits and invoices": "Forfait, crédits et factures",
+  "Plans": "Forfaits",
+  "A plan adds rolling usage windows every month. One plan at a time, and you keep the period you already paid for when you cancel.": "Un forfait ajoute des fenêtres d’usage glissantes chaque mois. Un seul forfait à la fois, et la période déjà payée reste utilisable en cas de résiliation.",
+  "Subscribe": "S’abonner",
+  "Cancel subscription": "Résilier l’abonnement",
+  "Cancelling…": "Résiliation…",
+  "Redirecting…": "Redirection…",
+  "One plan at a time": "Un seul forfait à la fois",
+  "One plan at a time: cancel your current plan before choosing another one.": "Un seul forfait à la fois : résiliez votre forfait actuel avant d’en choisir un autre.",
+  "Cancels on {date}": "Se termine le {date}",
+  "Renews on {date}": "Renouvellement le {date}",
+  "The subscription could not be started.": "L’abonnement n’a pas pu être démarré.",
+  "The subscription could not be cancelled.": "L’abonnement n’a pas pu être résilié.",
+  "Cancel your subscription? It stays active until the end of the period you already paid for.": "Résilier votre abonnement ? Il reste actif jusqu’à la fin de la période déjà payée.",
+  "Subscription cancelled: it stays active until the end of the current period.": "Abonnement résilié : il reste actif jusqu’à la fin de la période en cours.",
+  "Charged per month ({currency})": "Montant facturé par mois ({currency})",
+  "Defaults to the USD price": "Par défaut, le prix en USD",
+  " · {amount} {currency} charged": " · {amount} {currency} facturés",
 };
 
 export default catalog;

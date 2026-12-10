@@ -4,6 +4,7 @@ import { ApiError } from "../../lib/api";
 import { activeLocale, useT } from "../../i18n";
 import type {
   DashboardMemberBilling,
+  DashboardMemberPlan,
   DashboardPayment,
   DashboardPaymentPack,
   DashboardSession,
@@ -99,6 +100,9 @@ export function BillingTab({ api }: Props) {
   const [autoBusy, setAutoBusy] = useState(false);
   const [autoError, setAutoError] = useState("");
   const [autoStatus, setAutoStatus] = useState("");
+  const [planBusy, setPlanBusy] = useState("");
+  const [planError, setPlanError] = useState("");
+  const [planNotice, setPlanNotice] = useState("");
 
   const refresh = async (signal?: AbortSignal) => {
     setLoading(true);
@@ -286,6 +290,56 @@ export function BillingTab({ api }: Props) {
     }
   };
 
+  const subscribe = async (plan: DashboardMemberPlan) => {
+    setPlanBusy(plan.id);
+    setPlanError("");
+    setPlanNotice("");
+    try {
+      const result = (await api("billing/subscribe", {
+        method: "POST",
+        body: JSON.stringify({ planId: plan.id }),
+      })) as { url?: string };
+      if (result.url) {
+        window.location.assign(result.url);
+        return;
+      }
+      setPlanError(tr("The subscription could not be started."));
+    } catch (err) {
+      setPlanError(billingError(err, tr("The subscription could not be started.")));
+    } finally {
+      setPlanBusy("");
+    }
+  };
+
+  const cancelSubscription = async () => {
+    if (
+      !window.confirm(
+        tr(
+          "Cancel your subscription? It stays active until the end of the period you already paid for.",
+        ),
+      )
+    ) {
+      return;
+    }
+    setPlanBusy("cancel");
+    setPlanError("");
+    setPlanNotice("");
+    try {
+      await api("billing/subscription/cancel", { method: "POST" });
+      setPlanNotice(
+        tr("Subscription cancelled: it stays active until the end of the current period."),
+      );
+      await refresh();
+      await loadBilling();
+    } catch (err) {
+      setPlanError(billingError(err, tr("The subscription could not be cancelled.")));
+    } finally {
+      setPlanBusy("");
+    }
+  };
+
+  const plans = billing?.plans ?? [];
+  const subscription = billing?.subscription ?? null;
   const windowStates = user?.quotaWindows ?? [];
   const planWindows = user?.plan?.mode === "subscription" ? user.plan.windows ?? [] : [];
   const remaining = user?.usage.remainingCreditUsd;
@@ -383,6 +437,113 @@ export function BillingTab({ api }: Props) {
               </button>
             </div>
           </form>
+        </section>
+      ) : null}
+
+      {plans.length > 0 ? (
+        <section className="panel" aria-labelledby="member-plans-title">
+          <div className="section-split-header">
+            <div>
+              <h2 id="member-plans-title">{tr("Plans")}</h2>
+              <p className="muted">
+                {tr("A plan adds rolling usage windows every month. One plan at a time, and you keep the period you already paid for when you cancel.")}
+              </p>
+            </div>
+          </div>
+          {planError && <div className="error" role="alert">{planError}</div>}
+          {planNotice && <div className="notice" role="status">{planNotice}</div>}
+          <div className="plan-grid">
+            {plans.map((plan) => {
+              const isCurrent =
+                subscription !== null &&
+                subscription.planRef === plan.id &&
+                subscription.status !== "canceled";
+              const endsOn = subscription?.currentPeriodEnd
+                ? new Date(subscription.currentPeriodEnd).toLocaleDateString(activeLocale())
+                : undefined;
+              return (
+                <article
+                  className={`plan-card${isCurrent ? " plan-card-current" : ""}`}
+                  key={plan.id}
+                >
+                  <header className="plan-card-head">
+                    <h3>{plan.name}</h3>
+                    {isCurrent && <span className="badge badge-live">{tr("Your plan")}</span>}
+                  </header>
+                  <p className="plan-price">
+                    <strong>
+                      {typeof plan.amountCents === "number"
+                        ? price(plan.amountCents, billing?.currency ?? "EUR")
+                        : typeof plan.priceUsd === "number"
+                          ? money(plan.priceUsd)
+                          : "—"}
+                    </strong>
+                    <span>/{tr("month")}</span>
+                  </p>
+                  <ul className="plan-limit-list">
+                    <li>
+                      <span>
+                        {tr("Next 5 hours")}:{" "}
+                        {plan.fiveHour?.creditUsd !== undefined
+                          ? money(plan.fiveHour.creditUsd)
+                          : tr("Unlimited")}
+                      </span>
+                    </li>
+                    <li>
+                      <span>
+                        {tr("This week")}:{" "}
+                        {plan.week?.creditUsd !== undefined
+                          ? money(plan.week.creditUsd)
+                          : tr("Unlimited")}
+                      </span>
+                    </li>
+                  </ul>
+                  {isCurrent ? (
+                    <div className="plan-actions">
+                      <p className="muted">
+                        {subscription?.cancelAtPeriodEnd && endsOn
+                          ? tr("Cancels on {date}", { date: endsOn })
+                          : endsOn
+                            ? tr("Renews on {date}", { date: endsOn })
+                            : tr("Active")}
+                      </p>
+                      {!subscription?.cancelAtPeriodEnd && (
+                        <button
+                          className="btn"
+                          type="button"
+                          disabled={Boolean(planBusy)}
+                          onClick={() => void cancelSubscription()}
+                        >
+                          {planBusy === "cancel" ? tr("Cancelling…") : tr("Cancel subscription")}
+                        </button>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="plan-actions">
+                      <button
+                        className="btn primary"
+                        type="button"
+                        disabled={Boolean(planBusy) || subscription !== null}
+                        title={subscription !== null ? tr("One plan at a time") : undefined}
+                        onClick={() => void subscribe(plan)}
+                      >
+                        {planBusy === plan.id
+                          ? tr("Redirecting…")
+                          : subscription !== null
+                            ? tr("One plan at a time")
+                            : tr("Subscribe")}
+                      </button>
+                    </div>
+                  )}
+                </article>
+              );
+            })}
+          </div>
+          {subscription !== null && (
+            <p className="muted">
+              {tr("One plan at a time: cancel your current plan before choosing another one.")}
+            </p>
+          )}
         </section>
       ) : null}
 

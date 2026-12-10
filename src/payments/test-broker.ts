@@ -28,6 +28,22 @@ export type StubPayment = {
   invoicePdf?: string;
 };
 
+export type StubSubscription = {
+  id: string;
+  userRef: string;
+  planRef: string;
+  status: "active" | "past_due" | "unpaid" | "incomplete" | "canceled";
+  cancelAtPeriodEnd: boolean;
+  currentPeriodEnd?: number;
+  interval: "month" | "year";
+  amountCents: number;
+  currency: string;
+  paidPeriods: number;
+  createdAt: number;
+  updatedAt: number;
+  canceledAt?: number;
+};
+
 export type StubEvent = {
   seq: number;
   type: string;
@@ -51,7 +67,11 @@ export type StubBroker = {
   /** Shape of the next off-session charge. */
   autoRechargeStatus: "succeeded" | "requires_action" | "failed";
   autoRechargeCalls: Array<Record<string, unknown>>;
+  subscriptions: Map<string, StubSubscription>;
+  cancelCalls: string[];
+  setSubscription: (subscription: StubSubscription) => void;
   markCardSaved: () => void;
+  emit: (type: string, payload: Record<string, unknown>) => void;
   close: () => Promise<void>;
   markPaid: (sessionId: string) => StubPayment;
   markRefunded: (sessionId: string, amountCents: number) => StubPayment;
@@ -80,6 +100,7 @@ export async function createStubBroker(): Promise<StubBroker> {
   const secret = "inst_secret_test";
   const instanceId = "ins_test";
   const payments = new Map<string, StubPayment>();
+  const subscriptions = new Map<string, StubSubscription>();
   const events: StubEvent[] = [];
   let counter = 0;
   let seq = 0;
@@ -102,6 +123,12 @@ export async function createStubBroker(): Promise<StubBroker> {
     cardSaved: false,
     autoRechargeStatus: "succeeded",
     autoRechargeCalls: [],
+    subscriptions,
+    cancelCalls: [],
+    setSubscription: (subscription: StubSubscription) => {
+      subscriptions.set(subscription.id, subscription);
+    },
+    emit,
     markCardSaved: () => {
       state.cardSaved = true;
     },
@@ -263,6 +290,29 @@ export async function createStubBroker(): Promise<StubBroker> {
         netCents: payment.netCents,
         currency: payment.currency,
       }, secret);
+      return;
+    }
+    if (method === "GET" && url.pathname === "/v1/subscriptions") {
+      const userRef = url.searchParams.get("userRef") ?? "";
+      const subscription = [...state.subscriptions.values()].find(
+        (candidate) => candidate.userRef === userRef && candidate.status !== "canceled",
+      );
+      send(res, 200, { subscription: subscription ?? null }, secret);
+      return;
+    }
+    if (method === "POST" && url.pathname.startsWith("/v1/subscriptions/") && url.pathname.endsWith("/cancel")) {
+      const subscriptionId = decodeURIComponent(
+        url.pathname.slice("/v1/subscriptions/".length, -"/cancel".length),
+      );
+      const subscription = state.subscriptions.get(subscriptionId);
+      if (!subscription) {
+        send(res, 404, { error: "subscription_not_found" }, secret);
+        return;
+      }
+      subscription.cancelAtPeriodEnd = true;
+      subscription.updatedAt = Date.now();
+      state.cancelCalls.push(subscriptionId);
+      send(res, 200, { subscription }, secret);
       return;
     }
     if (method === "GET" && url.pathname === "/v1/payment-method") {

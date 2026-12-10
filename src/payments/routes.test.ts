@@ -344,3 +344,78 @@ test("onboarding prefers the configured public URL over the request host", async
     await harness.close();
   }
 });
+
+
+test("a member subscribes, reads and cancels through the billing routes", async () => {
+  const harness = await start();
+  try {
+    await harness.store.patchSettings({
+      subscriptionPlans: [
+        {
+          id: "pro",
+          name: "Pro",
+          priceUsd: 19,
+          fiveHour: { creditUsd: 5 },
+          week: { creditUsd: 25 },
+        },
+      ],
+    });
+    await harness.service.updateSettings({
+      connect: {
+        status: "active",
+        chargesEnabled: true,
+        payoutsEnabled: true,
+        requirementsDue: [],
+        updatedAt: NOW,
+      },
+    });
+    const member = { "x-role": "member", "x-user": "usr_1" };
+
+    const unauthorized = await fetch(`${harness.baseUrl}/admin/billing/subscribe`, {
+      method: "POST",
+      headers: { ...admin(), "content-type": "application/json" },
+      body: JSON.stringify({ planId: "pro" }),
+    });
+    assert.equal(unauthorized.status, 403);
+
+    const started = await fetch(`${harness.baseUrl}/admin/billing/subscribe`, {
+      method: "POST",
+      headers: { ...member, "content-type": "application/json" },
+      body: JSON.stringify({ planId: "pro" }),
+    });
+    assert.equal(started.status, 201);
+    const session = (await started.json()) as { url: string };
+    assert.match(session.url, /checkout\.stripe\.test/);
+
+    harness.broker.setSubscription({
+      id: "sub_routes",
+      userRef: "usr_1",
+      planRef: "pro",
+      status: "active",
+      cancelAtPeriodEnd: false,
+      currentPeriodEnd: NOW + 30 * 24 * 60 * 60 * 1000,
+      interval: "month",
+      amountCents: 1900,
+      currency: "EUR",
+      paidPeriods: 1,
+      createdAt: NOW,
+      updatedAt: NOW,
+    });
+
+    const read = await fetch(`${harness.baseUrl}/admin/billing/subscription`, { headers: member });
+    assert.equal(read.status, 200);
+    const current = (await read.json()) as { subscription: { id: string } };
+    assert.equal(current.subscription.id, "sub_routes");
+
+    const canceled = await fetch(`${harness.baseUrl}/admin/billing/subscription/cancel`, {
+      method: "POST",
+      headers: member,
+    });
+    assert.equal(canceled.status, 200);
+    const after = (await canceled.json()) as { subscription: { cancelAtPeriodEnd: boolean } };
+    assert.equal(after.subscription.cancelAtPeriodEnd, true);
+    assert.deepEqual(harness.broker.cancelCalls, ["sub_routes"]);
+  } finally {
+    await harness.close();
+  }
+});

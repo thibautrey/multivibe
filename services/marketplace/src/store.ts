@@ -13,6 +13,7 @@ import type {
   Payment,
   RefundRecord,
   StripeEventRecord,
+  Subscription,
 } from "./types.js";
 
 const MAX_OUTBOX_EVENTS = 10_000;
@@ -57,6 +58,7 @@ export class MarketplaceStore {
         payments: parsed.payments ?? [],
         mandates: parsed.mandates ?? [],
         refunds: parsed.refunds ?? [],
+        subscriptions: parsed.subscriptions ?? [],
         outbox: parsed.outbox ?? [],
         stripeEvents: parsed.stripeEvents ?? [],
         idempotency: parsed.idempotency ?? [],
@@ -264,6 +266,62 @@ export class MarketplaceStore {
     }
     await this.commit();
     return clone(mandate);
+  }
+
+  // --- Subscriptions -------------------------------------------------------
+
+  async createSubscription(subscription: Subscription): Promise<Subscription> {
+    this.data.subscriptions.push(clone(subscription));
+    await this.commit();
+    return clone(subscription);
+  }
+
+  findSubscription(id: string): Subscription | undefined {
+    const found = this.data.subscriptions.find((candidate) => candidate.id === id);
+    return found ? clone(found) : undefined;
+  }
+
+  findSubscriptionByStripeId(stripeSubscriptionId: string): Subscription | undefined {
+    const found = this.data.subscriptions.find(
+      (candidate) => candidate.stripeSubscriptionId === stripeSubscriptionId,
+    );
+    return found ? clone(found) : undefined;
+  }
+
+  /**
+   * The subscription that currently governs one member of one instance. A
+   * member who canceled and resubscribed keeps both rows; the newest live one
+   * wins.
+   */
+  findMemberSubscription(
+    instanceId: string,
+    userRef: string,
+    livemode?: boolean,
+  ): Subscription | undefined {
+    return this.data.subscriptions
+      .filter(
+        (candidate) =>
+          candidate.instanceId === instanceId &&
+          candidate.userRef === userRef &&
+          candidate.status !== "canceled" &&
+          (livemode === undefined || candidate.livemode === livemode),
+      )
+      .sort((left, right) => right.createdAt - left.createdAt)[0];
+  }
+
+  listSubscriptions(instanceId: string): Subscription[] {
+    return this.data.subscriptions
+      .filter((candidate) => candidate.instanceId === instanceId)
+      .sort((left, right) => right.createdAt - left.createdAt)
+      .map(clone);
+  }
+
+  async updateSubscription(id: string, patch: Partial<Subscription>): Promise<Subscription | undefined> {
+    const index = this.data.subscriptions.findIndex((candidate) => candidate.id === id);
+    if (index === -1) return undefined;
+    this.data.subscriptions[index] = { ...this.data.subscriptions[index], ...patch, id };
+    await this.commit();
+    return clone(this.data.subscriptions[index]);
   }
 
   // --- Refunds -------------------------------------------------------------
