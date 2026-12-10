@@ -466,7 +466,7 @@ export function AliasesTab({
       </section>}
 
       {!member && activeSection === "settings" && <section className="panel alias-routing-panel" id="alias-panel-settings" role="tabpanel">
-        <div className="section-heading-with-help"><div><h2>{t("Image request model")}</h2><p className="muted">{t("Optionally route image requests to a specific model instead of the default.")}</p></div><HelpTooltip text={t("This override only affects image requests. Leave it empty to use the normal model selection.")} /></div>
+        <div className="section-heading-with-help"><div><h2>{t("Image request model")}</h2><p className="muted">{t("Optionally route image requests to a specific model instead of the default.")}</p></div><HelpTooltip text={t("This override only applies when the request does not name a model or alias. Leave it empty to use the normal model selection.")} /></div>
         <div className="grid alias-grid"><label><span className="field-label">{t("Override model")} <HelpTooltip text={t("The model that will handle image requests when an override is configured.")} /></span><ModelSelector models={availableModels} value={settings.imageRequestModelOverride ?? ""} onChange={(model) => void patchSettings({ imageRequestModelOverride: model || undefined })} /></label><button className="btn ghost" type="button" disabled={!settings.imageRequestModelOverride} onClick={() => void patchSettings({ imageRequestModelOverride: undefined })} title={t("Remove the image model override")}>{t("Clear override")}</button></div>
       </section>}
     </>
