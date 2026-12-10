@@ -384,14 +384,14 @@ test("the subscription offer renders the saving, plan and an unsubscribe footer"
   );
   for (const value of [
     "Start your week with lower usage costs",
-    "Your spend (28 days)",
+    "Prepaid usage (28 days)",
     "$30.00",
     "$5.00/month",
     "Estimated saving",
     "$25.00",
     "Nov 9 – Dec 7",
     "Starter",
-    "Plans are offered by your workspace administrator",
+    "Ask your workspace administrator to switch you to a plan",
   ]) {
     assert.ok(rendered.html.includes(value), `HTML should include ${value}`);
     assert.ok(rendered.text.includes(value), `text should include ${value}`);

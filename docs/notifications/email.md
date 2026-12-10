@@ -333,7 +333,7 @@ A member receives the offer only when all of the following hold:
 - role `member`, active account, valid email address;
 - the member is not on a subscription plan (`plan.mode !== "subscription"`);
 - usage is billed from a prepaid wallet (`walletUsd`) and no administrator
-  allowance applies, so the recorded cost is money the member actually paid;
+  allowance applies, so the recorded cost is prepaid credit the member spent;
 - the member did not opt out of subscription offers;
 - the analytics report shows a positive recorded cost in the window;
 - an enabled plan with a price leaves a saving of at least one dollar.
@@ -341,13 +341,16 @@ A member receives the offer only when all of the following hold:
 Accounts covered by an administrator allowance, unlimited credit or a mix of an
 allowance and a wallet receive nothing: their usage is free or only partly
 billed, and the analytics report cannot attribute the granted part per request,
-so the email would overstate the saving.
+so the email would overstate the saving. A wallet can also hold administrator
+adjustments or bonus credit, so the email describes recorded prepaid spend, not
+a bank statement.
 
 The run recommends the **cheapest qualifying plan** whose caps can carry the
 member's observed usage. The plan's 5-hour and weekly spend, token and request
-caps must each cover the member's peak usage in that window, derived from the
-hourly timeseries with a rolling 5-hour and 7-day sum; when the report carries
-no timeseries, the whole window's totals are used as a conservative stand-in.
+caps must each cover the member's peak usage in that window, each dimension
+measured on its own worst window, derived from the hourly timeseries with a
+rolling 5-hour and 7-day sum; when the report carries no timeseries, the whole
+window's totals are used as a conservative stand-in.
 A plan that only covers the 28-day average could still block the member during
 their busiest week, so it is not recommended. The email states the four-week
 spend, the plan's published monthly price and the difference, and carries a
@@ -357,9 +360,10 @@ usage is placed in the message.
 
 Idempotency is per member and per month: `subscriptionOffers.lastSentFor` stores
 the send instant and is written only after the transport reports `sent`, so a
-failed delivery is retried on a later tick and a restart never sends the same
-month twice. The unsubscribe token is written before the first send so the footer
-link works immediately.
+failed delivery is retried on a later tick and a restart never re-sends a month
+already recorded. A crash between the transport and that marker can duplicate
+one message: delivery is at-least-once, not exactly-once. The unsubscribe token
+is written before the first send so the footer link works immediately.
 
 Delivery is opt-out and **separate from product tips and usage recaps**. Every
 offer links to `GET /unsubscribe/subscription-offers?token=…`, which only

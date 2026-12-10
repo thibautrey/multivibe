@@ -273,6 +273,36 @@ test("the analytics report becomes the totals and both rolling peaks", () => {
   assert.equal(nudgeStatsFromAnalytics(report(0)), undefined);
 });
 
+test("peaks are tracked per dimension, not on the busiest-cost window", () => {
+  const stats = nudgeStatsFromAnalytics({
+    stats: {
+      totals: {
+        requests: 2,
+        tokensInput: 1_100_000,
+        tokensOutput: 0,
+        tokensTotal: 1_100_000,
+        costUsd: 8,
+      },
+      timeseries: [
+        { at: WINDOW_START, costUsd: 2, tokensTotal: 1_000_000, requests: 1 },
+        { at: WINDOW_START + 10 * DAY_MS, costUsd: 6, tokensTotal: 100_000, requests: 1 },
+      ],
+    },
+  });
+  // The spend peak is the isolated expensive bucket; the token peak is the
+  // other one. A plan must cover each dimension on its own worst window.
+  assert.deepEqual(stats?.peakFiveHour, {
+    costUsd: 6,
+    tokens: 1_000_000,
+    requests: 1,
+  });
+  assert.deepEqual(stats?.peakWeek, {
+    costUsd: 6,
+    tokens: 1_000_000,
+    requests: 1,
+  });
+});
+
 test("eligible plans are enabled, priced and sorted cheapest first", () => {
   const plans = eligibleNudgePlans([
     plan({ id: "pro", name: "Pro", priceUsd: 20 }),
@@ -312,6 +342,26 @@ test("the cheapest plan that covers every window maximizes the honest saving", (
     plan({ id: "safe", priceUsd: 10, week: {}, fiveHour: { creditUsd: 5 } }),
   ]);
   assert.equal(chooseNudgeOffer(burst, usage(30))?.plan.id, "safe");
+
+  // A 5-hour token cap must cover the token peak, even when the cost peak sits
+  // in another window and the spend cap would pass.
+  const burstTokens = eligibleNudgePlans([
+    plan({
+      id: "token-burst",
+      priceUsd: 2,
+      week: {},
+      fiveHour: { creditUsd: 10, maxTokens: 500_000 },
+    }),
+  ]);
+  assert.equal(
+    chooseNudgeOffer(
+      burstTokens,
+      usage(30, {
+        peakFiveHour: { costUsd: 6, tokens: 1_000_000, requests: 1 },
+      }),
+    ),
+    undefined,
+  );
 
   // A token or request cap below the observed peak is just as disqualifying.
   const tokenCapped = eligibleNudgePlans([
@@ -546,6 +596,12 @@ test("an opt-out or an upgrade that lands before the send wins over the snapshot
   for (const fresh of [
     makeUser({ subscriptionOffers: { optedOutAt: MONDAY + 1 } }),
     makeUser({ plan: { mode: "subscription", name: "Pro" } }),
+    makeUser({
+      subscriptionOffers: {
+        token: "offer-unsubscribe-token-value-123456",
+        lastSentFor: new Date(MONDAY).toISOString(),
+      },
+    }),
   ]) {
     const users = [makeUser()];
     const sends: Send[] = [];
@@ -578,6 +634,88 @@ test("an opt-out or an upgrade that lands before the send wins over the snapshot
     assert.equal(result.sent.length, 0);
     assert.equal(sends.length, 0);
   }
+});
+
+test("an opt-out that lands after the send is preserved in the recorded state", async () => {
+  const TOKEN = "offer-unsubscribe-token-value-123456";
+  const base = makeUser({ subscriptionOffers: { token: TOKEN } });
+  const users = [base];
+  let reads = 0;
+  const result = await runSubscriptionNudge({
+    store: {
+      async listUsers() {
+        return users.map((user) => structuredClone(user));
+      },
+      async findUser() {
+        reads += 1;
+        return reads === 1
+          ? structuredClone(base)
+          : {
+              ...structuredClone(base),
+              subscriptionOffers: { token: TOKEN, optedOutAt: MONDAY + 5 },
+            };
+      },
+      async patchUser(id, patch) {
+        Object.assign(users[0], patch);
+        return structuredClone(users[0]);
+      },
+      async getSettings() {
+        return { subscriptionPlans: [plan()] };
+      },
+    },
+    now: MONDAY,
+    appUrl: "https://dash.example.test",
+    report: async () => report(30),
+    send: async (user, event) => ({
+      status: "sent",
+      type: event.type,
+      to: user.email,
+    }),
+  });
+
+  assert.equal(result.sent.length, 1);
+  assert.equal(users[0].subscriptionOffers?.optedOutAt, MONDAY + 5);
+  assert.equal(users[0].subscriptionOffers?.lastSentFor, new Date(MONDAY).toISOString());
+  assert.equal(users[0].subscriptionOffers?.token, TOKEN);
+});
+
+test("a failed post-send re-read writes nothing instead of the stale snapshot", async () => {
+  const base = makeUser({
+    subscriptionOffers: { token: "offer-unsubscribe-token-value-123456" },
+  });
+  const patches: Array<Partial<User>> = [];
+  let reads = 0;
+  const result = await runSubscriptionNudge({
+    store: {
+      async listUsers() {
+        return [structuredClone(base)];
+      },
+      async findUser() {
+        reads += 1;
+        if (reads === 1) return structuredClone(base);
+        throw new Error("store offline");
+      },
+      async patchUser(_id, patch) {
+        patches.push(patch);
+        return null;
+      },
+      async getSettings() {
+        return { subscriptionPlans: [plan()] };
+      },
+    },
+    now: MONDAY,
+    appUrl: "https://dash.example.test",
+    report: async () => report(30),
+    send: async (user, event) => ({
+      status: "sent",
+      type: event.type,
+      to: user.email,
+    }),
+    logger: { warn: () => undefined },
+  });
+
+  assert.equal(result.sent.length, 1);
+  assert.deepEqual(patches, []);
 });
 
 test("an analytics failure is reported without blocking other offers", async () => {
