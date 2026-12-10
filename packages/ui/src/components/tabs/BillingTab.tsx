@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { Metric } from "../Metric";
 import { ApiError } from "../../lib/api";
 import { activeLocale, useT } from "../../i18n";
+import { sortPlansByPrice } from "../../lib/planOrder";
 import type {
   DashboardMemberBilling,
   DashboardMemberPlan,
@@ -338,7 +339,7 @@ export function BillingTab({ api }: Props) {
     }
   };
 
-  const plans = billing?.plans ?? [];
+  const plans = sortPlansByPrice(billing?.plans ?? []);
   const subscription = billing?.subscription ?? null;
   const windowStates = user?.quotaWindows ?? [];
   const planWindows = user?.plan?.mode === "subscription" ? user.plan.windows ?? [] : [];
