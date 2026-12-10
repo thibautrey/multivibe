@@ -428,6 +428,82 @@ test("the subscription offer renders the saving, plan and an unsubscribe footer"
   assert.match(escaped.html, /https:\/\/app\.example\.test\/\?tab=pricing/);
 });
 
+test("the subscription offer renders the off-peak plan beside the all-on-peak one", () => {
+  const rendered = renderNotification(
+    {
+      type: "subscription_offer",
+      data: {
+        periodLabel: "Nov 9 – Dec 7",
+        windowDays: 28,
+        requests: 142,
+        tokensTotal: 1_200_000,
+        costUsd: 28,
+        planName: "Starter",
+        planPriceUsd: 5,
+        savingsUsd: 23,
+        offPeak: {
+          sharePercent: 35,
+          windowLabel: "every day 22:00–06:00 (UTC)",
+          projectedCostUsd: 23.1,
+          planName: "Starter",
+          planPriceUsd: 5,
+          savingsUsd: 23,
+        },
+        allOnPeak: { costUsd: 28, planName: "Pro", planPriceUsd: 20 },
+      },
+    },
+    { recipientName: "Sam", appUrl: "https://dash.example.test" },
+  );
+
+  assert.equal(
+    rendered.subject,
+    "Save $23.00 a month by moving some work off-peak",
+  );
+  for (const value of [
+    "Two ways to lower your usage costs",
+    "Off-peak plan",
+    "Starter · $5.00/month",
+    "about 35% of your peak work moved",
+    "every day 22:00–06:00 (UTC)",
+    "$23.10 off-peak",
+    "Run anything on-peak",
+    "Pro · $20.00/month",
+    "No timing rules",
+    "the lower rate only applies while your work actually runs inside the off-peak window",
+  ]) {
+    assert.ok(rendered.html.includes(value), `HTML should include ${value}`);
+    assert.ok(rendered.text.includes(value), `text should include ${value}`);
+  }
+  assert.ok(rendered.text.includes("Moving about 35% of your on-peak work"));
+  assert.ok(rendered.text.includes("keep every request on-peak"));
+  assert.ok(rendered.html.includes("Compare the plans"));
+});
+
+test("the subscription offer renders only the peak alternative when there is no shift", () => {
+  const rendered = renderNotification(
+    {
+      type: "subscription_offer",
+      data: {
+        periodLabel: "Nov 9 – Dec 7",
+        windowDays: 28,
+        requests: 10,
+        tokensTotal: 1_000,
+        costUsd: 28,
+        planName: "Starter",
+        planPriceUsd: 5,
+        savingsUsd: 23,
+        allOnPeak: { costUsd: 34, planName: "Pro", planPriceUsd: 20 },
+      },
+    },
+    { appUrl: "https://dash.example.test" },
+  );
+
+  assert.equal(rendered.subject, "Start your week saving $23.00 on MultiVibe");
+  assert.ok(rendered.text.includes("Run anything on-peak"));
+  assert.ok(!rendered.text.includes("Off-peak plan"));
+  assert.ok(!rendered.html.includes("moving some work off-peak"));
+});
+
 test("the yearly recap renders the year in review, its ranks and an unsubscribe footer", () => {
   const rendered = renderNotification(
     {
