@@ -332,17 +332,28 @@ A member receives the offer only when all of the following hold:
 
 - role `member`, active account, valid email address;
 - the member is not on a subscription plan (`plan.mode !== "subscription"`);
+- usage is billed from a prepaid wallet (`walletUsd`) and no administrator
+  allowance applies, so the recorded cost is money the member actually paid;
 - the member did not opt out of subscription offers;
 - the analytics report shows a positive recorded cost in the window;
 - an enabled plan with a price leaves a saving of at least one dollar.
 
-The run recommends the **cheapest qualifying plan**. When a plan publishes
-weekly spend, token or request caps, those caps scaled to four weeks must cover
-the member's observed usage; otherwise the member could not reproduce the same
-usage under that plan and it is not recommended. The email states the four-week
+Accounts covered by an administrator allowance, unlimited credit or a mix of an
+allowance and a wallet receive nothing: their usage is free or only partly
+billed, and the analytics report cannot attribute the granted part per request,
+so the email would overstate the saving.
+
+The run recommends the **cheapest qualifying plan** whose caps can carry the
+member's observed usage. The plan's 5-hour and weekly spend, token and request
+caps must each cover the member's peak usage in that window, derived from the
+hourly timeseries with a rolling 5-hour and 7-day sum; when the report carries
+no timeseries, the whole window's totals are used as a conservative stand-in.
+A plan that only covers the 28-day average could still block the member during
+their busiest week, so it is not recommended. The email states the four-week
 spend, the plan's published monthly price and the difference, and carries a
-footnote that the figure is an estimate and that plan usage limits may apply.
-Only the recipient's own usage is placed in the message.
+footnote that the figure is an estimate, that plan usage limits may apply and
+that plans are offered by the workspace administrator. Only the recipient's own
+usage is placed in the message.
 
 Idempotency is per member and per month: `subscriptionOffers.lastSentFor` stores
 the send instant and is written only after the transport reports `sent`, so a
@@ -358,7 +369,8 @@ subscription offers and plan suggestions** preference on the account's
 monthly offers. The message also carries a `List-Unsubscribe` header.
 Transactional account emails are unaffected.
 
-Disable the whole sender with `MULTIVIBE_SUBSCRIPTION_NUDGE=false`.
+Promotional email is opt-in: enable the sender with
+`MULTIVIBE_SUBSCRIPTION_NUDGE=true`.
 
 ### Low-balance alert
 

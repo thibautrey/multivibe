@@ -461,7 +461,7 @@ const TEMPLATES: {
       ctaLabel: "See the plans",
       ctaUrl: safeHttpUrl(data.ctaUrl) ?? `${appBaseUrl(context.appUrl)}/?tab=pricing`,
       footerNote:
-        "Estimate based on your recorded pay-as-you-go spend and the plan's published monthly price; plan usage limits may apply.",
+        "Estimate based on your recorded pay-as-you-go spend and the plan's published monthly price; plan usage limits may apply. Plans are offered by your workspace administrator.",
       ...(unsubscribeUrl
         ? {
             footerLink: {

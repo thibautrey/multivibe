@@ -391,6 +391,7 @@ test("the subscription offer renders the saving, plan and an unsubscribe footer"
     "$25.00",
     "Nov 9 – Dec 7",
     "Starter",
+    "Plans are offered by your workspace administrator",
   ]) {
     assert.ok(rendered.html.includes(value), `HTML should include ${value}`);
     assert.ok(rendered.text.includes(value), `text should include ${value}`);

@@ -430,13 +430,13 @@ export const MULTIVIBE_WEEKLY_DIGEST =
 export const MULTIVIBE_YEARLY_RECAP =
   (process.env.MULTIVIBE_YEARLY_RECAP ?? "").trim().toLowerCase() !== "false";
 /**
- * Weekly promotional subscription offers. They only go out when an
+ * Monthly promotional subscription offers. They only go out when an
  * administrator has published enabled plans with a price and the member's own
- * pay-as-you-go spend beats the recommended plan; on by default, set this to
- * `false` to keep them off on this instance.
+ * prepaid pay-as-you-go spend beats the recommended plan. Promotional email is
+ * opt-in on this instance: set this to exactly `true` to enable the sender.
  */
 export const MULTIVIBE_SUBSCRIPTION_NUDGE =
-  (process.env.MULTIVIBE_SUBSCRIPTION_NUDGE ?? "").trim().toLowerCase() !== "false";
+  (process.env.MULTIVIBE_SUBSCRIPTION_NUDGE ?? "").trim().toLowerCase() === "true";
 /**
  * Low-balance alert. It is on by default for every member with a credit limit;
  * set this to `false` to keep the sender off on this instance.
