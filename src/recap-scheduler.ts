@@ -1,12 +1,12 @@
 /**
- * Shared scheduler for the usage recap emails.
+ * Shared scheduler for the recurring member emails.
  *
- * The weekly recap and the annual review share one behaviour: a quarter-hour
- * tick, delivery only inside a catch-up window around a fixed send instant, a
- * single in-flight run, a per-period completion marker and an hourly backoff
- * after a delivery failure. Keeping it here means the two schedules cannot
- * drift apart, and the rules are unit-tested instead of living inline in
- * `server.ts`.
+ * The weekly recap, the annual review and the monthly subscription offer share
+ * one behaviour: a quarter-hour tick, delivery only inside a catch-up window
+ * around a fixed send instant, a single in-flight run, a per-period completion
+ * marker and an hourly backoff after a delivery failure. Keeping it here means
+ * the schedules cannot drift apart, and the rules are unit-tested instead of
+ * living inline in `server.ts`.
  */
 export type RecapRunOutcome = {
   sent: number;
@@ -57,12 +57,12 @@ export type RecapScheduler = {
 const HOUR_MS = 60 * 60 * 1_000;
 
 /**
- * Serialize account-record updates across the two recap runs.
+ * Serialize account-record updates across the recurring runs.
  *
- * Both schedules patch the same `weeklyEmails` object, and their catch-up
- * windows can overlap (a December 24 review retried on a Sunday evening, for
- * example). Running one at a time keeps a late retry from replacing a state
- * another run just wrote.
+ * The recap runs patch `weeklyEmails` and the offer run patches
+ * `subscriptionOffers`, and their catch-up windows can overlap (a December 24
+ * review retried on a Sunday evening, for example). Running one at a time
+ * keeps a late retry from replacing a state another run just wrote.
  */
 export function createSerialQueue(): <T>(task: () => Promise<T>) => Promise<T> {
   let tail: Promise<unknown> = Promise.resolve();

@@ -7,6 +7,7 @@ import {
   SUBSCRIPTION_NUDGE_MIN_SAVINGS_USD,
   chooseNudgeOffer,
   eligibleNudgePlans,
+  isPrepaidUsageMember,
   isSubscriptionNudgeCandidate,
   isSubscriptionNudgeDue,
   nudgeStatsFromAnalytics,
@@ -14,11 +15,14 @@ import {
   subscriptionNudgeLinks,
   subscriptionNudgePeriodLabel,
   subscriptionNudgeSchedule,
+  type NudgeStats,
   type SubscriptionNudgeStore,
 } from "./nudge.js";
 
 const MONDAY = new Date(2026, 11, 7, 9, 0, 0, 0).getTime();
 const PREVIOUS_MONTH_MONDAY = new Date(2026, 10, 2, 9, 0, 0, 0).getTime();
+const DAY_MS = 24 * 60 * 60 * 1000;
+const WINDOW_START = new Date(2026, 10, 10, 0, 0, 0, 0).getTime();
 
 type Send = { user: User; event: NotificationEvent };
 
@@ -31,7 +35,8 @@ function makeUser(overrides: Partial<User> = {}): User {
     status: "active",
     quota: { period: "month" },
     usage: { requests: 0, tokens: 0, costUsd: 0 },
-    createdAt: PREVIOUS_MONTH_MONDAY - 90 * 24 * 60 * 60 * 1000,
+    walletUsd: 100,
+    createdAt: PREVIOUS_MONTH_MONDAY - 90 * DAY_MS,
     updatedAt: PREVIOUS_MONTH_MONDAY,
     ...overrides,
   };
@@ -47,7 +52,17 @@ function plan(overrides: Partial<SubscriptionPlan> = {}): SubscriptionPlan {
   };
 }
 
+/**
+ * One daily bucket per day of the covered window, so the rolling peaks are a
+ * quarter of the totals (7 of 28 days) and a single day for the 5-hour peak.
+ */
 function report(costUsd: number, requests = 12) {
+  const buckets = Array.from({ length: 28 }, (_, index) => ({
+    at: WINDOW_START + index * DAY_MS,
+    requests: requests / 28,
+    tokensTotal: 1_000_000 / 28,
+    costUsd: costUsd / 28,
+  }));
   return {
     stats: {
       totals: {
@@ -60,8 +75,27 @@ function report(costUsd: number, requests = 12) {
         latencyAvgMs: 900,
       },
       models: [{ model: "claude-sonnet-4-5", count: requests }],
-      timeseries: [],
+      timeseries: buckets,
     },
+  };
+}
+
+function usage(costUsd: number, overrides: Partial<NudgeStats> = {}): NudgeStats {
+  return {
+    requests: 100,
+    tokensTotal: 1_000_000,
+    costUsd,
+    peakFiveHour: {
+      costUsd: costUsd / 28,
+      tokens: 1_000_000 / 28,
+      requests: 100 / 28,
+    },
+    peakWeek: {
+      costUsd: costUsd / 4,
+      tokens: 250_000,
+      requests: 25,
+    },
+    ...overrides,
   };
 }
 
@@ -72,19 +106,18 @@ function makeStore(
   store: SubscriptionNudgeStore;
   users: User[];
   patches: Array<{ id: string; patch: Partial<User> }>;
-  setPlans: (next: SubscriptionPlan[]) => void;
 } {
   const patches: Array<{ id: string; patch: Partial<User> }> = [];
-  let currentPlans = plans;
   return {
     users,
     patches,
-    setPlans(next) {
-      currentPlans = next;
-    },
     store: {
       async listUsers() {
         return users.map((user) => structuredClone(user));
+      },
+      async findUser(id) {
+        const user = users.find((entry) => entry.id === id);
+        return user ? structuredClone(user) : null;
       },
       async patchUser(id, patch) {
         const index = users.findIndex((user) => user.id === id);
@@ -94,7 +127,7 @@ function makeStore(
         return structuredClone(users[index]);
       },
       async getSettings() {
-        return { subscriptionPlans: currentPlans };
+        return { subscriptionPlans: plans };
       },
     },
   };
@@ -196,23 +229,45 @@ test("starting later in the month does not email a stale offer", async () => {
   assert.equal(sends.length, 0);
 });
 
-test("the analytics report becomes the numbers compared with the plan", () => {
+test("the analytics report becomes the totals and both rolling peaks", () => {
+  const hour = 60 * 60 * 1000;
   const stats = nudgeStatsFromAnalytics({
     stats: {
       totals: {
-        requests: 142,
-        tokensInput: 900_000,
-        tokensOutput: 300_000,
-        tokensTotal: 1_200_000,
-        costUsd: 37.456,
+        requests: 4,
+        tokensInput: 9_000,
+        tokensOutput: 1_000,
+        tokensTotal: 10_000,
+        costUsd: 14.456,
       },
+      timeseries: [
+        { at: WINDOW_START, costUsd: 2, tokensTotal: 2_000, requests: 1 },
+        { at: WINDOW_START + hour, costUsd: 3, tokensTotal: 3_000, requests: 1 },
+        { at: WINDOW_START + 2 * hour, costUsd: 4, tokensTotal: 4_000, requests: 1 },
+        { at: WINDOW_START + 10 * DAY_MS, costUsd: 5, tokensTotal: 1_000, requests: 1 },
+      ],
     },
   });
-  assert.deepEqual(stats, {
-    requests: 142,
-    tokensTotal: 1_200_000,
-    costUsd: 37.46,
+  assert.ok(stats);
+  assert.equal(stats.costUsd, 14.46);
+  assert.equal(stats.requests, 4);
+  assert.equal(stats.tokensTotal, 10_000);
+  // Three consecutive hours sum to 9; the isolated later day is only 5.
+  assert.deepEqual(stats.peakFiveHour, { costUsd: 9, tokens: 9_000, requests: 3 });
+  assert.deepEqual(stats.peakWeek, { costUsd: 9, tokens: 9_000, requests: 3 });
+
+  // Without a timeseries the totals stand in for every window.
+  const fallback = nudgeStatsFromAnalytics({
+    stats: {
+      totals: { requests: 2, tokensTotal: 500, costUsd: 7 },
+    },
   });
+  assert.deepEqual(fallback?.peakFiveHour, {
+    costUsd: 7,
+    tokens: 500,
+    requests: 2,
+  });
+  assert.deepEqual(fallback?.peakWeek, { costUsd: 7, tokens: 500, requests: 2 });
 
   assert.equal(nudgeStatsFromAnalytics({}), undefined);
   assert.equal(nudgeStatsFromAnalytics(report(0)), undefined);
@@ -229,68 +284,112 @@ test("eligible plans are enabled, priced and sorted cheapest first", () => {
     plans.map((entry) => entry.id),
     ["starter", "pro"],
   );
-  assert.equal(plans[0].monthlyCreditUsd, 40);
+  assert.deepEqual(plans[0].week, { creditUsd: 10 });
+  assert.equal(plans[0].fiveHour, undefined);
 });
 
-test("the cheapest plan that covers the spend maximizes the honest saving", () => {
+test("the cheapest plan that covers every window maximizes the honest saving", () => {
   const plans = eligibleNudgePlans([
     plan({ id: "starter", priceUsd: 5, week: { creditUsd: 10 } }),
     plan({ id: "pro", priceUsd: 20, week: { creditUsd: 100 } }),
   ]);
-  const usage = { costUsd: 30, tokensTotal: 1_000_000, requests: 100 };
-  const offer = chooseNudgeOffer(plans, usage);
+  const offer = chooseNudgeOffer(plans, usage(30));
   assert.equal(offer?.plan.id, "starter");
   assert.equal(offer?.savingsUsd, 25);
 
-  // A weekly cap that cannot cover the observed spend is never recommended.
+  // A weekly cap below the observed peak week is never recommended, even when
+  // the 28-day average would fit.
   const capped = eligibleNudgePlans([
     plan({ id: "tiny", priceUsd: 2, week: { creditUsd: 5 } }),
     plan({ id: "pro", priceUsd: 10, week: { creditUsd: 50 } }),
   ]);
-  assert.equal(chooseNudgeOffer(capped, usage)?.plan.id, "pro");
+  assert.equal(chooseNudgeOffer(capped, usage(30))?.plan.id, "pro");
 
-  // A token or request cap below the observed usage is just as disqualifying.
+  // A 5-hour cap below the observed peak 5-hour usage disqualifies the plan
+  // even when the weekly window is unlimited.
+  const burst = eligibleNudgePlans([
+    plan({ id: "burst", priceUsd: 2, week: {}, fiveHour: { creditUsd: 0.5 } }),
+    plan({ id: "safe", priceUsd: 10, week: {}, fiveHour: { creditUsd: 5 } }),
+  ]);
+  assert.equal(chooseNudgeOffer(burst, usage(30))?.plan.id, "safe");
+
+  // A token or request cap below the observed peak is just as disqualifying.
   const tokenCapped = eligibleNudgePlans([
     plan({ id: "small", priceUsd: 2, week: { maxTokens: 100_000 } }),
     plan({ id: "large", priceUsd: 10, week: { maxTokens: 500_000 } }),
   ]);
   assert.equal(
-    chooseNudgeOffer(tokenCapped, { costUsd: 30, tokensTotal: 1_000_000, requests: 10 })?.plan.id,
+    chooseNudgeOffer(tokenCapped, usage(30, {
+      peakWeek: { costUsd: 7.5, tokens: 250_000, requests: 25 },
+    }))?.plan.id,
     "large",
   );
   assert.equal(
-    chooseNudgeOffer(tokenCapped, { costUsd: 30, tokensTotal: 2_500_000, requests: 10 }),
+    chooseNudgeOffer(tokenCapped, usage(30, {
+      peakWeek: { costUsd: 7.5, tokens: 625_000, requests: 25 },
+    })),
     undefined,
   );
   assert.equal(
-    chooseNudgeOffer(tokenCapped, { costUsd: 30, tokensTotal: 300_000, requests: 10 })?.plan.id,
+    chooseNudgeOffer(tokenCapped, usage(30, {
+      peakWeek: { costUsd: 7.5, tokens: 75_000, requests: 25 },
+    }))?.plan.id,
     "small",
+  );
+  const requestCapped = eligibleNudgePlans([
+    plan({ id: "few", priceUsd: 2, week: { maxRequests: 10 } }),
+  ]);
+  assert.equal(
+    chooseNudgeOffer(requestCapped, usage(30, {
+      peakWeek: { costUsd: 7.5, tokens: 1_000, requests: 11 },
+    })),
+    undefined,
   );
 
   // A zero weekly cap is a real cap, not "unlimited".
   const zero = eligibleNudgePlans([
     plan({ id: "zero", priceUsd: 1, week: { creditUsd: 0 } }),
   ]);
-  assert.equal(zero[0].monthlyCreditUsd, 0);
-  assert.equal(chooseNudgeOffer(zero, usage), undefined);
+  assert.equal(chooseNudgeOffer(zero, usage(30)), undefined);
 });
 
 test("no offer below the minimum saving", () => {
   const plans = eligibleNudgePlans([plan({ priceUsd: 10, week: {} })]);
-  const usage = { tokensTotal: 0, requests: 0 };
-  assert.equal(chooseNudgeOffer(plans, { ...usage, costUsd: 10.5 }), undefined);
+  assert.equal(chooseNudgeOffer(plans, usage(10.5)), undefined);
   assert.equal(
-    chooseNudgeOffer(plans, {
-      ...usage,
-      costUsd: 10 + SUBSCRIPTION_NUDGE_MIN_SAVINGS_USD,
-    })?.savingsUsd,
+    chooseNudgeOffer(plans, usage(10 + SUBSCRIPTION_NUDGE_MIN_SAVINGS_USD))
+      ?.savingsUsd,
     SUBSCRIPTION_NUDGE_MIN_SAVINGS_USD,
   );
-  assert.equal(chooseNudgeOffer(plans, { ...usage, costUsd: 0 }), undefined);
+  assert.equal(chooseNudgeOffer(plans, usage(0)), undefined);
 });
 
-test("only active members on pay-as-you-go receive the offer", () => {
+test("only active pay-as-you-go members billed from a wallet receive the offer", () => {
+  assert.equal(isPrepaidUsageMember(makeUser()), true);
   assert.equal(isSubscriptionNudgeCandidate(makeUser()), true);
+
+  // Usage covered by an administrator allowance, or free, costs nothing.
+  assert.equal(isPrepaidUsageMember(makeUser({ walletUsd: undefined })), false);
+  assert.equal(
+    isPrepaidUsageMember(
+      makeUser({ walletUsd: undefined, quota: { period: "month", creditUsd: 50 } }),
+    ),
+    false,
+  );
+  // Mixing an allowance and a wallet cannot attribute the granted part.
+  assert.equal(
+    isPrepaidUsageMember(
+      makeUser({ quota: { period: "month", creditUsd: 50 } }),
+    ),
+    false,
+  );
+  assert.equal(
+    isPrepaidUsageMember(
+      makeUser({ walletUsd: undefined, quota: { period: "month", creditUsd: 0 } }),
+    ),
+    false,
+  );
+
   assert.equal(
     isSubscriptionNudgeCandidate(
       makeUser({ plan: { mode: "subscription", name: "Pro" } }),
@@ -312,6 +411,7 @@ test("only active members on pay-as-you-go receive the offer", () => {
     ),
     false,
   );
+  // Opting out of product tips does not stop a separate offer preference.
   assert.equal(
     isSubscriptionNudgeCandidate(
       makeUser({ onboardingEmails: { sent: {}, optedOutAt: MONDAY } }),
@@ -356,6 +456,19 @@ test("an active member with spend above the plan price receives the offer", asyn
     users[0].subscriptionOffers?.token ?? "",
   );
   assert.equal(data.unsubscribeUrl, links.unsubscribeUrl);
+});
+
+test("a member served last month is offered again this month", async () => {
+  const users = [
+    makeUser({
+      subscriptionOffers: {
+        token: "offer-unsubscribe-token-value-123456",
+        lastSentFor: new Date(PREVIOUS_MONTH_MONDAY).toISOString(),
+      },
+    }),
+  ];
+  const { result } = await run({ users });
+  assert.equal(result.sent.length, 1);
 });
 
 test("a second tick in the same month never emails or re-queries a served member", async () => {
@@ -427,6 +540,44 @@ test("a failed delivery stays eligible for the next tick", async () => {
   });
   assert.equal(second.result.sent.length, 1);
   assert.equal(second.users[0].subscriptionOffers?.lastSentFor, new Date(MONDAY).toISOString());
+});
+
+test("an opt-out or an upgrade that lands before the send wins over the snapshot", async () => {
+  for (const fresh of [
+    makeUser({ subscriptionOffers: { optedOutAt: MONDAY + 1 } }),
+    makeUser({ plan: { mode: "subscription", name: "Pro" } }),
+  ]) {
+    const users = [makeUser()];
+    const sends: Send[] = [];
+    const result = await runSubscriptionNudge({
+      store: {
+        async listUsers() {
+          return users.map((user) => structuredClone(user));
+        },
+        async findUser() {
+          return structuredClone(fresh);
+        },
+        async patchUser(id, patch) {
+          const index = users.findIndex((user) => user.id === id);
+          if (index === -1) return null;
+          users[index] = { ...users[index], ...patch };
+          return structuredClone(users[index]);
+        },
+        async getSettings() {
+          return { subscriptionPlans: [plan()] };
+        },
+      },
+      now: MONDAY,
+      appUrl: "https://dash.example.test",
+      report: async () => report(30),
+      send: async (user, event) => {
+        sends.push({ user, event });
+        return { status: "sent", type: event.type, to: user.email };
+      },
+    });
+    assert.equal(result.sent.length, 0);
+    assert.equal(sends.length, 0);
+  }
 });
 
 test("an analytics failure is reported without blocking other offers", async () => {

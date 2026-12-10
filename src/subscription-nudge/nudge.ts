@@ -14,10 +14,11 @@ import type {
  * Monthly promotional offer for members who still pay as they go.
  *
  * The email is only sent when the administrator has published at least one
- * enabled subscription plan with a price *and* the member's own pay-as-you-go
- * spend over the covered window is above that price. It therefore never
- * invents a saving: the numbers come from the same user-scoped analytics report
- * as the usage recap, and a member with no positive spend receives nothing.
+ * enabled subscription plan with a price *and* the member's own prepaid
+ * pay-as-you-go spend over the covered window is above that price. It therefore
+ * never invents a saving: the numbers come from the same user-scoped analytics
+ * report as the usage recap, accounts whose usage is free or grant-covered are
+ * excluded, and a member with no positive spend receives nothing.
  *
  * To stay occasional rather than spammy, a member receives at most one offer
  * per calendar month: it goes out on the **first Monday of the month at 09:00**
@@ -114,28 +115,27 @@ export function subscriptionNudgePeriodLabel(
   return `${PERIOD_FORMATTER.format(new Date(schedule.sinceMs))} – ${PERIOD_FORMATTER.format(new Date(schedule.untilMs))}`;
 }
 
+/** Caps applied to one rolling plan window. Absent fields are unlimited. */
+export type NudgeWindowCaps = {
+  creditUsd?: number;
+  maxTokens?: number;
+  maxRequests?: number;
+};
+
 /**
  * One plan an offer can recommend.
  *
- * The `monthly*` fields are the plan's weekly caps scaled to the four-week
- * window, when the administrator set them. A plan whose cap is below the
- * member's observed usage cannot honestly promise the same usage, so it is
- * never recommended for that member.
+ * The caps are the plan's own 5-hour and weekly windows. A plan whose cap is
+ * below the member's observed peak in that window cannot honestly promise the
+ * same usage, so it is never recommended for that member.
  */
 export type NudgePlan = {
   id: string;
   name: string;
   priceUsd: number;
-  monthlyCreditUsd?: number;
-  monthlyTokensCap?: number;
-  monthlyRequestsCap?: number;
+  fiveHour?: NudgeWindowCaps;
+  week?: NudgeWindowCaps;
 };
-
-function monthlyCap(value: unknown): number | undefined {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0
-    ? Math.round(value * (SUBSCRIPTION_NUDGE_WINDOW_DAYS / 7))
-    : undefined;
-}
 
 function round2(value: number): number {
   return Math.round(value * 100) / 100;
@@ -147,11 +147,38 @@ function finiteNonNegative(value: unknown): number {
     : 0;
 }
 
+/** Copy a plan window, keeping only valid caps; an empty window is unlimited. */
+function planCaps(input: NudgeWindowCaps | undefined): NudgeWindowCaps | undefined {
+  const caps: NudgeWindowCaps = {};
+  if (
+    typeof input?.creditUsd === "number" &&
+    Number.isFinite(input.creditUsd) &&
+    input.creditUsd >= 0
+  ) {
+    caps.creditUsd = input.creditUsd;
+  }
+  if (
+    typeof input?.maxTokens === "number" &&
+    Number.isFinite(input.maxTokens) &&
+    input.maxTokens >= 0
+  ) {
+    caps.maxTokens = input.maxTokens;
+  }
+  if (
+    typeof input?.maxRequests === "number" &&
+    Number.isFinite(input.maxRequests) &&
+    input.maxRequests >= 0
+  ) {
+    caps.maxRequests = input.maxRequests;
+  }
+  return Object.keys(caps).length ? caps : undefined;
+}
+
 /**
  * Enabled plans that carry a price, cheapest first.
  *
  * Plans are ordered by price because the offer recommends the cheapest plan
- * that still covers the member's spend: that is the largest honest saving.
+ * that still covers the member's usage: that is the largest honest saving.
  */
 export function eligibleNudgePlans(
   plans: readonly SubscriptionPlan[] | undefined,
@@ -161,16 +188,14 @@ export function eligibleNudgePlans(
     if (plan.enabled === false) continue;
     const price = Number(plan.priceUsd);
     if (!plan.name.trim() || !Number.isFinite(price) || price <= 0) continue;
-    const monthlyCreditUsd = monthlyCap(plan.week?.creditUsd);
-    const monthlyTokensCap = monthlyCap(plan.week?.maxTokens);
-    const monthlyRequestsCap = monthlyCap(plan.week?.maxRequests);
+    const fiveHour = planCaps(plan.fiveHour);
+    const week = planCaps(plan.week);
     eligible.push({
       id: plan.id,
       name: plan.name,
       priceUsd: round2(price),
-      ...(monthlyCreditUsd !== undefined ? { monthlyCreditUsd } : {}),
-      ...(monthlyTokensCap !== undefined ? { monthlyTokensCap } : {}),
-      ...(monthlyRequestsCap !== undefined ? { monthlyRequestsCap } : {}),
+      ...(fiveHour ? { fiveHour } : {}),
+      ...(week ? { week } : {}),
     });
   }
   return eligible.sort((a, b) => a.priceUsd - b.priceUsd);
@@ -182,62 +207,118 @@ export type NudgeOffer = {
   savingsUsd: number;
 };
 
+/** Whether one plan window can carry the member's observed peak usage. */
+function windowCovers(
+  caps: NudgeWindowCaps | undefined,
+  peak: UsagePeak,
+): boolean {
+  if (!caps) return true;
+  if (caps.creditUsd !== undefined && caps.creditUsd < peak.costUsd) return false;
+  if (caps.maxTokens !== undefined && caps.maxTokens < peak.tokens) return false;
+  if (caps.maxRequests !== undefined && caps.maxRequests < peak.requests) {
+    return false;
+  }
+  return true;
+}
+
 /**
  * The cheapest plan that saves at least `minSavings` and can carry the
  * observed usage.
  *
- * A plan's weekly spend, token and request caps are scaled to four weeks and
- * must cover what the member actually used; otherwise they could not reproduce
- * the same usage under that plan and the saving would be misleading.
+ * The plan's 5-hour and weekly caps must cover the member's peak usage in each
+ * window, not merely the 28-day average: a weekly cap that only covers the
+ * average would still block the member the week they used the most. When the
+ * analytics report carries no timeseries, the whole window's totals are used
+ * as the peak, which is conservative.
  */
 export function chooseNudgeOffer(
   plans: readonly NudgePlan[],
-  usage: Pick<NudgeStats, "costUsd" | "tokensTotal" | "requests">,
+  usage: NudgeStats,
   minSavings = SUBSCRIPTION_NUDGE_MIN_SAVINGS_USD,
 ): NudgeOffer | undefined {
   const cost = round2(finiteNonNegative(usage.costUsd));
   if (cost <= 0) return undefined;
-  const tokens = Math.round(finiteNonNegative(usage.tokensTotal));
-  const requests = Math.round(finiteNonNegative(usage.requests));
   for (const plan of plans) {
     const savings = round2(cost - plan.priceUsd);
     if (savings < minSavings) continue;
-    if (plan.monthlyCreditUsd !== undefined && plan.monthlyCreditUsd < cost) {
-      continue;
-    }
-    if (
-      plan.monthlyTokensCap !== undefined &&
-      plan.monthlyTokensCap < tokens
-    ) {
-      continue;
-    }
-    if (
-      plan.monthlyRequestsCap !== undefined &&
-      plan.monthlyRequestsCap < requests
-    ) {
-      continue;
-    }
+    if (!windowCovers(plan.fiveHour, usage.peakFiveHour)) continue;
+    if (!windowCovers(plan.week, usage.peakWeek)) continue;
     return { plan, savingsUsd: savings };
   }
   return undefined;
 }
+
+/** Usage recorded in one rolling window. */
+export type UsagePeak = {
+  costUsd: number;
+  tokens: number;
+  requests: number;
+};
 
 /** The numbers taken from one `stats` analytics report for the offer. */
 export type NudgeStats = {
   requests: number;
   tokensTotal: number;
   costUsd: number;
+  /** Highest usage in any 5-hour window of the covered period. */
+  peakFiveHour: UsagePeak;
+  /** Highest usage in any rolling 7-day window of the covered period. */
+  peakWeek: UsagePeak;
 };
+
+type UsageBucket = UsagePeak & { at: number };
+
+const FIVE_HOUR_MS = 5 * 60 * 60 * 1000;
+const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
+
+function peakOver(buckets: readonly UsageBucket[], durationMs: number): UsagePeak {
+  let best: UsagePeak = { costUsd: 0, tokens: 0, requests: 0 };
+  let current: UsagePeak = { costUsd: 0, tokens: 0, requests: 0 };
+  let left = 0;
+  const remove = (bucket: UsageBucket) => {
+    current = {
+      costUsd: current.costUsd - bucket.costUsd,
+      tokens: current.tokens - bucket.tokens,
+      requests: current.requests - bucket.requests,
+    };
+  };
+  for (const bucket of buckets) {
+    current = {
+      costUsd: current.costUsd + bucket.costUsd,
+      tokens: current.tokens + bucket.tokens,
+      requests: current.requests + bucket.requests,
+    };
+    while (left < buckets.length && bucket.at - buckets[left].at >= durationMs) {
+      remove(buckets[left]);
+      left += 1;
+    }
+    if (
+      current.costUsd > best.costUsd ||
+      (current.costUsd === best.costUsd && current.tokens > best.tokens)
+    ) {
+      best = { ...current };
+    }
+  }
+  return {
+    costUsd: round2(Math.max(0, best.costUsd)),
+    tokens: Math.round(Math.max(0, best.tokens)),
+    requests: Math.round(Math.max(0, best.requests)),
+  };
+}
 
 /**
  * Map one `stats` analytics report to the offer numbers.
  *
  * A member with no request or no recorded cost in the window yields
- * `undefined`: without a spend there is nothing to compare a price with.
+ * `undefined`: without a spend there is nothing to compare a price with. The
+ * peaks are derived from the hourly timeseries; when it is missing the totals
+ * stand in for every window, so a capped plan is never recommended on a guess.
  */
 export function nudgeStatsFromAnalytics(report: unknown): NudgeStats | undefined {
-  const totals = (report as { stats?: { totals?: unknown } } | null)?.stats
-    ?.totals as Record<string, unknown> | undefined;
+  const stats = (report as { stats?: unknown } | null)?.stats as
+    | { totals?: unknown; timeseries?: unknown }
+    | undefined;
+  const totals = stats?.totals as Record<string, unknown> | undefined;
   if (!totals) return undefined;
   const requests = Math.round(finiteNonNegative(totals.requests));
   const costUsd = round2(finiteNonNegative(totals.costUsd));
@@ -247,7 +328,41 @@ export function nudgeStatsFromAnalytics(report: unknown): NudgeStats | undefined
   const tokensTotal =
     Math.round(finiteNonNegative(totals.tokensTotal)) ||
     tokensInput + tokensOutput;
-  return { requests, tokensTotal, costUsd };
+
+  const buckets: UsageBucket[] = [];
+  const timeseries = Array.isArray(stats?.timeseries) ? stats.timeseries : [];
+  for (const entry of timeseries) {
+    const bucket = entry as {
+      at?: unknown;
+      costUsd?: unknown;
+      tokensTotal?: unknown;
+      requests?: unknown;
+    };
+    const at = bucket.at;
+    if (typeof at !== "number" || !Number.isFinite(at)) continue;
+    buckets.push({
+      at,
+      costUsd: finiteNonNegative(bucket.costUsd),
+      tokens: Math.round(finiteNonNegative(bucket.tokensTotal)),
+      requests: Math.round(finiteNonNegative(bucket.requests)),
+    });
+  }
+  buckets.sort((a, b) => a.at - b.at);
+
+  const totalPeak: UsagePeak = {
+    costUsd,
+    tokens: tokensTotal,
+    requests,
+  };
+  return {
+    requests,
+    tokensTotal,
+    costUsd,
+    peakFiveHour: buckets.length
+      ? peakOver(buckets, FIVE_HOUR_MS)
+      : totalPeak,
+    peakWeek: buckets.length ? peakOver(buckets, WEEK_MS) : totalPeak,
+  };
 }
 
 export type SubscriptionNudgeLinks = {
@@ -275,6 +390,7 @@ export function subscriptionNudgeLinks(
 
 export type SubscriptionNudgeStore = {
   listUsers(): Promise<User[]>;
+  findUser(id: string): Promise<User | null | undefined>;
   patchUser(id: string, patch: Partial<User>): Promise<User | null>;
   getSettings(): Promise<{ subscriptionPlans?: SubscriptionPlan[] }>;
 };
@@ -327,12 +443,31 @@ function stateFor(user: User): UserSubscriptionOffers {
   return user.subscriptionOffers ?? {};
 }
 
+/**
+ * Whether the member really pays usage out of a prepaid balance.
+ *
+ * Metred cost is only money when the prepaid wallet is the billing source. An
+ * administrator allowance, or an account with neither a wallet nor an
+ * allowance, makes the usage free from the member's point of view: offering a
+ * paid plan there would invent a saving. Accounts mixing an allowance and a
+ * wallet are excluded too, because the analytics report records the full
+ * metered cost and cannot attribute the granted part per request.
+ */
+export function isPrepaidUsageMember(user: User): boolean {
+  const wallet = user.walletUsd;
+  const hasWallet = typeof wallet === "number" && Number.isFinite(wallet);
+  const allowance = user.quota?.creditUsd;
+  const hasAllowance = typeof allowance === "number" && allowance > 0;
+  return hasWallet && !hasAllowance;
+}
+
 export function isSubscriptionNudgeCandidate(user: User): boolean {
   return (
     user.role === "member" &&
     user.status === "active" &&
     Boolean(user.email) &&
     user.plan?.mode !== "subscription" &&
+    isPrepaidUsageMember(user) &&
     !stateFor(user).optedOutAt
   );
 }
@@ -409,7 +544,21 @@ export async function runSubscriptionNudge(
       continue;
     }
 
-    let state = stateFor(user);
+    // Re-read before touching consent state: an opt-out or an upgrade that
+    // happened while the report was running must win over this snapshot.
+    let fresh: User | null | undefined = null;
+    try {
+      fresh = await options.store.findUser(user.id);
+    } catch (error) {
+      result.failed.push({ userId: user.id, error: errorText(error) });
+      options.logger?.warn(
+        `subscription offer: could not reload ${user.id}: ${errorText(error)}`,
+      );
+      continue;
+    }
+    if (!fresh || !isSubscriptionNudgeCandidate(fresh)) continue;
+
+    let state = stateFor(fresh);
     let token = state.token;
     if (!token) {
       token = randomBytes(32).toString("base64url");
@@ -459,7 +608,20 @@ export async function runSubscriptionNudge(
       continue;
     }
 
-    state = { ...state, lastSentFor: schedule.key };
+    // Merge into the latest state so a concurrent opt-out is preserved rather
+    // than overwritten by this delivery's snapshot. The token sent in this
+    // message stays valid.
+    let latest: User | null | undefined = null;
+    try {
+      latest = await options.store.findUser(user.id);
+    } catch {
+      latest = null;
+    }
+    state = {
+      ...stateFor(latest ?? user),
+      token,
+      lastSentFor: schedule.key,
+    };
     try {
       await options.store.patchUser(user.id, { subscriptionOffers: state });
     } catch (error) {
