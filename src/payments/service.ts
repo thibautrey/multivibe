@@ -80,6 +80,8 @@ export type PublicPayment = {
 export type MemberPlanView = {
   id: string;
   name: string;
+  /** Optional illustration shown on the plan card. */
+  imageUrl?: string;
   /** Display price in USD, matching the offer email. */
   priceUsd?: number;
   /** Amount actually charged, in the instance sale currency. */
@@ -124,6 +126,7 @@ function memberPlanView(plan: SubscriptionPlan): MemberPlanView {
   return {
     id: plan.id,
     name: plan.name,
+    ...(plan.imageUrl ? { imageUrl: plan.imageUrl } : {}),
     ...(plan.priceUsd !== undefined ? { priceUsd: plan.priceUsd } : {}),
     ...(subscriptionChargeCents(plan) !== undefined
       ? { amountCents: subscriptionChargeCents(plan) }

@@ -27,6 +27,8 @@ type WindowCapsDraft = { credit: string; tokens: string; requests: string };
 type SubscriptionPlanDraft = {
   id: string;
   name: string;
+  /** Optional illustration URL, empty for none. */
+  image: string;
   price: string;
   /** Charged amount in the sale currency; empty means "use the USD price". */
   amount: string;
@@ -288,6 +290,7 @@ function subscriptionPlanDraft(plan: DashboardSubscriptionPlan): SubscriptionPla
     name: plan.name,
     price: plan.priceUsd === undefined ? "" : String(plan.priceUsd),
     amount: plan.amountCents === undefined ? "" : priceInput(plan.amountCents),
+    image: plan.imageUrl ?? "",
     enabled: plan.enabled !== false,
     fiveHour: windowCapsDraft(plan.fiveHour),
     week: windowCapsDraft(plan.week),
@@ -301,6 +304,7 @@ function planPayload(draft: SubscriptionPlanDraft): Record<string, unknown> {
     name: draft.name.trim(),
     enabled: draft.enabled,
     ...(draft.price.trim() ? { priceUsd: Number(draft.price.replace(",", ".")) } : {}),
+    ...(draft.image.trim() ? { imageUrl: draft.image.trim() } : {}),
     ...(draft.amount.trim()
       ? { amountCents: Math.round(Number(draft.amount.replace(",", ".")) * 100) }
       : {}),
@@ -315,6 +319,20 @@ function planPayload(draft: SubscriptionPlanDraft): Record<string, unknown> {
       maxRequests: draft.week.requests,
     },
   };
+}
+
+/** Mirrors the server rule: http(s) URL or a path on this instance. */
+function validPlanImage(value: string): boolean {
+  const url = value.trim();
+  if (!url) return true;
+  if (url.length > 500) return false;
+  if (url.startsWith("/")) return !url.startsWith("//");
+  try {
+    const parsed = new URL(url);
+    return (parsed.protocol === "https:" || parsed.protocol === "http:") && !parsed.username && !parsed.password;
+  } catch {
+    return false;
+  }
 }
 
 function validWindowCaps(caps: WindowCapsDraft): boolean {
@@ -685,6 +703,7 @@ export function PaymentsPanel({ api }: Props) {
           price < 0 ||
           !Number.isFinite(amount) ||
           amount < 0 ||
+          !validPlanImage(draft.image) ||
           !validWindowCaps(draft.fiveHour) ||
           !validWindowCaps(draft.week)
         );
@@ -709,6 +728,7 @@ export function PaymentsPanel({ api }: Props) {
       {
         id: `plan_${current.length + 1}`,
         name: "",
+        image: "",
         price: "",
         amount: "",
         enabled: true,
@@ -1103,6 +1123,15 @@ export function PaymentsPanel({ api }: Props) {
                       placeholder={tr("Pro")}
                       disabled={Boolean(busy)}
                       onChange={(event) => updatePlan(index, { name: event.target.value })}
+                    />
+                  </label>
+                  <label className="control-field">
+                    <span className="control-label">{tr("Illustration URL (optional)")}</span>
+                    <input
+                      value={draft.image}
+                      placeholder="https://…"
+                      disabled={Boolean(busy)}
+                      onChange={(event) => updatePlan(index, { image: event.target.value })}
                     />
                   </label>
                   <label className="control-field">

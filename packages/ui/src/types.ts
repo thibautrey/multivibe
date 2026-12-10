@@ -684,6 +684,8 @@ export type DashboardSubscriptionPlanLimits = {
 export type DashboardSubscriptionPlan = {
   id: string;
   name: string;
+  /** Optional illustration shown on the plan card. */
+  imageUrl?: string;
   priceUsd?: number;
   /** Amount charged per period, in the instance sale currency. */
   amountCents?: number;
@@ -886,6 +888,8 @@ export type DashboardMemberPlanLimits = {
 export type DashboardMemberPlan = {
   id: string;
   name: string;
+  /** Optional illustration shown on the plan card. */
+  imageUrl?: string;
   priceUsd?: number;
   /** Amount charged per period, in the instance sale currency. */
   amountCents?: number;

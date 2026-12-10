@@ -47,6 +47,7 @@ const catalog: Record<string, string> = {
   "The subscription could not be cancelled.": "L’abonnement n’a pas pu être résilié.",
   "Cancel your subscription? It stays active until the end of the period you already paid for.": "Résilier votre abonnement ? Il reste actif jusqu’à la fin de la période déjà payée.",
   "Subscription cancelled: it stays active until the end of the current period.": "Abonnement résilié : il reste actif jusqu’à la fin de la période en cours.",
+  "Illustration URL (optional)": "URL de l’illustration (facultatif)",
   "Charged per month ({currency})": "Montant facturé par mois ({currency})",
   "Defaults to the USD price": "Par défaut, le prix en USD",
   " · {amount} {currency} charged": " · {amount} {currency} facturés",
