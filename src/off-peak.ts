@@ -136,17 +136,16 @@ function dayName(index: number): OffPeakDay {
  * A schedule wraps when its end is before its start: the evening belongs to the
  * declared day and the morning to the following day.
  */
-export function isOffPeakAt(at: number | Date = Date.now()): boolean {
-  if (!schedule.enabled) return false;
-  const days = Object.keys(schedule.days).length;
+function scheduleMatches(candidate: OffPeakSchedule, instant: number): boolean {
+  if (!candidate.enabled) return false;
+  const days = Object.keys(candidate.days).length;
   if (!days) return false;
-  const instant = at instanceof Date ? at.getTime() : at;
   if (!Number.isFinite(instant)) return false;
-  const position = localPosition(instant, schedule.timezone);
+  const position = localPosition(instant, candidate.timezone);
   if (!position) return false;
   const today = dayName(position.day);
   const yesterday = dayName((position.day + 6) % 7);
-  for (const window of schedule.days[today] ?? []) {
+  for (const window of candidate.days[today] ?? []) {
     const start = minutesOfDay(window.start);
     const end = minutesOfDay(window.end);
     if (start < end) {
@@ -155,10 +154,83 @@ export function isOffPeakAt(at: number | Date = Date.now()): boolean {
       return true;
     }
   }
-  for (const window of schedule.days[yesterday] ?? []) {
+  for (const window of candidate.days[yesterday] ?? []) {
     const start = minutesOfDay(window.start);
     const end = minutesOfDay(window.end);
     if (start > end && position.minutes < end) return true;
   }
   return false;
+}
+
+/** Whether `at` falls inside `candidate`, without reading the active schedule. */
+export function isOffPeakIn(
+  candidate: OffPeakSchedule | undefined,
+  at: number | Date = Date.now(),
+): boolean {
+  if (!candidate) return false;
+  const instant = at instanceof Date ? at.getTime() : at;
+  return scheduleMatches(candidate, instant);
+}
+
+/** Whether the active operator schedule marks `at` as off-peak. */
+export function isOffPeakAt(at: number | Date = Date.now()): boolean {
+  const instant = at instanceof Date ? at.getTime() : at;
+  return scheduleMatches(schedule, instant);
+}
+
+const DAY_LABEL: Record<OffPeakDay, string> = {
+  mon: "Mon",
+  tue: "Tue",
+  wed: "Wed",
+  thu: "Thu",
+  fri: "Fri",
+  sat: "Sat",
+  sun: "Sun",
+};
+
+function windowsText(windows: readonly OffPeakWindow[]): string {
+  return windows.map((window) => `${window.start}–${window.end}`).join(", ");
+}
+
+/** Compress the days sharing one window list into a short range label. */
+function daysText(days: readonly OffPeakDay[]): string {
+  const indexes = days
+    .map((day) => OFF_PEAK_DAYS.indexOf(day))
+    .filter((index) => index >= 0)
+    .sort((a, b) => a - b);
+  if (indexes.length === OFF_PEAK_DAYS.length) return "every day";
+  const contiguous = indexes.every(
+    (value, position) => position === 0 || value === indexes[position - 1] + 1,
+  );
+  if (indexes.length > 2 && contiguous) {
+    return `${DAY_LABEL[OFF_PEAK_DAYS[indexes[0]]]}–${DAY_LABEL[OFF_PEAK_DAYS[indexes[indexes.length - 1]]]}`;
+  }
+  return indexes.map((index) => DAY_LABEL[OFF_PEAK_DAYS[index]]).join(", ");
+}
+
+/**
+ * One-line description of an operator's off-peak calendar, for an email.
+ *
+ * Days that share the same windows are folded together (`Mon–Fri 22:00–06:00`)
+ * and an over-long result is truncated, because the label sits in a narrow
+ * column. A disabled or empty schedule yields an empty string.
+ */
+export function offPeakScheduleLabel(
+  candidate: OffPeakSchedule | undefined,
+  maxLength = 80,
+): string {
+  if (!candidate?.enabled) return "";
+  const groups = new Map<string, OffPeakDay[]>();
+  for (const day of OFF_PEAK_DAYS) {
+    const windows = candidate.days[day];
+    if (!windows?.length) continue;
+    const key = windowsText(windows);
+    groups.set(key, [...(groups.get(key) ?? []), day]);
+  }
+  if (groups.size === 0) return "";
+  const parts = [...groups].map(
+    ([windows, days]) => `${daysText(days)} ${windows}`,
+  );
+  const label = `${parts.join("; ")} (${candidate.timezone})`;
+  return label.length > maxLength ? `${label.slice(0, maxLength - 1)}…` : label;
 }

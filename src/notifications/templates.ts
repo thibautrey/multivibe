@@ -436,32 +436,99 @@ const TEMPLATES: {
     );
     const planName = shortLabel(data.planName, 48) || "the subscription plan";
     const periodLabel = plainText(data.periodLabel) || `Last ${windowDays} days`;
+    const offPeak = data.offPeak;
+    const allOnPeak = data.allOnPeak;
+    const shiftPercent = Math.max(
+      1,
+      Math.min(100, Math.round(Number(offPeak?.sharePercent) || 0)),
+    );
+    const windowLabel = plainText(offPeak?.windowLabel).slice(0, 80);
+    const projectedCostUsd = Math.max(
+      0,
+      Number.isFinite(offPeak?.projectedCostUsd) ? (offPeak?.projectedCostUsd ?? 0) : 0,
+    );
+    const peakPlanName = shortLabel(allOnPeak?.planName ?? "", 48);
+    const peakPlanPriceUsd = Math.max(
+      0,
+      Number.isFinite(allOnPeak?.planPriceUsd) ? (allOnPeak?.planPriceUsd ?? 0) : 0,
+    );
+    const peakCostUsd = Math.max(
+      0,
+      Number.isFinite(allOnPeak?.costUsd) ? (allOnPeak?.costUsd ?? 0) : 0,
+    );
     const metrics: MetricTile[] = [
       {
         label: `Prepaid usage (${windowDays} days)`,
         value: formatUsd(costUsd),
         hint: `${formatCount(requests)} ${requests === 1 ? "request" : "requests"} · ${formatCompact(tokensTotal)} tokens`,
       },
-      { label: planName, value: `${formatUsd(planPriceUsd)}/month` },
-      { label: "Estimated saving", value: formatUsd(savingsUsd) },
     ];
     const details: DetailRow[] = [
       { label: "Period", value: periodLabel },
       { label: "Plan", value: planName },
       { label: "Plan price", value: `${formatUsd(planPriceUsd)} per month` },
     ];
+    if (offPeak) {
+      metrics.push(
+        {
+          label: "Off-peak plan",
+          value: `${planName} · ${formatUsd(planPriceUsd)}/month`,
+          hint: `about ${formatPercent(shiftPercent)} of your peak work moved`,
+        },
+        { label: "Estimated saving", value: formatUsd(savingsUsd) },
+      );
+      if (windowLabel) {
+        details.push({ label: "Off-peak hours", value: windowLabel });
+      }
+      details.push({
+        label: `Projected usage (${windowDays} days)`,
+        value: `${formatUsd(projectedCostUsd)} off-peak`,
+      });
+    } else {
+      metrics.push(
+        { label: planName, value: `${formatUsd(planPriceUsd)}/month` },
+        { label: "Estimated saving", value: formatUsd(savingsUsd) },
+      );
+    }
+    if (peakPlanName && peakPlanPriceUsd > 0) {
+      metrics.push({
+        label: "Run anything on-peak",
+        value: `${peakPlanName} · ${formatUsd(peakPlanPriceUsd)}/month`,
+        ...(peakCostUsd > 0
+          ? { hint: `${formatUsd(peakCostUsd)} of usage in ${windowDays} days` }
+          : {}),
+      });
+      details.push({
+        label: "No timing rules",
+        value: `${peakPlanName} · ${formatUsd(peakPlanPriceUsd)} per month`,
+      });
+    }
+    const offPeakIntro = offPeak
+      ? ` Moving about ${formatPercent(shiftPercent)} of your on-peak work into${windowLabel ? ` the off-peak hours — ${windowLabel} —` : " the off-peak hours"} brings that usage to about ${formatUsd(projectedCostUsd)}, and the ${planName} plan at ${formatUsd(planPriceUsd)}/month then covers it — about ${formatUsd(savingsUsd)} less over the period.`
+      : "";
+    const peakIntro =
+      peakPlanName && peakPlanPriceUsd > 0
+        ? ` If you would rather keep every request on-peak, the ${peakPlanName} plan at ${formatUsd(peakPlanPriceUsd)}/month is sized for that with no timing rules.`
+        : "";
     const unsubscribeUrl = safeHttpUrl(data.unsubscribeUrl);
     return {
-      subject: `Start your week saving ${formatUsd(savingsUsd)} on MultiVibe`,
-      preheader: `Your last ${windowDays} days cost ${formatUsd(costUsd)}; the ${planName} plan is ${formatUsd(planPriceUsd)}/month.`,
-      heading: "Start your week with lower usage costs",
-      intro: `${greeting(context.recipientName)} over the last ${windowDays} days your pay-as-you-go usage used ${formatUsd(costUsd)} of prepaid credit. Switching to the ${planName} plan at ${formatUsd(planPriceUsd)}/month would have cost ${formatUsd(planPriceUsd)} for the same period — about ${formatUsd(savingsUsd)} less. Start the week with your usage costs under control.`,
+      subject: offPeak
+        ? `Save ${formatUsd(savingsUsd)} a month by moving some work off-peak`
+        : `Start your week saving ${formatUsd(savingsUsd)} on MultiVibe`,
+      preheader: offPeak
+        ? `Your last ${windowDays} days cost ${formatUsd(costUsd)}; moving about ${formatPercent(shiftPercent)} of your peak work off-peak fits the ${planName} plan at ${formatUsd(planPriceUsd)}/month.`
+        : `Your last ${windowDays} days cost ${formatUsd(costUsd)}; the ${planName} plan is ${formatUsd(planPriceUsd)}/month.`,
+      heading: offPeak
+        ? "Two ways to lower your usage costs"
+        : "Start your week with lower usage costs",
+      intro: `${greeting(context.recipientName)} over the last ${windowDays} days your pay-as-you-go usage used ${formatUsd(costUsd)} of prepaid credit.${offPeakIntro || ` Switching to the ${planName} plan at ${formatUsd(planPriceUsd)}/month would have cost ${formatUsd(planPriceUsd)} for the same period — about ${formatUsd(savingsUsd)} less.`}${peakIntro} Start the week with your usage costs under control.`,
       details,
       metrics,
-      ctaLabel: "See the plans",
+      ctaLabel: offPeak ? "Compare the plans" : "See the plans",
       ctaUrl: safeHttpUrl(data.ctaUrl) ?? `${appBaseUrl(context.appUrl)}/?tab=pricing`,
-      footerNote:
-        "Estimate based on your recorded prepaid pay-as-you-go usage and the plan's published monthly price; plan usage limits may apply. Ask your workspace administrator to switch you to a plan.",
+      footerNote: offPeak
+        ? "Estimates use your recorded prepaid usage, the operator's off-peak rate card and the plan's published monthly price; the lower rate only applies while your work actually runs inside the off-peak window, and plan usage limits may apply. Ask your workspace administrator to switch you to a plan."
+        : "Estimate based on your recorded prepaid pay-as-you-go usage and the plan's published monthly price; plan usage limits may apply. Ask your workspace administrator to switch you to a plan.",
       ...(unsubscribeUrl
         ? {
             footerLink: {

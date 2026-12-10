@@ -1,10 +1,14 @@
 import { randomBytes } from "node:crypto";
 import { MULTIVIBE_CLOUD_API_BASE_URL } from "../config.js";
+import { isOffPeakIn, offPeakScheduleLabel } from "../off-peak.js";
 import type {
   NotificationEvent,
+  NotificationPayloads,
   NotificationResult,
 } from "../notifications/types.js";
 import type {
+  ModelBillingRate,
+  OffPeakSchedule,
   SubscriptionPlan,
   User,
   UserSubscriptionOffers,
@@ -249,13 +253,6 @@ export function chooseNudgeOffer(
   return undefined;
 }
 
-/** Usage recorded in one rolling window. */
-export type UsagePeak = {
-  costUsd: number;
-  tokens: number;
-  requests: number;
-};
-
 /** The numbers taken from one `stats` analytics report for the offer. */
 export type NudgeStats = {
   requests: number;
@@ -265,9 +262,21 @@ export type NudgeStats = {
   peakFiveHour: UsagePeak;
   /** Highest usage in any rolling 7-day window of the covered period. */
   peakWeek: UsagePeak;
+  /** Per-model recorded spend, used to weight the operator's off-peak rates. */
+  models?: Array<{ model: string; costUsd: number }>;
+  /** Hourly buckets behind the peaks; absent when the report carried none. */
+  hours?: UsageHour[];
 };
 
-type UsageBucket = UsagePeak & { at: number };
+/** Usage recorded in one rolling window. */
+export type UsagePeak = {
+  costUsd: number;
+  tokens: number;
+  requests: number;
+};
+
+/** One hourly bucket of recorded usage. */
+export type UsageHour = UsagePeak & { at: number };
 
 const FIVE_HOUR_MS = 5 * 60 * 60 * 1000;
 const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
@@ -279,7 +288,7 @@ const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
  * window is not necessarily the busiest token or request window, and a plan
  * must cover each dimension on its own worst window.
  */
-function peakOver(buckets: readonly UsageBucket[], durationMs: number): UsagePeak {
+function peakOver(buckets: readonly UsageHour[], durationMs: number): UsagePeak {
   const best: UsagePeak = { costUsd: 0, tokens: 0, requests: 0 };
   let current: UsagePeak = { costUsd: 0, tokens: 0, requests: 0 };
   let left = 0;
@@ -319,7 +328,7 @@ function peakOver(buckets: readonly UsageBucket[], durationMs: number): UsagePea
  */
 export function nudgeStatsFromAnalytics(report: unknown): NudgeStats | undefined {
   const stats = (report as { stats?: unknown } | null)?.stats as
-    | { totals?: unknown; timeseries?: unknown }
+    | { totals?: unknown; timeseries?: unknown; models?: unknown }
     | undefined;
   const totals = stats?.totals as Record<string, unknown> | undefined;
   if (!totals) return undefined;
@@ -332,7 +341,7 @@ export function nudgeStatsFromAnalytics(report: unknown): NudgeStats | undefined
     Math.round(finiteNonNegative(totals.tokensTotal)) ||
     tokensInput + tokensOutput;
 
-  const buckets: UsageBucket[] = [];
+  const buckets: UsageHour[] = [];
   const timeseries = Array.isArray(stats?.timeseries) ? stats.timeseries : [];
   for (const entry of timeseries) {
     const bucket = entry as {
@@ -357,6 +366,16 @@ export function nudgeStatsFromAnalytics(report: unknown): NudgeStats | undefined
     tokens: tokensTotal,
     requests,
   };
+  const models: Array<{ model: string; costUsd: number }> = [];
+  const modelRows = Array.isArray(stats?.models) ? stats.models : [];
+  for (const entry of modelRows) {
+    const row = entry as { model?: unknown; costUsd?: unknown };
+    if (typeof row.model !== "string" || !row.model.trim()) continue;
+    models.push({
+      model: row.model.trim(),
+      costUsd: round2(finiteNonNegative(row.costUsd)),
+    });
+  }
   return {
     requests,
     tokensTotal,
@@ -365,7 +384,389 @@ export function nudgeStatsFromAnalytics(report: unknown): NudgeStats | undefined
       ? peakOver(buckets, FIVE_HOUR_MS)
       : totalPeak,
     peakWeek: buckets.length ? peakOver(buckets, WEEK_MS) : totalPeak,
+    ...(models.length ? { models } : {}),
+    ...(buckets.length ? { hours: buckets } : {}),
   };
+}
+
+/**
+ * Share of on-peak usage the offer assumes a member can defer.
+ *
+ * An email cannot promise that someone will work at night, so the off-peak
+ * option is sized on a conservative share of the member's on-peak usage (just
+ * over a third): interactive work stays where it is and only the part a batch
+ * job could move is counted.
+ */
+export const SUBSCRIPTION_NUDGE_OFF_PEAK_SHIFT_SHARE = 0.35;
+
+/** Longest off-peak run a deferred batch is spread over. */
+const MAX_OFF_PEAK_SPREAD_HOURS = 12;
+
+/** Extra calendar beyond the recorded hours, so a late batch finds a window. */
+const OFF_PEAK_CALENDAR_MARGIN_MS = 48 * 60 * 60 * 1000;
+
+const HOUR_MS = 60 * 60 * 1000;
+
+/** Hourly off-peak calendar of one offer window. */
+export type OffPeakCalendar = {
+  /** Epoch ms of the first hour in `offPeak`. */
+  startMs: number;
+  /** One flag per aligned hour, `true` when the operator prices it off-peak. */
+  offPeak: boolean[];
+  /** Contiguous off-peak runs, in ascending order. */
+  runs: Array<{ start: number; length: number }>;
+};
+
+/**
+ * Classify each hour of `[sinceMs, untilMs)` against an operator schedule.
+ *
+ * The nudge must price the projection with the schedule it read from the
+ * settings, not with the process-wide active calendar, so it evaluates an
+ * explicit schedule here. A disabled or windowless schedule yields `undefined`.
+ */
+export function offPeakCalendar(
+  schedule: OffPeakSchedule | undefined,
+  sinceMs: number,
+  untilMs: number,
+): OffPeakCalendar | undefined {
+  if (!schedule?.enabled) return undefined;
+  const startMs = Math.ceil(sinceMs / HOUR_MS) * HOUR_MS;
+  const count = Math.floor((untilMs - startMs) / HOUR_MS);
+  if (!Number.isFinite(count) || count <= 0) return undefined;
+  // A caller passing a year-long window must not turn into 8,760 timezone
+  // lookups per member; the offer only ever covers four weeks.
+  const bounded = Math.min(count, 24 * 45);
+  const offPeak: boolean[] = [];
+  const runs: Array<{ start: number; length: number }> = [];
+  for (let index = 0; index < bounded; index += 1) {
+    const flag = isOffPeakIn(schedule, startMs + index * HOUR_MS);
+    offPeak.push(flag);
+    if (!flag) continue;
+    const last = runs[runs.length - 1];
+    if (last && last.start + last.length === index) last.length += 1;
+    else runs.push({ start: index, length: 1 });
+  }
+  return runs.length ? { startMs, offPeak, runs } : undefined;
+}
+
+const BILLING_VARIANT_SUFFIX =
+  /^(?:-(?:\d{4}(?:-\d{2}(?:-\d{2})?)?|latest)|:[a-z0-9][a-z0-9._-]*)$/i;
+
+/**
+ * The billed rate that applies to `model`, read from the stored settings.
+ *
+ * The resolution mirrors the pricing path: an exact id first, then the bare id
+ * of a provider-qualified request, then the longest configured prefix followed
+ * by a dated or `:variant` suffix. A sibling model never inherits a rate.
+ */
+export function storedBillingRate(
+  model: string,
+  rates: Record<string, ModelBillingRate> | undefined,
+): ModelBillingRate | undefined {
+  if (!rates) return undefined;
+  const exact = rates[model];
+  if (exact) return exact;
+  const slash = model.indexOf("/");
+  if (slash !== -1) {
+    const bare = rates[model.slice(slash + 1)];
+    if (bare) return bare;
+  }
+  let match: { key: string; rate: ModelBillingRate } | undefined;
+  for (const [key, rate] of Object.entries(rates)) {
+    if (!model.startsWith(key)) continue;
+    if (!BILLING_VARIANT_SUFFIX.test(model.slice(key.length))) continue;
+    if (!match || key.length > match.key.length) match = { key, rate };
+  }
+  return match?.rate;
+}
+
+/** Fraction of the billed rate an off-peak request avoids, from 0 to 1. */
+function rateDiscount(rate: ModelBillingRate | undefined): number {
+  if (!rate?.offPeak) return 0;
+  const standard = rate.inputPer1M + rate.outputPer1M;
+  if (!(standard > 0)) return 0;
+  const discounted = rate.offPeak.inputPer1M + rate.offPeak.outputPer1M;
+  return Math.max(0, Math.min(1, 1 - discounted / standard));
+}
+
+/**
+ * The off-peak discount the member's own model mix actually earns.
+ *
+ * Each model's recorded spend weights the rate difference its billed entries
+ * declare, so a member running a model without an off-peak rate is not credited
+ * with a discount they would never see. A missing model breakdown yields zero:
+ * without it the projection cannot claim a saving.
+ */
+export function blendedOffPeakDiscount(
+  models: Array<{ model: string; costUsd: number }> | undefined,
+  rates: Record<string, ModelBillingRate> | undefined,
+): number {
+  if (!models?.length || !rates) return 0;
+  let weighted = 0;
+  let total = 0;
+  for (const entry of models) {
+    const cost = finiteNonNegative(entry.costUsd);
+    if (cost <= 0) continue;
+    total += cost;
+    weighted += cost * rateDiscount(storedBillingRate(entry.model, rates));
+  }
+  return total > 0 ? weighted / total : 0;
+}
+
+export type OffPeakProjection = {
+  /** Human label of the operator's off-peak windows. */
+  windowLabel: string;
+  /** Fraction of on-peak usage moved into the following off-peak window. */
+  share: number;
+  /** Blended share of the metered spend an off-peak request avoids. */
+  discount: number;
+  /** Usage projected after the shift, priced at the off-peak rates. */
+  shifted: NudgeStats;
+  /** Usage repriced as if every request had run during peak hours. */
+  allOnPeak: NudgeStats;
+};
+
+/** Peaks and totals of an explicit bucket list. */
+function statsFromHours(
+  hours: readonly UsageHour[],
+  requests: number,
+  tokensTotal: number,
+  fallbackCostUsd: number,
+): NudgeStats {
+  const sorted = [...hours].sort((a, b) => a.at - b.at);
+  const costUsd = round2(
+    sorted.reduce((sum, hour) => sum + hour.costUsd, 0) || fallbackCostUsd,
+  );
+  return {
+    requests,
+    tokensTotal,
+    costUsd,
+    peakFiveHour: peakOver(sorted, FIVE_HOUR_MS),
+    peakWeek: peakOver(sorted, WEEK_MS),
+  };
+}
+
+/** First off-peak run that starts after `index`, wrapping to the first one. */
+function nextOffPeakRun(
+  runs: readonly { start: number; length: number }[],
+  index: number,
+): { start: number; length: number } | undefined {
+  let low = 0;
+  let high = runs.length - 1;
+  let found: { start: number; length: number } | undefined;
+  while (low <= high) {
+    const middle = (low + high) >> 1;
+    if (runs[middle].start > index) {
+      found = runs[middle];
+      high = middle - 1;
+    } else {
+      low = middle + 1;
+    }
+  }
+  return found ?? runs[0];
+}
+
+/**
+ * Project the member's usage when part of their on-peak work is deferred.
+ *
+ * Two scenarios come out of one pass:
+ *
+ * - `allOnPeak` reprices the usage already recorded off-peak at the standard
+ *   rate, so a plan sized on it needs no timing discipline at all;
+ * - `shifted` keeps the rest of the on-peak usage where it is and moves
+ *   `share` of it into the next off-peak window, where the off-peak rates apply.
+ *
+ * Deferred volume lands in the first off-peak run that starts after its own
+ * hour, spread over at most twelve hours of that run, instead of being averaged
+ * over four weeks of nights: a heavy week must still fit the plan it unlocks.
+ * Nothing is projected when the operator publishes no off-peak rate, because
+ * moving work in time would then cost exactly the same.
+ */
+export function projectOffPeakUsage(
+  stats: NudgeStats,
+  options: {
+    schedule?: OffPeakSchedule;
+    modelBilling?: Record<string, ModelBillingRate>;
+    share?: number;
+    /** Pre-computed calendar, shared across the members of one run. */
+    calendar?: OffPeakCalendar;
+  } = {},
+): OffPeakProjection | undefined {
+  const hours = stats.hours;
+  if (!hours?.length) return undefined;
+  const discount = blendedOffPeakDiscount(stats.models, options.modelBilling);
+  if (discount <= 0) return undefined;
+  const share = Math.max(
+    0,
+    Math.min(1, options.share ?? SUBSCRIPTION_NUDGE_OFF_PEAK_SHIFT_SHARE),
+  );
+  if (share <= 0) return undefined;
+  const firstAt = hours[0].at;
+  const lastAt = hours[hours.length - 1].at;
+  // One run emails many members over the same window: the caller builds the
+  // calendar once, and a direct call falls back to the member's own range.
+  const calendar =
+    options.calendar ??
+    offPeakCalendar(
+      options.schedule,
+      firstAt,
+      lastAt + OFF_PEAK_CALENDAR_MARGIN_MS,
+    );
+  if (!calendar) return undefined;
+
+  const indexOf = (at: number): number =>
+    Math.round((at - calendar.startMs) / HOUR_MS);
+  const standardScale = 1 - discount;
+
+  const shifted = new Map<number, UsagePeak>();
+  const allOnPeak = new Map<number, UsagePeak>();
+  const add = (
+    target: Map<number, UsagePeak>,
+    index: number,
+    costUsd: number,
+    tokens: number,
+    requests: number,
+  ): void => {
+    if (!Number.isFinite(index)) return;
+    const current = target.get(index) ?? { costUsd: 0, tokens: 0, requests: 0 };
+    target.set(index, {
+      costUsd: current.costUsd + costUsd,
+      tokens: current.tokens + tokens,
+      requests: current.requests + requests,
+    });
+  };
+
+  for (const hour of hours) {
+    const index = indexOf(hour.at);
+    const offPeak = calendar.offPeak[index] === true;
+    // A recorded off-peak hour was billed at the discounted rate; the
+    // all-on-peak scenario lifts it back to the standard rate.
+    add(
+      allOnPeak,
+      index,
+      offPeak ? hour.costUsd / standardScale : hour.costUsd,
+      hour.tokens,
+      hour.requests,
+    );
+    if (offPeak) {
+      add(shifted, index, hour.costUsd, hour.tokens, hour.requests);
+      continue;
+    }
+    // The part that stays interactive keeps its hour and its rate.
+    add(
+      shifted,
+      index,
+      hour.costUsd * (1 - share),
+      hour.tokens * (1 - share),
+      hour.requests * (1 - share),
+    );
+    const run = nextOffPeakRun(calendar.runs, index);
+    if (!run) continue;
+    const span = Math.max(1, Math.min(run.length, MAX_OFF_PEAK_SPREAD_HOURS));
+    const moved = {
+      costUsd: (hour.costUsd * share * standardScale) / span,
+      tokens: (hour.tokens * share) / span,
+      requests: (hour.requests * share) / span,
+    };
+    for (let offset = 0; offset < span; offset += 1) {
+      add(shifted, run.start + offset, moved.costUsd, moved.tokens, moved.requests);
+    }
+  }
+
+  const materialize = (target: Map<number, UsagePeak>): UsageHour[] =>
+    [...target.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .map(([index, peak]) => ({
+        at: calendar.startMs + index * HOUR_MS,
+        costUsd: peak.costUsd,
+        tokens: peak.tokens,
+        requests: peak.requests,
+      }));
+
+  return {
+    windowLabel: offPeakScheduleLabel(options.schedule) || "off-peak hours",
+    share,
+    discount,
+    shifted: statsFromHours(
+      materialize(shifted),
+      stats.requests,
+      stats.tokensTotal,
+      stats.costUsd,
+    ),
+    allOnPeak: statsFromHours(
+      materialize(allOnPeak),
+      stats.requests,
+      stats.tokensTotal,
+      stats.costUsd / standardScale,
+    ),
+  };
+}
+
+export type NudgeOffers = {
+  /** The recommendation when timing does not change, kept for compatibility. */
+  observed?: NudgeOffer;
+  /** A cheaper plan unlocked by moving part of the work into off-peak hours. */
+  offPeak?: NudgeOffer & {
+    sharePercent: number;
+    windowLabel: string;
+    projectedCostUsd: number;
+  };
+  /** The plan that carries the same usage entirely during peak hours. */
+  allOnPeak?: NudgeOffer & { costUsd: number };
+};
+
+/**
+ * The two proposals of one offer email.
+ *
+ * `offPeak` is only kept when it is strictly cheaper than what the member's
+ * current habits already buy, so the email never presents a "saving" that comes
+ * from a price they can already get. `allOnPeak` is the no-discipline
+ * alternative: it is shown when it needs a different plan than the primary one,
+ * and it is sized with no required saving, because running everything whenever
+ * the member wants is worth a plan that costs more than their metered spend.
+ */
+export function chooseNudgeOffers(
+  plans: readonly NudgePlan[],
+  stats: NudgeStats,
+  options: {
+    schedule?: OffPeakSchedule;
+    modelBilling?: Record<string, ModelBillingRate>;
+    share?: number;
+    minSavings?: number;
+    /** Pre-computed calendar, shared across the members of one run. */
+    calendar?: OffPeakCalendar;
+  } = {},
+): NudgeOffers {
+  const minSavings = options.minSavings ?? SUBSCRIPTION_NUDGE_MIN_SAVINGS_USD;
+  const observed = chooseNudgeOffer(plans, stats, minSavings);
+  const projection = projectOffPeakUsage(stats, options);
+  const offers: NudgeOffers = observed ? { observed } : {};
+  if (projection) {
+    const offPeak = chooseNudgeOffer(plans, projection.shifted, minSavings);
+    if (offPeak && (!observed || offPeak.plan.priceUsd < observed.plan.priceUsd)) {
+      offers.offPeak = {
+        ...offPeak,
+        // The email compares the plan with what the member actually paid, not
+        // with the projection: shifting is the condition for the price, not a
+        // saving they already have.
+        savingsUsd: round2(stats.costUsd - offPeak.plan.priceUsd),
+        sharePercent: Math.round(projection.share * 100),
+        windowLabel: projection.windowLabel,
+        projectedCostUsd: round2(projection.shifted.costUsd),
+      };
+    }
+  }
+  const primary = offers.offPeak ?? observed;
+  if (primary) {
+    const allOnPeak = chooseNudgeOffer(plans, projection?.allOnPeak ?? stats, 0);
+    if (allOnPeak && allOnPeak.plan.id !== primary.plan.id) {
+      offers.allOnPeak = {
+        ...allOnPeak,
+        costUsd: round2(projection?.allOnPeak.costUsd ?? stats.costUsd),
+      };
+    }
+  }
+  return offers;
 }
 
 export type SubscriptionNudgeLinks = {
@@ -395,7 +796,11 @@ export type SubscriptionNudgeStore = {
   listUsers(): Promise<User[]>;
   findUser(id: string): Promise<User | null | undefined>;
   patchUser(id: string, patch: Partial<User>): Promise<User | null>;
-  getSettings(): Promise<{ subscriptionPlans?: SubscriptionPlan[] }>;
+  getSettings(): Promise<{
+    subscriptionPlans?: SubscriptionPlan[];
+    offPeak?: OffPeakSchedule;
+    modelBilling?: Record<string, ModelBillingRate>;
+  }>;
 };
 
 export type SubscriptionNudgeReport = (input: {
@@ -412,7 +817,15 @@ export type SubscriptionNudgeSender = (
 export type SubscriptionNudgeRunResult = {
   period: string;
   scanned: number;
-  sent: Array<{ userId: string; planId: string; savingsUsd: number }>;
+  sent: Array<{
+    userId: string;
+    planId: string;
+    savingsUsd: number;
+    /** Plan offered for usage kept entirely during peak hours, when different. */
+    allOnPeakPlanId?: string;
+    /** Set when the plan was unlocked by moving work off-peak. */
+    offPeak?: boolean;
+  }>;
   /** Members with no positive spend in the window; they receive nothing. */
   withoutUsage: number;
   /** Members whose spend did not beat any published plan price. */
@@ -439,6 +852,10 @@ export type RunSubscriptionNudgeOptions = {
   mailReady?: () => Promise<boolean>;
   /** Override the stored plans, mostly for tests. */
   plans?: SubscriptionPlan[];
+  /** Override the stored off-peak calendar, mostly for tests. */
+  offPeak?: OffPeakSchedule;
+  /** Override the stored billed rates, mostly for tests. */
+  modelBilling?: Record<string, ModelBillingRate>;
   logger?: { warn(message: string): void };
 };
 
@@ -503,10 +920,16 @@ export async function runSubscriptionNudge(
     return { ...result, skipped: "not_due" };
   }
 
-  const plans = eligibleNudgePlans(
-    options.plans ?? (await options.store.getSettings()).subscriptionPlans,
-  );
+  const settings = await options.store.getSettings();
+  const plans = eligibleNudgePlans(options.plans ?? settings.subscriptionPlans);
   if (plans.length === 0) return { ...result, skipped: "no_plans" };
+  const offPeak = options.offPeak ?? settings.offPeak;
+  const modelBilling = options.modelBilling ?? settings.modelBilling;
+  const offerCalendar = offPeakCalendar(
+    offPeak,
+    schedule.sinceMs,
+    schedule.untilMs + OFF_PEAK_CALENDAR_MARGIN_MS,
+  );
 
   const users = await options.store.listUsers();
   result.scanned = users.length;
@@ -543,7 +966,12 @@ export async function runSubscriptionNudge(
       continue;
     }
 
-    const offer = chooseNudgeOffer(plans, stats);
+    const offers = chooseNudgeOffers(plans, stats, {
+      schedule: offPeak,
+      modelBilling,
+      ...(offerCalendar ? { calendar: offerCalendar } : {}),
+    });
+    const offer = offers.offPeak ?? offers.observed;
     if (!offer) {
       result.withoutOffer += 1;
       continue;
@@ -586,21 +1014,36 @@ export async function runSubscriptionNudge(
     }
 
     const links = subscriptionNudgeLinks(options.appUrl, token);
-    const event: NotificationEvent = {
-      type: "subscription_offer",
-      data: {
-        periodLabel: subscriptionNudgePeriodLabel(schedule),
-        windowDays: SUBSCRIPTION_NUDGE_WINDOW_DAYS,
-        requests: stats.requests,
-        tokensTotal: stats.tokensTotal,
-        costUsd: stats.costUsd,
-        planName: offer.plan.name,
-        planPriceUsd: offer.plan.priceUsd,
-        savingsUsd: offer.savingsUsd,
-        ctaUrl: links.plansUrl,
-        unsubscribeUrl: links.unsubscribeUrl,
-      },
+    const data: NotificationPayloads["subscription_offer"] = {
+      periodLabel: subscriptionNudgePeriodLabel(schedule),
+      windowDays: SUBSCRIPTION_NUDGE_WINDOW_DAYS,
+      requests: stats.requests,
+      tokensTotal: stats.tokensTotal,
+      costUsd: stats.costUsd,
+      planName: offer.plan.name,
+      planPriceUsd: offer.plan.priceUsd,
+      savingsUsd: offer.savingsUsd,
+      ctaUrl: links.plansUrl,
+      unsubscribeUrl: links.unsubscribeUrl,
     };
+    if (offers.offPeak) {
+      data.offPeak = {
+        sharePercent: offers.offPeak.sharePercent,
+        windowLabel: offers.offPeak.windowLabel,
+        projectedCostUsd: offers.offPeak.projectedCostUsd,
+        planName: offers.offPeak.plan.name,
+        planPriceUsd: offers.offPeak.plan.priceUsd,
+        savingsUsd: offers.offPeak.savingsUsd,
+      };
+    }
+    if (offers.allOnPeak) {
+      data.allOnPeak = {
+        costUsd: offers.allOnPeak.costUsd,
+        planName: offers.allOnPeak.plan.name,
+        planPriceUsd: offers.allOnPeak.plan.priceUsd,
+      };
+    }
+    const event: NotificationEvent = { type: "subscription_offer", data };
 
     let outcome: NotificationResult;
     try {
@@ -653,6 +1096,8 @@ export async function runSubscriptionNudge(
       userId: user.id,
       planId: offer.plan.id,
       savingsUsd: offer.savingsUsd,
+      ...(offers.allOnPeak ? { allOnPeakPlanId: offers.allOnPeak.plan.id } : {}),
+      ...(offers.offPeak ? { offPeak: true } : {}),
     });
   }
 
