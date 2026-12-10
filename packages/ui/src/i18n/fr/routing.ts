@@ -182,8 +182,8 @@ const catalog: Record<string, string> = {
   "Image request model": "Modèle pour les requêtes d’image",
   "Optionally route image requests to a specific model instead of the default.":
     "Acheminez éventuellement les requêtes d’image vers un modèle spécifique au lieu de celui par défaut.",
-  "This override only affects image requests. Leave it empty to use the normal model selection.":
-    "Cette dérogation ne concerne que les requêtes d’image. Laissez vide pour utiliser la sélection de modèle normale.",
+  "This override only applies when the request does not name a model or alias. Leave it empty to use the normal model selection.":
+    "Cette dérogation ne s’applique que si la requête ne nomme ni modèle ni alias. Laissez vide pour utiliser la sélection de modèle normale.",
   "Override model": "Modèle de remplacement",
   "The model that will handle image requests when an override is configured.":
     "Le modèle qui traitera les requêtes d’image lorsqu’une dérogation est configurée.",

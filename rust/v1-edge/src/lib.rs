@@ -3213,14 +3213,40 @@ fn payload_has_image(body: &Value) -> bool {
         })
 }
 
+/// Whether the caller let the edge choose the model.
+///
+/// The image override is a fallback for the default model only. Replacing a
+/// model or alias the caller named explicitly switches provider in the middle
+/// of a conversation, and the state attached to that choice (encrypted
+/// reasoning content, stored response ids) does not survive the switch: the
+/// upstream then answers `invalid_encrypted_content` or
+/// `Unsupported parameter: previous_response_id` (MULTIVIBE-256).
+fn image_override_allowed(store: &StoreFile, requested_model: &str, default_model: &str) -> bool {
+    let requested = requested_model.trim();
+    if requested.is_empty() {
+        return true;
+    }
+    if !requested.eq_ignore_ascii_case(default_model.trim()) {
+        return false;
+    }
+    // A name that resolves to an enabled alias is an explicit policy choice,
+    // even when it happens to share the default model's name.
+    !store
+        .model_aliases
+        .iter()
+        .any(|alias| alias.enabled && alias.id.eq_ignore_ascii_case(requested))
+}
+
 fn image_aware_routing_model(
     store: &StoreFile,
     catalog: &[Value],
     body: &Value,
     requested_model: &str,
+    default_model: &str,
 ) -> String {
     if is_cloud_model_selector(requested_model)
         || is_prepared_local_model(requested_model)
+        || !image_override_allowed(store, requested_model, default_model)
         || !payload_has_image(body)
     {
         return requested_model.to_owned();
@@ -9971,7 +9997,7 @@ async fn proxy_inference(
     let routing_model = if embeddings_route || image_route || decisions_route || systemone_route {
         routing_model
     } else {
-        image_aware_routing_model(&store, catalog.as_slice(), body, &routing_model)
+        image_aware_routing_model(&store, catalog.as_slice(), body, &routing_model, default_model)
     };
     // Report the operator's billed cost for any request whose model has a
     // configured rate; catalog prices remain a client-side estimate otherwise.
@@ -22992,7 +23018,7 @@ mod tests {
     }
 
     #[test]
-    fn image_override_requires_an_image_and_an_exposed_model_or_alias() {
+    fn image_override_only_replaces_the_default_model() {
         let image = json!({
             "messages": [{
                 "role": "user",
@@ -23006,12 +23032,30 @@ mod tests {
 
         assert!(payload_has_image(&image));
         assert!(!payload_has_image(&text));
+        // An unset model, or the configured default named explicitly, is the
+        // only thing the override replaces.
         assert_eq!(
-            image_aware_routing_model(&store, &catalog, &image, "gpt-text"),
+            image_aware_routing_model(&store, &catalog, &image, "", "gpt-text"),
             "gpt-vision"
         );
         assert_eq!(
-            image_aware_routing_model(&store, &catalog, &text, "gpt-text"),
+            image_aware_routing_model(&store, &catalog, &image, "gpt-text", "gpt-text"),
+            "gpt-vision"
+        );
+        // A model or alias the caller named explicitly is never replaced, even
+        // though the payload carries an image: switching provider mid
+        // conversation invalidates the state attached to that choice.
+        assert_eq!(
+            image_aware_routing_model(&store, &catalog, &image, "gpt-5.5-codex", "gpt-text"),
+            "gpt-5.5-codex"
+        );
+        assert_eq!(
+            image_aware_routing_model(&store, &catalog, &image, "bigmama", "gpt-text"),
+            "bigmama"
+        );
+        // Without an image the requested model always wins.
+        assert_eq!(
+            image_aware_routing_model(&store, &catalog, &text, "gpt-text", "gpt-text"),
             "gpt-text"
         );
 
@@ -23023,7 +23067,7 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(
-            image_aware_routing_model(&store, &catalog, &image, "gpt-text"),
+            image_aware_routing_model(&store, &catalog, &image, "", "gpt-text"),
             "vision-alias"
         );
         assert_eq!(
@@ -23033,9 +23077,115 @@ mod tests {
 
         store.settings.image_request_model_override = Some("missing-model".to_owned());
         assert_eq!(
-            image_aware_routing_model(&store, &catalog, &image, "gpt-text"),
+            image_aware_routing_model(&store, &catalog, &image, "default-model", "default-model"),
+            "default-model"
+        );
+
+        // An alias that shares the default model's name remains an explicit
+        // policy choice; a configured override cannot shadow it.
+        store.settings.image_request_model_override = Some("gpt-vision".to_owned());
+        store.model_aliases.push(ModelAlias {
+            id: "gpt-text".to_owned(),
+            enabled: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            image_aware_routing_model(&store, &catalog, &image, "gpt-text", "gpt-text"),
             "gpt-text"
         );
+    }
+
+    #[tokio::test]
+    async fn image_override_never_reroutes_an_explicit_alias_request() {
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let capture = seen.clone();
+        let upstream = Router::new()
+            .route(
+                "/v1/models",
+                get(|| async {
+                    Json(json!({"data": [{"id": "deepseek-v4.1-flash"}, {"id": "vision-model"}]}))
+                }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(move |Json(body): Json<Value>| {
+                    let capture = capture.clone();
+                    async move {
+                        capture.lock().unwrap().push(body);
+                        Json(json!({
+                            "object": "chat.completion",
+                            "id": "chatcmpl-image-override",
+                            "model": "served",
+                            "choices": [{
+                                "index": 0,
+                                "message": {"role": "assistant", "content": "ok"},
+                                "finish_reason": "stop"
+                            }],
+                            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+                        }))
+                    }
+                }),
+            );
+        let (upstream_url, upstream_task) = start_server(upstream).await;
+        let mut compat = account("deepseek");
+        compat.provider = Some("openai-compatible".to_owned());
+        compat.base_url = Some(format!("{upstream_url}/v1"));
+        compat.upstream_mode = Some("chat/completions".to_owned());
+        let mut store = store_with_accounts(vec![compat]);
+        store.model_aliases.push(alias("bigmama", "deepseek-v4.1-flash"));
+        store.model_aliases.push(alias("vision-alias", "vision-model"));
+        store.settings.image_request_model_override = Some("vision-alias".to_owned());
+        let store_path = temporary_path("image-override-alias-store");
+        let jobs_path = temporary_path("image-override-alias-jobs");
+        fs::write(&store_path, serde_json::to_vec(&store).unwrap())
+            .await
+            .unwrap();
+        let mut config = EdgeConfig::default();
+        config.store_path = store_path.clone();
+        config.jobs_path = jobs_path.clone();
+        config.legacy_jobs_db_path = None;
+        config.proxy_models = vec!["vision-alias".to_owned()];
+        config.chatgpt_base_url = upstream_url;
+        config.configured_api_keys = vec![("test".to_owned(), "secret".to_owned())];
+        let (url, edge_task) = start_server(build_router(EdgeState::new(config).await.unwrap())).await;
+        let client = reqwest::Client::new();
+        let image_message = json!({"role": "user", "content": [
+            {"type": "text", "text": "what is this?"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,cHJvYmU="}}
+        ]});
+
+        // The reported case: an alias named by the caller keeps its own target
+        // even when the history carries an image.
+        let explicit = json!({"model": "bigmama", "messages": [image_message.clone()]});
+        let response = client
+            .post(format!("{url}/v1/chat/completions"))
+            .bearer_auth("secret")
+            .json(&explicit)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        // A caller that lets the edge pick the model still gets the override.
+        let defaulted = json!({"messages": [image_message]});
+        let response = client
+            .post(format!("{url}/v1/chat/completions"))
+            .bearer_auth("secret")
+            .json(&defaulted)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let bodies = seen.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(bodies[0]["model"], "deepseek-v4.1-flash");
+        assert_eq!(bodies[1]["model"], "vision-model");
+
+        edge_task.abort();
+        upstream_task.abort();
+        let _ = fs::remove_file(store_path).await;
+        let _ = fs::remove_file(jobs_path).await;
     }
 
     #[test]
@@ -29772,12 +29922,15 @@ data: {"object":"chat.completion.chunk","choices":[],"usage":{"prompt_tokens":12
         let store_path=temporary_path("tool-history-image-store");let jobs_path=temporary_path("tool-history-image-jobs");
         fs::write(&store_path,serde_json::to_vec(&store).unwrap()).await.unwrap();
         let mut config=EdgeConfig::default();config.store_path=store_path.clone();config.jobs_path=jobs_path.clone();config.legacy_jobs_db_path=None;
+        config.proxy_models=vec!["qwen3.8-flash-next".into()];
         config.chatgpt_base_url=upstream_url;config.configured_api_keys=vec![("test".into(),"test-key".into())];
         let (edge_url,edge_task)=start_server(build_router(EdgeState::new(config).await.unwrap())).await;
         let mut request=format!("{}/v1/responses",edge_url.replace("http://","ws://")).into_client_request().unwrap();
         request.headers_mut().insert(header::AUTHORIZATION,HeaderValue::from_static("Bearer test-key"));
         let (mut socket,_)=connect_async(request).await.unwrap();
-        let mut frame=json!({"type":"response.create","model":"qwen3.8-flash-next","input":[{"role":"user","content":"look up"}],
+        // The caller lets the edge pick the model: the override may then move
+        // an image-bearing history off the default qwen onto a vision model.
+        let mut frame=json!({"type":"response.create","input":[{"role":"user","content":"look up"}],
             "tools":[{"type":"function","name":"lookup","parameters":{"type":"object","properties":{}}}]});
         for turn in 0..3 {
             socket.send(tokio_tungstenite::tungstenite::Message::Text(frame.to_string().into())).await.unwrap();
@@ -29792,7 +29945,7 @@ data: {"object":"chat.completion.chunk","choices":[],"usage":{"prompt_tokens":12
             let delta=if turn==0 {json!([{"type":"function_call_output","call_id":"chatcmpl-tool-qwen","output":[
                 {"type":"input_image","image_url":"data:image/png;base64,cHJvYmU="}]}])}
                 else {json!([{"type":"function_call_output","call_id":"call_gpt","output":"ok"}])};
-            frame=json!({"type":"response.create","model":"qwen3.8-flash-next","previous_response_id":response["id"],"input":delta});
+            frame=json!({"type":"response.create","previous_response_id":response["id"],"input":delta});
         }
         let requests=seen.lock().unwrap().clone();assert_eq!(requests.len(),2);
         assert_eq!(requests[0]["model"],"gpt-5.6-sol");
