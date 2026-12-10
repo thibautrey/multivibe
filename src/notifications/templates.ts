@@ -438,7 +438,7 @@ const TEMPLATES: {
     const periodLabel = plainText(data.periodLabel) || `Last ${windowDays} days`;
     const metrics: MetricTile[] = [
       {
-        label: `Your spend (${windowDays} days)`,
+        label: `Prepaid usage (${windowDays} days)`,
         value: formatUsd(costUsd),
         hint: `${formatCount(requests)} ${requests === 1 ? "request" : "requests"} · ${formatCompact(tokensTotal)} tokens`,
       },
@@ -455,13 +455,13 @@ const TEMPLATES: {
       subject: `Start your week saving ${formatUsd(savingsUsd)} on MultiVibe`,
       preheader: `Your last ${windowDays} days cost ${formatUsd(costUsd)}; the ${planName} plan is ${formatUsd(planPriceUsd)}/month.`,
       heading: "Start your week with lower usage costs",
-      intro: `${greeting(context.recipientName)} over the last ${windowDays} days your pay-as-you-go usage cost ${formatUsd(costUsd)}. Switching to the ${planName} plan at ${formatUsd(planPriceUsd)}/month would have cost ${formatUsd(planPriceUsd)} for the same period — about ${formatUsd(savingsUsd)} less. Start the week with your usage costs under control.`,
+      intro: `${greeting(context.recipientName)} over the last ${windowDays} days your pay-as-you-go usage used ${formatUsd(costUsd)} of prepaid credit. Switching to the ${planName} plan at ${formatUsd(planPriceUsd)}/month would have cost ${formatUsd(planPriceUsd)} for the same period — about ${formatUsd(savingsUsd)} less. Start the week with your usage costs under control.`,
       details,
       metrics,
       ctaLabel: "See the plans",
       ctaUrl: safeHttpUrl(data.ctaUrl) ?? `${appBaseUrl(context.appUrl)}/?tab=pricing`,
       footerNote:
-        "Estimate based on your recorded pay-as-you-go spend and the plan's published monthly price; plan usage limits may apply. Plans are offered by your workspace administrator.",
+        "Estimate based on your recorded prepaid pay-as-you-go usage and the plan's published monthly price; plan usage limits may apply. Ask your workspace administrator to switch you to a plan.",
       ...(unsubscribeUrl
         ? {
             footerLink: {

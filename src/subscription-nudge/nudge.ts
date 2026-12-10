@@ -226,10 +226,11 @@ function windowCovers(
  * observed usage.
  *
  * The plan's 5-hour and weekly caps must cover the member's peak usage in each
- * window, not merely the 28-day average: a weekly cap that only covers the
- * average would still block the member the week they used the most. When the
- * analytics report carries no timeseries, the whole window's totals are used
- * as the peak, which is conservative.
+ * window and for each dimension, not merely the 28-day average and not just the
+ * busiest-spend window: a weekly cap that only covers the average would still
+ * block the member the week they used the most. When the analytics report
+ * carries no timeseries, the whole window's totals are used as the peak, which
+ * is conservative.
  */
 export function chooseNudgeOffer(
   plans: readonly NudgePlan[],
@@ -271,17 +272,17 @@ type UsageBucket = UsagePeak & { at: number };
 const FIVE_HOUR_MS = 5 * 60 * 60 * 1000;
 const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
 
+/**
+ * Highest usage of each metric in any rolling window.
+ *
+ * The three maxima are tracked independently on purpose: the busiest spend
+ * window is not necessarily the busiest token or request window, and a plan
+ * must cover each dimension on its own worst window.
+ */
 function peakOver(buckets: readonly UsageBucket[], durationMs: number): UsagePeak {
-  let best: UsagePeak = { costUsd: 0, tokens: 0, requests: 0 };
+  const best: UsagePeak = { costUsd: 0, tokens: 0, requests: 0 };
   let current: UsagePeak = { costUsd: 0, tokens: 0, requests: 0 };
   let left = 0;
-  const remove = (bucket: UsageBucket) => {
-    current = {
-      costUsd: current.costUsd - bucket.costUsd,
-      tokens: current.tokens - bucket.tokens,
-      requests: current.requests - bucket.requests,
-    };
-  };
   for (const bucket of buckets) {
     current = {
       costUsd: current.costUsd + bucket.costUsd,
@@ -289,15 +290,17 @@ function peakOver(buckets: readonly UsageBucket[], durationMs: number): UsagePea
       requests: current.requests + bucket.requests,
     };
     while (left < buckets.length && bucket.at - buckets[left].at >= durationMs) {
-      remove(buckets[left]);
+      const removed = buckets[left];
+      current = {
+        costUsd: current.costUsd - removed.costUsd,
+        tokens: current.tokens - removed.tokens,
+        requests: current.requests - removed.requests,
+      };
       left += 1;
     }
-    if (
-      current.costUsd > best.costUsd ||
-      (current.costUsd === best.costUsd && current.tokens > best.tokens)
-    ) {
-      best = { ...current };
-    }
+    best.costUsd = Math.max(best.costUsd, current.costUsd);
+    best.tokens = Math.max(best.tokens, current.tokens);
+    best.requests = Math.max(best.requests, current.requests);
   }
   return {
     costUsd: round2(Math.max(0, best.costUsd)),
@@ -444,14 +447,16 @@ function stateFor(user: User): UserSubscriptionOffers {
 }
 
 /**
- * Whether the member really pays usage out of a prepaid balance.
+ * Whether usage is billed from the member's prepaid balance.
  *
- * Metred cost is only money when the prepaid wallet is the billing source. An
+ * Metred cost is only billed when the prepaid wallet is the billing source. An
  * administrator allowance, or an account with neither a wallet nor an
  * allowance, makes the usage free from the member's point of view: offering a
  * paid plan there would invent a saving. Accounts mixing an allowance and a
  * wallet are excluded too, because the analytics report records the full
- * metered cost and cannot attribute the granted part per request.
+ * metered cost and cannot attribute the granted part per request. The wallet
+ * may also hold administrator adjustments or bonus credit, so the email
+ * describes recorded prepaid spend rather than a bank statement.
  */
 export function isPrepaidUsageMember(user: User): boolean {
   const wallet = user.walletUsd;
@@ -556,7 +561,13 @@ export async function runSubscriptionNudge(
       );
       continue;
     }
-    if (!fresh || !isSubscriptionNudgeCandidate(fresh)) continue;
+    if (
+      !fresh ||
+      !isSubscriptionNudgeCandidate(fresh) ||
+      stateFor(fresh).lastSentFor === schedule.key
+    ) {
+      continue;
+    }
 
     let state = stateFor(fresh);
     let token = state.token;
@@ -610,26 +621,33 @@ export async function runSubscriptionNudge(
 
     // Merge into the latest state so a concurrent opt-out is preserved rather
     // than overwritten by this delivery's snapshot. The token sent in this
-    // message stays valid.
+    // message stays valid. When the re-read fails, no write happens at all:
+    // writing the stale snapshot could silently re-enable a consent the member
+    // just withdrew.
     let latest: User | null | undefined = null;
     try {
       latest = await options.store.findUser(user.id);
-    } catch {
-      latest = null;
-    }
-    state = {
-      ...stateFor(latest ?? user),
-      token,
-      lastSentFor: schedule.key,
-    };
-    try {
-      await options.store.patchUser(user.id, { subscriptionOffers: state });
     } catch (error) {
-      // The email is already delivered; keep the failure visible so an
-      // operator understands why the same month may be attempted again.
+      latest = null;
       options.logger?.warn(
-        `subscription offer: sent for ${user.id} but could not record it: ${errorText(error)}`,
+        `subscription offer: sent for ${user.id} but could not re-read the state: ${errorText(error)}`,
       );
+    }
+    if (latest) {
+      state = {
+        ...stateFor(latest),
+        token,
+        lastSentFor: schedule.key,
+      };
+      try {
+        await options.store.patchUser(user.id, { subscriptionOffers: state });
+      } catch (error) {
+        // The email is already delivered; keep the failure visible so an
+        // operator understands why the same month may be attempted again.
+        options.logger?.warn(
+          `subscription offer: sent for ${user.id} but could not record it: ${errorText(error)}`,
+        );
+      }
     }
     result.sent.push({
       userId: user.id,
