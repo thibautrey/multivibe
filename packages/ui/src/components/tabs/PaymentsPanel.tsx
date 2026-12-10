@@ -28,6 +28,8 @@ type SubscriptionPlanDraft = {
   id: string;
   name: string;
   price: string;
+  /** Charged amount in the sale currency; empty means "use the USD price". */
+  amount: string;
   enabled: boolean;
   fiveHour: WindowCapsDraft;
   week: WindowCapsDraft;
@@ -285,6 +287,7 @@ function subscriptionPlanDraft(plan: DashboardSubscriptionPlan): SubscriptionPla
     id: plan.id,
     name: plan.name,
     price: plan.priceUsd === undefined ? "" : String(plan.priceUsd),
+    amount: plan.amountCents === undefined ? "" : priceInput(plan.amountCents),
     enabled: plan.enabled !== false,
     fiveHour: windowCapsDraft(plan.fiveHour),
     week: windowCapsDraft(plan.week),
@@ -298,6 +301,9 @@ function planPayload(draft: SubscriptionPlanDraft): Record<string, unknown> {
     name: draft.name.trim(),
     enabled: draft.enabled,
     ...(draft.price.trim() ? { priceUsd: Number(draft.price.replace(",", ".")) } : {}),
+    ...(draft.amount.trim()
+      ? { amountCents: Math.round(Number(draft.amount.replace(",", ".")) * 100) }
+      : {}),
     fiveHour: {
       creditUsd: draft.fiveHour.credit,
       maxTokens: draft.fiveHour.tokens,
@@ -669,11 +675,16 @@ export function PaymentsPanel({ api }: Props) {
         const price = draft.price.trim()
           ? Number(draft.price.replace(",", "."))
           : 0;
+        const amount = draft.amount.trim()
+          ? Number(draft.amount.replace(",", "."))
+          : 0;
         return (
           !draft.id.trim() ||
           !draft.name.trim() ||
           !Number.isFinite(price) ||
           price < 0 ||
+          !Number.isFinite(amount) ||
+          amount < 0 ||
           !validWindowCaps(draft.fiveHour) ||
           !validWindowCaps(draft.week)
         );
@@ -699,6 +710,7 @@ export function PaymentsPanel({ api }: Props) {
         id: `plan_${current.length + 1}`,
         name: "",
         price: "",
+        amount: "",
         enabled: true,
         fiveHour: { ...EMPTY_WINDOW_CAPS },
         week: { ...EMPTY_WINDOW_CAPS },
@@ -1054,6 +1066,12 @@ export function PaymentsPanel({ api }: Props) {
                       {draft.price
                         ? tr("{price} USD / month", { price: draft.price })
                         : tr("No monthly price")}
+                      {draft.amount
+                        ? tr(" · {amount} {currency} charged", {
+                            amount: draft.amount,
+                            currency: settings?.currency ?? "EUR",
+                          })
+                        : null}
                     </small>
                   </div>
                   <label className="inline">
@@ -1097,6 +1115,22 @@ export function PaymentsPanel({ api }: Props) {
                       placeholder={tr("Optional")}
                       disabled={Boolean(busy)}
                       onChange={(event) => updatePlan(index, { price: event.target.value })}
+                    />
+                  </label>
+                  <label className="control-field">
+                    <span className="control-label">
+                      {tr("Charged per month ({currency})", {
+                        currency: settings?.currency ?? "EUR",
+                      })}
+                    </span>
+                    <input
+                      type="number"
+                      min="0"
+                      step="0.01"
+                      value={draft.amount}
+                      placeholder={tr("Defaults to the USD price")}
+                      disabled={Boolean(busy)}
+                      onChange={(event) => updatePlan(index, { amount: event.target.value })}
                     />
                   </label>
                 </div>

@@ -459,7 +459,7 @@ const TEMPLATES: {
       details,
       metrics,
       ctaLabel: "See the plans",
-      ctaUrl: safeHttpUrl(data.ctaUrl) ?? `${appBaseUrl(context.appUrl)}/?tab=pricing`,
+      ctaUrl: safeHttpUrl(data.ctaUrl) ?? `${appBaseUrl(context.appUrl)}/?tab=billing`,
       footerNote:
         "Estimate based on your recorded prepaid pay-as-you-go usage and the plan's published monthly price; plan usage limits may apply. Ask your workspace administrator to switch you to a plan.",
       ...(unsubscribeUrl

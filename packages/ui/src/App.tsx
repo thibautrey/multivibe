@@ -80,7 +80,9 @@ import {
 } from "./release-announcement";
 
 /** Pages a non-admin dashboard user may reach. Everything else is admin-only. */
-const MEMBER_TAB_IDS: ReadonlyArray<string> = ["overview", "models", "accounts", "invoices", "aliases", "tracing", "api-keys", "billing", "docs", "account", "notifications", "security", "pricing"];
+// Plans and credits share one Payment page, so members never get the separate
+// pricing tab; administrators keep it for plan and rate configuration.
+const MEMBER_TAB_IDS: ReadonlyArray<string> = ["overview", "models", "accounts", "invoices", "aliases", "tracing", "api-keys", "billing", "docs", "account", "notifications", "security"];
 
 /** Member-owned pages reached from the account menu, never from the sidebar. */
 const ACCOUNT_PAGE_IDS: ReadonlyArray<string> = ["account", "notifications", "security", "privacy"];
@@ -93,7 +95,7 @@ const TAB_ITEMS: Array<{ id: Tab; label: string; description: string; group: "Op
   { id: "invoices", label: "Invoices", description: "Subscriptions and API purchases", group: "Operate" },
   { id: "aliases", label: "Routing", description: "Rules and fallbacks", group: "Operate" },
   { id: "tracing", label: "Activity", description: "Requests, performance and cost", group: "Operate" },
-  { id: "billing", label: "Credit", description: "Prepaid balance, usage and limits", group: "Operate" },
+  { id: "billing", label: "Payment", description: "Plan, credits and invoices", group: "Operate" },
   // Reached from the account menu, never listed among the workspace sections.
   { id: "account", label: "Account", description: "Profile and sign-in email", group: "Operate", hiddenFromNavigation: true },
   { id: "notifications", label: "Notifications", description: "Email preferences", group: "Operate", hiddenFromNavigation: true },
@@ -2435,7 +2437,17 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
         )}
 
         {tab === "billing" && (
-          <BillingTab api={api} />
+          <>
+            <BillingTab api={api} />
+            <PricingTab
+              canManage={false}
+              canConfigurePrices={false}
+              currentPlanName={sessionUser?.plan?.name}
+              onManagePlans={() => setTab("users")}
+              onConfigurePrices={() => setTab("models")}
+              showPlans={false}
+            />
+          </>
         )}
 
         {ACCOUNT_PAGE_IDS.includes(tab) && (

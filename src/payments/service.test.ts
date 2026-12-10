@@ -458,3 +458,173 @@ test("member billing reports the saved card used by auto top-up", async () => {
     await harness.cleanup();
   }
 });
+
+
+test("a member subscribes to a published plan and cannot subscribe twice", async () => {
+  const harness = await setup();
+  try {
+    await harness.store.patchSettings({
+      subscriptionPlans: [
+        {
+          id: "pro",
+          name: "Pro",
+          priceUsd: 19,
+          fiveHour: { creditUsd: 5 },
+          week: { creditUsd: 25 },
+        },
+        { id: "draft", name: "Draft" },
+      ],
+    });
+    const user = (await harness.store.findUser("usr_1"))!;
+    await harness.service.updateSettings({
+      connect: {
+        status: "active",
+        chargesEnabled: true,
+        payoutsEnabled: true,
+        requirementsDue: [],
+        updatedAt: NOW,
+      },
+    });
+    const session = await harness.service.subscribe(user, "pro", "http://localhost:3000");
+    assert.match(session.url, /checkout\.stripe\.test/);
+    const payment = [...harness.broker.payments.values()].find(
+      (candidate) => candidate.planRef === "pro",
+    );
+    assert.equal(payment?.kind, "subscription");
+    assert.equal(payment?.amountCents, 1900);
+
+    await assert.rejects(
+      harness.service.subscribe(user, "draft", "http://localhost:3000"),
+      /no price yet/,
+    );
+
+    harness.broker.setSubscription({
+      id: "sub_1",
+      userRef: "usr_1",
+      planRef: "pro",
+      status: "active",
+      cancelAtPeriodEnd: false,
+      currentPeriodEnd: NOW + 30 * 24 * 60 * 60 * 1000,
+      interval: "month",
+      amountCents: 1900,
+      currency: "EUR",
+      paidPeriods: 1,
+      createdAt: NOW,
+      updatedAt: NOW,
+    });
+    await assert.rejects(
+      harness.service.subscribe(user, "pro", "http://localhost:3000"),
+      /already has a subscription/,
+    );
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("subscription events activate the plan, then downgrade once the period ends", async () => {
+  const harness = await setup();
+  try {
+    await harness.store.patchSettings({
+      subscriptionPlans: [
+        {
+          id: "pro",
+          name: "Pro",
+          priceUsd: 19,
+          fiveHour: { creditUsd: 5 },
+          week: { creditUsd: 25 },
+        },
+      ],
+    });
+    const periodEnd = NOW + 30 * 24 * 60 * 60 * 1000;
+    harness.broker.emit("subscription.activated", {
+      id: "sub_1",
+      userRef: "usr_1",
+      planRef: "pro",
+      status: "active",
+      cancelAtPeriodEnd: false,
+      currentPeriodEnd: periodEnd,
+      interval: "month",
+      amountCents: 1900,
+      currency: "EUR",
+    });
+    await harness.service.syncEvents();
+    let user = await harness.store.findUser("usr_1");
+    assert.equal(user?.plan?.mode, "subscription");
+    assert.equal(user?.plan?.name, "Pro");
+    assert.equal(user?.plan?.subscription?.id, "sub_1");
+    assert.equal(user?.plan?.windows?.length, 2);
+
+    harness.broker.emit("subscription.updated", {
+      id: "sub_1",
+      userRef: "usr_1",
+      planRef: "pro",
+      status: "active",
+      cancelAtPeriodEnd: true,
+      currentPeriodEnd: periodEnd,
+      interval: "month",
+      amountCents: 1900,
+      currency: "EUR",
+    });
+    await harness.service.syncEvents();
+    user = await harness.store.findUser("usr_1");
+    assert.equal(user?.plan?.subscription?.cancelAtPeriodEnd, true);
+    assert.equal(user?.plan?.mode, "subscription");
+
+    // The member keeps the quota until the paid period is over.
+    harness.broker.emit("subscription.canceled", {
+      id: "sub_1",
+      userRef: "usr_1",
+      planRef: "pro",
+      status: "canceled",
+      cancelAtPeriodEnd: false,
+      currentPeriodEnd: periodEnd,
+    });
+    await harness.service.syncEvents();
+    user = await harness.store.findUser("usr_1");
+    assert.equal(user?.plan?.mode, "subscription");
+    assert.equal(user?.plan?.subscription?.status, "canceled");
+
+    harness.broker.emit("subscription.canceled", {
+      id: "sub_1",
+      userRef: "usr_1",
+      planRef: "pro",
+      status: "canceled",
+      cancelAtPeriodEnd: false,
+      currentPeriodEnd: NOW - 1000,
+    });
+    await harness.service.syncEvents();
+    user = await harness.store.findUser("usr_1");
+    assert.equal(user?.plan?.mode, "usage");
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("cancelling a subscription goes through the broker and keeps the period", async () => {
+  const harness = await setup();
+  try {
+    harness.broker.setSubscription({
+      id: "sub_1",
+      userRef: "usr_1",
+      planRef: "pro",
+      status: "active",
+      cancelAtPeriodEnd: false,
+      currentPeriodEnd: NOW + 30 * 24 * 60 * 60 * 1000,
+      interval: "month",
+      amountCents: 1900,
+      currency: "EUR",
+      paidPeriods: 1,
+      createdAt: NOW,
+      updatedAt: NOW,
+    });
+    const user = (await harness.store.findUser("usr_1"))!;
+    const result = await harness.service.cancelSubscription(user);
+    assert.equal(result.cancelAtPeriodEnd, true);
+    assert.deepEqual(harness.broker.cancelCalls, ["sub_1"]);
+    const billing = await harness.service.memberBilling(user);
+    assert.equal(billing.subscription?.id, "sub_1");
+    assert.equal(billing.plans.length, 0);
+  } finally {
+    await harness.cleanup();
+  }
+});

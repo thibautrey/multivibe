@@ -72,6 +72,11 @@ export function parseSubscriptionPlans(input: unknown): SubscriptionPlan[] | nul
       if (!Number.isFinite(price) || price < 0 || price > 100_000) return null;
       plan.priceUsd = Math.round(price * 100) / 100;
     }
+    if (present(raw.amountCents)) {
+      const amount = Number(raw.amountCents);
+      if (!Number.isInteger(amount) || amount < 50 || amount > 1_000_000) return null;
+      plan.amountCents = amount;
+    }
     const fiveHour = normalizeLimits(raw.fiveHour);
     const week = normalizeLimits(raw.week);
     if (fiveHour === null || week === null) return null;

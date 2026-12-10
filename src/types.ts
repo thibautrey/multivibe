@@ -490,6 +490,24 @@ export type UserQuotaWindow = {
 export type UserPlanMode = "usage" | "subscription";
 
 /**
+ * Stripe subscription behind a member plan. Written only by the payments
+ * service from broker events; an administrator assigning a plan by hand leaves
+ * it absent, so the two sources stay distinguishable.
+ */
+export type UserSubscriptionState = {
+  /** Broker subscription id; the instance never stores Stripe ids. */
+  id: string;
+  planId: string;
+  status: "active" | "past_due" | "unpaid" | "incomplete" | "canceled";
+  cancelAtPeriodEnd: boolean;
+  /** Epoch ms of the last period Stripe has been paid for. */
+  currentPeriodEnd?: number;
+  interval?: "month" | "year";
+  amountCents?: number;
+  currency?: string;
+};
+
+/**
  * Billing shape for one user. `usage` keeps the pay-as-you-go `quota` above;
  * `subscription` adds rolling windows that are enforced in addition to it.
  */
@@ -499,6 +517,8 @@ export type UserPlan = {
   /** Display-only monthly price of the plan, in USD. */
   priceUsd?: number;
   windows?: UserQuotaWindow[];
+  /** Present when the plan is paid through Stripe rather than assigned. */
+  subscription?: UserSubscriptionState;
 };
 
 /** Counters for one subscription window, anchored at `startedAt`. */
@@ -615,6 +635,11 @@ export type SubscriptionPlan = {
   name: string;
   /** Display-only monthly price, in USD. */
   priceUsd?: number;
+  /**
+   * Amount the payment broker charges for one period, in the instance sale
+   * currency. Absent means `priceUsd` is also the charged amount.
+   */
+  amountCents?: number;
   enabled?: boolean;
   fiveHour?: SubscriptionPlanLimits;
   week?: SubscriptionPlanLimits;

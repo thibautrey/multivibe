@@ -431,3 +431,90 @@ test("the browser return page never shows a fake success as a credit", async () 
     await harness.close();
   }
 });
+
+
+test("subscription routes expose and cancel the member subscription", async () => {
+  const harness = await start();
+  try {
+    const { secret } = await enroll(harness.baseUrl);
+    const onboarding = await signedFetch(
+      harness.baseUrl,
+      secret,
+      "POST",
+      "/v1/connect/onboarding",
+      {},
+      { "idempotency-key": "onboard-sub" },
+    );
+    harness.stripe.enableCharges(onboarding.body.accountId);
+    const instance = harness.broker.requireInstance(secret);
+    await harness.broker.connectStatus(instance, { refresh: true });
+
+    const checkout = await signedFetch(
+      harness.baseUrl,
+      secret,
+      "POST",
+      "/v1/checkout",
+      {
+        amountCents: 1900,
+        kind: "subscription",
+        planRef: "plan_pro",
+        interval: "month",
+        userRef: "usr_app",
+        successUrl: "https://instance.test/payment",
+      },
+      { "idempotency-key": "sub-1" },
+    );
+    assert.equal(checkout.status, 200);
+
+    const session = harness.stripe.markPaid(checkout.body.sessionId);
+    await harness.broker.handleStripeEvent(
+      {
+        id: "evt_app_sub",
+        type: "checkout.session.completed",
+        account: onboarding.body.accountId,
+        livemode: false,
+        data: {
+          object: {
+            id: checkout.body.sessionId,
+            payment_status: "paid",
+            subscription: session.subscription,
+          },
+        },
+      },
+      "connect",
+    );
+
+    const listed = await signedFetch(
+      harness.baseUrl,
+      secret,
+      "GET",
+      "/v1/subscriptions?userRef=usr_app",
+    );
+    assert.equal(listed.status, 200);
+    assert.equal(listed.body.subscription.planRef, "plan_pro");
+    assert.equal(listed.body.subscription.status, "active");
+
+    const canceled = await signedFetch(
+      harness.baseUrl,
+      secret,
+      "POST",
+      `/v1/subscriptions/${listed.body.subscription.id}/cancel`,
+      {},
+      { "idempotency-key": "cancel-1" },
+    );
+    assert.equal(canceled.status, 200);
+    assert.equal(canceled.body.subscription.cancelAtPeriodEnd, true);
+
+    const unknown = await signedFetch(
+      harness.baseUrl,
+      secret,
+      "POST",
+      "/v1/subscriptions/sub_unknown/cancel",
+      {},
+      { "idempotency-key": "cancel-2" },
+    );
+    assert.equal(unknown.status, 404);
+  } finally {
+    await harness.close();
+  }
+});
