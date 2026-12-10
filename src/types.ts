@@ -640,6 +640,11 @@ export type SubscriptionPlan = {
    * currency. Absent means `priceUsd` is also the charged amount.
    */
   amountCents?: number;
+  /**
+   * Optional illustration shown on the plan card: an http(s) URL or a path on
+   * this instance. Never inline data, so a plan cannot smuggle a document.
+   */
+  imageUrl?: string;
   enabled?: boolean;
   fiveHour?: SubscriptionPlanLimits;
   week?: SubscriptionPlanLimits;

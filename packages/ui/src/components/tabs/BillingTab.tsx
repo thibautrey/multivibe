@@ -340,6 +340,9 @@ export function BillingTab({ api }: Props) {
   };
 
   const plans = sortPlansByPrice(billing?.plans ?? []);
+  // As soon as one plan carries an illustration, every card reserves the same
+  // band: a mixed row would otherwise push one card's price and action down.
+  const illustrated = plans.some((plan) => Boolean(plan.imageUrl));
   const subscription = billing?.subscription ?? null;
   const windowStates = user?.quotaWindows ?? [];
   const planWindows = user?.plan?.mode === "subscription" ? user.plan.windows ?? [] : [];
@@ -467,6 +470,18 @@ export function BillingTab({ api }: Props) {
                   className={`plan-card${isCurrent ? " plan-card-current" : ""}`}
                   key={plan.id}
                 >
+                  {plan.imageUrl ? (
+                    <img
+                      className="plan-illustration"
+                      src={plan.imageUrl}
+                      alt=""
+                      loading="lazy"
+                      decoding="async"
+                      referrerPolicy="no-referrer"
+                    />
+                  ) : illustrated ? (
+                    <div className="plan-illustration plan-illustration-empty" aria-hidden="true" />
+                  ) : null}
                   <header className="plan-card-head">
                     <h3>{plan.name}</h3>
                     {isCurrent && <span className="badge badge-live">{tr("Your plan")}</span>}
