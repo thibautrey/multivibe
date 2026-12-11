@@ -583,6 +583,8 @@ test("subscription events activate the plan, then downgrade once the period ends
     user = await harness.store.findUser("usr_1");
     assert.equal(user?.plan?.mode, "subscription");
     assert.equal(user?.plan?.subscription?.status, "canceled");
+    // The carried remainder lives as long as the paid period does.
+    await harness.store.patchUser("usr_1", { carryUsd: 4 });
 
     harness.broker.emit("subscription.canceled", {
       id: "sub_1",
@@ -595,6 +597,8 @@ test("subscription events activate the plan, then downgrade once the period ends
     await harness.service.syncEvents();
     user = await harness.store.findUser("usr_1");
     assert.equal(user?.plan?.mode, "usage");
+    // Ended subscription: the carried credit is forfeited with it.
+    assert.equal(user?.carryUsd, undefined);
   } finally {
     await harness.cleanup();
   }
@@ -624,6 +628,18 @@ test("cancelling a subscription goes through the broker and keeps the period", a
     const billing = await harness.service.memberBilling(user);
     assert.equal(billing.subscription?.id, "sub_1");
     assert.equal(billing.plans.length, 0);
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+test("the carry-over switch is stored with the payment settings", async () => {
+  const harness = await setup();
+  try {
+    await harness.service.updateSettings({ carryOverUnusedCredits: true });
+    assert.equal((await harness.service.settings()).carryOverUnusedCredits, true);
+    await harness.service.updateSettings({ carryOverUnusedCredits: false });
+    assert.equal((await harness.service.settings()).carryOverUnusedCredits, false);
   } finally {
     await harness.cleanup();
   }

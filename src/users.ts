@@ -106,9 +106,30 @@ export function periodStartFor(period: UserQuotaPeriod, now = new Date()): strin
 }
 
 /** Reset counters when the quota period rolled over since the last write. */
-export function rollUsagePeriod(user: User, now = new Date()): boolean {
+export function rollUsagePeriod(
+  user: User,
+  now = new Date(),
+  options: { carryOver?: boolean } = {},
+): boolean {
   const start = periodStartFor(user.quota.period, now);
   if (user.usage.periodStart === start) return false;
+  // A subscription that ended forfeits whatever it had carried: the rollover
+  // is a subscription benefit, not purchased credit.
+  const subscribed = user.plan?.mode === "subscription";
+  if (!subscribed) {
+    delete user.carryUsd;
+  } else if (options.carryOver && user.usage.periodStart && user.usage.periodStart < start) {
+    // Only a period that actually closed is carried forward: a fresh member
+    // (no period start yet) must not receive a second allowance on first use.
+    const allowance =
+      typeof user.quota.creditUsd === "number" ? user.quota.creditUsd : undefined;
+    if (allowance !== undefined) {
+      const unused = Math.max(0, allowance - grantedCostOf(user.usage, allowance));
+      const carry = money((user.carryUsd ?? 0) + unused);
+      if (carry > 0) user.carryUsd = carry;
+      else delete user.carryUsd;
+    }
+  }
   // The prepaid wallet is intentionally preserved: purchased credit does not
   // expire with the period allowance.
   user.usage = {
@@ -290,12 +311,18 @@ function creditExhausted(
   limits: { creditUsd?: number },
   usage: { costUsd: number; grantedCostUsd?: number },
   walletUsd: number | undefined,
+  carryUsd: number | undefined = undefined,
 ): boolean {
   const allowance = typeof limits.creditUsd === "number" ? limits.creditUsd : undefined;
   const wallet = typeof walletUsd === "number" && Number.isFinite(walletUsd) ? walletUsd : undefined;
-  if (allowance === undefined && wallet === undefined) return false;
+  const carry =
+    typeof carryUsd === "number" && Number.isFinite(carryUsd) && carryUsd > 0 ? carryUsd : undefined;
+  if (allowance === undefined && wallet === undefined && carry === undefined) return false;
+  // The carried balance is a credit source of its own: the allowance only
+  // counts as spent once the carry is gone.
   const allowanceExhausted =
-    allowance === undefined ? true : grantedCostOf(usage, allowance) >= allowance;
+    (allowance === undefined ? true : grantedCostOf(usage, allowance) >= allowance) &&
+    carry === undefined;
   const walletExhausted = wallet === undefined ? true : wallet <= 0;
   if (allowance !== undefined && wallet !== undefined) {
     return allowanceExhausted && walletExhausted;
@@ -307,9 +334,10 @@ function reasonsFor(
   limits: { creditUsd?: number; maxTokens?: number; maxRequests?: number },
   usage: { requests: number; tokens: number; costUsd: number; grantedCostUsd?: number },
   walletUsd?: number,
+  carryUsd?: number,
 ): QuotaReason[] {
   const reasons: QuotaReason[] = [];
-  if (creditExhausted(limits, usage, walletUsd)) reasons.push("credit");
+  if (creditExhausted(limits, usage, walletUsd, carryUsd)) reasons.push("credit");
   if (typeof limits.maxTokens === "number" && usage.tokens >= limits.maxTokens) reasons.push("tokens");
   if (typeof limits.maxRequests === "number" && usage.requests >= limits.maxRequests)
     reasons.push("requests");
@@ -320,18 +348,22 @@ function remainingFor(
   limits: { creditUsd?: number; maxTokens?: number; maxRequests?: number },
   usage: { requests: number; tokens: number; costUsd: number; grantedCostUsd?: number },
   walletUsd?: number,
+  carryUsd?: number,
 ): { creditUsd?: number; tokens?: number; requests?: number } {
   const allowance = typeof limits.creditUsd === "number" ? limits.creditUsd : undefined;
   const wallet = typeof walletUsd === "number" && Number.isFinite(walletUsd) ? walletUsd : undefined;
+  const carry =
+    typeof carryUsd === "number" && Number.isFinite(carryUsd) && carryUsd > 0 ? carryUsd : undefined;
   return {
     creditUsd:
-      allowance === undefined && wallet === undefined
+      allowance === undefined && wallet === undefined && carry === undefined
         ? undefined
         : money(
             (allowance === undefined
               ? 0
               : Math.max(0, allowance - grantedCostOf(usage, allowance))) +
-              (wallet === undefined ? 0 : Math.max(0, wallet)),
+              (wallet === undefined ? 0 : Math.max(0, wallet)) +
+              (carry ?? 0),
           ),
     tokens:
       typeof limits.maxTokens === "number" ? Math.max(0, limits.maxTokens - usage.tokens) : undefined,
@@ -358,6 +390,8 @@ export function quotaWindows(user: User, now = new Date()): PublicUserQuotaWindo
       costUsd: record.costUsd,
     };
     const reasons = reasonsFor(window, usage);
+    // A carried balance lifts every plan window until it is spent.
+    const carryActive = typeof user.carryUsd === "number" && user.carryUsd > 0;
     return {
       ...window,
       startedAt,
@@ -366,7 +400,7 @@ export function quotaWindows(user: User, now = new Date()): PublicUserQuotaWindo
         : {}),
       usage,
       remaining: remainingFor(window, usage),
-      blocked: reasons.length > 0,
+      blocked: !carryActive && reasons.length > 0,
     };
   });
 }
@@ -406,24 +440,31 @@ function activeUsage(user: User, now: Date): UserUsage {
 
 export function quotaState(user: User, now = new Date()): QuotaState {
   const usage = activeUsage(user, now);
+  const carry = typeof user.carryUsd === "number" && user.carryUsd > 0 ? user.carryUsd : undefined;
   const reasons = user.status === "suspended" ? ["suspended" as QuotaReason] : [];
-  reasons.push(...reasonsFor(user.quota, usage, user.walletUsd));
+  reasons.push(...reasonsFor(user.quota, usage, user.walletUsd, carry));
   const windows = quotaWindows(user, now);
-  for (const window of windows) {
-    if (!window.blocked) continue;
-    for (const reason of reasonsFor(window, window.usage)) {
-      if (!reasons.includes(reason)) reasons.push(reason);
+  // While a carried balance is being spent the plan windows are lifted, so the
+  // dashboard must not report them as blocking either.
+  if (!carry) {
+    for (const window of windows) {
+      if (!window.blocked) continue;
+      for (const reason of reasonsFor(window, window.usage)) {
+        if (!reasons.includes(reason)) reasons.push(reason);
+      }
     }
   }
   // The binding constraint is the smallest remaining value across the usage
   // quota and every subscription window.
-  const remaining = remainingFor(user.quota, usage, user.walletUsd);
-  for (const window of windows) {
-    for (const key of ["creditUsd", "tokens", "requests"] as const) {
-      const value = window.remaining[key];
-      if (value === undefined) continue;
-      const current = remaining[key];
-      remaining[key] = current === undefined ? value : Math.min(current, value);
+  const remaining = remainingFor(user.quota, usage, user.walletUsd, carry);
+  if (!carry) {
+    for (const window of windows) {
+      for (const key of ["creditUsd", "tokens", "requests"] as const) {
+        const value = window.remaining[key];
+        if (value === undefined) continue;
+        const current = remaining[key];
+        remaining[key] = current === undefined ? value : Math.min(current, value);
+      }
     }
   }
   return {
@@ -432,7 +473,7 @@ export function quotaState(user: User, now = new Date()): QuotaState {
     mode: user.plan?.mode ?? "usage",
     reasons: [...new Set(reasons)],
     remaining,
-    blockedWindows: windows.filter((window) => window.blocked).map((window) => window.id),
+    blockedWindows: carry ? [] : windows.filter((window) => window.blocked).map((window) => window.id),
     windows,
   };
 }
@@ -469,6 +510,9 @@ export function publicUser(user: User): PublicUser {
     },
     ...(typeof user.walletUsd === "number" && Number.isFinite(user.walletUsd)
       ? { walletUsd: money(user.walletUsd) }
+      : {}),
+    ...(typeof user.carryUsd === "number" && user.carryUsd > 0
+      ? { carryUsd: money(user.carryUsd) }
       : {}),
     ...(user.plan ? { plan: structuredClonePlan(user.plan) } : {}),
     ...(user.allowedModels?.length ? { allowedModels: [...user.allowedModels] } : {}),
