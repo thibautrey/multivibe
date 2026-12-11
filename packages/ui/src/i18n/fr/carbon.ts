@@ -85,6 +85,25 @@ const catalog: Record<string, string> = {
     "Comptabilité carbone : pays du réseau et estimation d'énergie quotidienne",
   "{country} · {energy} kWh/day": "{country} · {energy} kWh/jour",
 
+  // Provider comparison (weekly recap)
+  "Provider comparison": "Comparaison de fournisseurs",
+  "Optional. Describe the provider each model could have run on instead; the weekly recap then shows what your members' tokens would have emitted there.":
+    "Facultatif. Décrivez le fournisseur sur lequel chaque modèle aurait pu tourner ; le récapitulatif hebdomadaire indique alors ce que les jetons de vos membres y auraient émis.",
+  "Save comparison": "Enregistrer la comparaison",
+  "Comparison saved. It applies to the next weekly recap.":
+    "Comparaison enregistrée. Elle s'appliquera au prochain récapitulatif hebdomadaire.",
+  "The comparison could not be saved.": "La comparaison n'a pas pu être enregistrée.",
+  "Reference provider": "Fournisseur de référence",
+  "OpenAI GPT-5.5 (US grid)": "OpenAI GPT-5.5 (réseau américain)",
+  "Its grid": "Son réseau",
+  "Add reference provider": "Ajouter un fournisseur de référence",
+  "Model equivalents": "Équivalents de modèles",
+  "Each served model points at a reference provider; tokens of unmapped models are not compared.":
+    "Chaque modèle servi pointe vers un fournisseur de référence ; les jetons des modèles non associés ne sont pas comparés.",
+  "Choose a model": "Choisir un modèle",
+  "Choose a provider": "Choisir un fournisseur",
+  "Map model": "Associer le modèle",
+
   // Country names
   "Austria": "Autriche",
   "Bosnia and Herzegovina": "Bosnie-Herzégovine",

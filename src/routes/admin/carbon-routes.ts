@@ -1,5 +1,6 @@
 import express from "express";
 import { CARBON_COUNTRIES } from "../../carbon/countries.js";
+import { parseCarbonComparisons } from "../../carbon/comparison.js";
 import { CARBON_METHODOLOGY } from "../../carbon/emission-factors.js";
 import type { CarbonService } from "../../carbon/service.js";
 import { shiftDateKey, utcDateKey } from "../../carbon/service.js";
@@ -12,7 +13,7 @@ const MAX_DAYS = 120;
 type CarbonRoutesOptions = {
   service: CarbonService;
   store: AccountStore;
-  traceManager: Pick<TraceManager, "readStatsHistoryRange">;
+  traceManager: Pick<TraceManager, "readStatsHistoryRange"> & Partial<Pick<TraceManager, "getTraceStats">>;
 };
 
 function parseDayCount(value: unknown, fallback: number): number {
@@ -131,6 +132,42 @@ export function carbonRoutes(options: CarbonRoutesOptions) {
   router.get("/status", (_req, res) => {
     res.setHeader("cache-control", "no-store");
     res.json({ ok: true, methodology: CARBON_METHODOLOGY, status: service.status() });
+  });
+
+  router.get("/comparisons", async (_req, res) => {
+    const settings = await store.getSettings();
+    let availableModels: string[] = [];
+    if (traceManager.getTraceStats) {
+      try {
+        const report = (await traceManager.getTraceStats(Date.now() - 30 * DAY_MS, Date.now())) as {
+          stats?: { models?: Array<{ model?: unknown }> };
+        };
+        const models = report.stats?.models ?? [];
+        availableModels = [
+          ...new Set(models.map((entry) => (typeof entry.model === "string" ? entry.model : "")).filter(Boolean)),
+        ].slice(0, 200);
+      } catch {
+        availableModels = [];
+      }
+    }
+    res.setHeader("cache-control", "no-store");
+    res.json({
+      ok: true,
+      comparisons: settings.carbonComparisons ?? { profiles: [], models: {} },
+      availableModels,
+      countries: CARBON_COUNTRIES,
+    });
+  });
+
+  router.put("/comparisons", async (req, res) => {
+    const parsed = parseCarbonComparisons(req.body ?? {});
+    if (!parsed.ok) return res.status(400).json({ error: parsed.error });
+    const settings = await store.patchSettings({ carbonComparisons: parsed.value });
+    await store.flushIfDirty();
+    return res.json({
+      ok: true,
+      comparisons: settings.carbonComparisons ?? { profiles: [], models: {} },
+    });
   });
 
   return router;

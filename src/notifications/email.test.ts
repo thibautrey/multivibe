@@ -62,7 +62,7 @@ function makeUser(
 }
 
 function storeWith(users: User[]): {
-  store: Pick<AccountStore, "findUser">;
+  store: Pick<AccountStore, "findUser" | "patchUser">;
   lookups: string[];
 } {
   const lookups: string[] = [];
@@ -72,6 +72,14 @@ function storeWith(users: User[]): {
       async findUser(id: string) {
         lookups.push(id);
         return users.find((user) => user.id === id);
+      },
+      // Master-unsubscribe tokens are minted through the same store, so a test
+      // double has to accept the write the service performs before a send.
+      async patchUser(id: string, patch: Partial<User>) {
+        const index = users.findIndex((user) => user.id === id);
+        if (index === -1) return null;
+        users[index] = { ...users[index], ...patch };
+        return users[index];
       },
     },
   };
@@ -830,4 +838,46 @@ test("an invalid recipient is recorded as a skip, not a send", async () => {
   assert.equal(entries[0].status, "skipped");
   assert.equal(entries[0].reason, "missing_email");
   await fs.rm(directory, { recursive: true, force: true });
+});
+
+test("the weekly digest shows the carbon footprint and the provider comparison", () => {
+  const base = {
+    periodLabel: "Nov 22 – Nov 29",
+    requests: 20,
+    successRate: 100,
+    activeDays: 3,
+    tokensInput: 800_000,
+    tokensOutput: 200_000,
+    tokensTotal: 1_000_000,
+    costUsd: 1,
+    avgLatencyMs: 800,
+  };
+  const carbon = {
+    co2Grams: 942,
+    tokens: 3_000_000,
+    coverageRatio: 0.5,
+    comparison: { label: "OpenAI GPT-5.5 (US grid)", co2Grams: 1884, extraProfiles: 1 },
+  };
+  const english = renderNotification(
+    { type: "weekly_digest", data: { ...base, carbon } },
+    { recipientName: "Sam", appUrl: "https://dash.example.test" },
+  );
+  for (const value of ["Carbon footprint", "942 g CO₂e", "50% of your tokens ran on a hosted runtime", "Same tokens on OpenAI GPT-5.5 (US grid)", "1.88 kg CO₂e", "+100%", "+1 other provider"]) {
+    assert.ok(english.html.includes(value), `HTML should include ${value}`);
+    assert.ok(english.text.includes(value), `text should include ${value}`);
+  }
+
+  const french = renderNotification(
+    { type: "weekly_digest", data: { ...base, carbon } },
+    { recipientName: "Sam", appUrl: "https://dash.example.test", locale: "fr" },
+  );
+  for (const value of ["Empreinte carbone", "50 % de vos jetons ont tourné sur un runtime hébergé", "Les mêmes jetons chez OpenAI GPT-5.5 (US grid)", "+1 autre fournisseur"]) {
+    assert.ok(french.text.includes(value), `FR text should include ${value}`);
+  }
+
+  const without = renderNotification(
+    { type: "weekly_digest", data: base },
+    { recipientName: "Sam", appUrl: "https://dash.example.test" },
+  );
+  assert.equal(without.text.includes("Carbon footprint"), false);
 });
