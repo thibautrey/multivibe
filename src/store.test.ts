@@ -36,6 +36,58 @@ test("a mutation arriving during a flush is included before the flush resolves",
   await fs.rm(directory, { recursive: true, force: true });
 });
 
+test("a frozen handover flushes once, then never rewrites the shared document", async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "multivibe-store-"));
+  const filePath = path.join(directory, "accounts.json");
+  const store = new AccountStore(filePath);
+  await store.init();
+
+  store.markAccountModified("before-handover", {
+    id: "before-handover",
+    accessToken: "token-before",
+    enabled: true,
+  });
+  assert.deepEqual(await store.freezeForHandover(), {
+    frozen: true,
+    unsavedMutations: false,
+  });
+  const drained = JSON.parse(await fs.readFile(filePath, "utf8"));
+  assert.deepEqual(
+    drained.accounts.map((account: { id: string }) => account.id),
+    ["before-handover"],
+  );
+
+  // The instance that took over the traffic owns the file from now on. A
+  // request finishing in the drain still mutates this process's memory, and
+  // that mutation must never be written over the new owner's document.
+  await fs.writeFile(
+    filePath,
+    JSON.stringify({
+      accounts: [{ id: "new-owner" }],
+      users: [],
+      settings: {},
+    }),
+    { mode: 0o600 },
+  );
+  store.markAccountModified("during-drain", {
+    id: "during-drain",
+    accessToken: "token-drain",
+    enabled: true,
+  });
+  await store.flushIfDirty();
+
+  const after = JSON.parse(await fs.readFile(filePath, "utf8"));
+  assert.deepEqual(
+    after.accounts.map((account: { id: string }) => account.id),
+    ["new-owner"],
+  );
+  const status = store.getPersistenceStatus();
+  assert.equal(status.handoverFrozen, true);
+  assert.equal(status.dirty, true);
+
+  await fs.rm(directory, { recursive: true, force: true });
+});
+
 test("a patch that keeps the email refreshes the email lookup", async (t) => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "multivibe-store-"));
   t.after(() => fs.rm(directory, { recursive: true, force: true }));
