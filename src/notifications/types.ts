@@ -174,6 +174,32 @@ export type NotificationPayloads = {
     planPriceUsd: number;
     /** `costUsd` minus `planPriceUsd`, in USD. */
     savingsUsd: number;
+    /**
+     * Present when deferring part of the member's peak usage unlocks a cheaper
+     * plan. The figures are a projection on the operator's off-peak rate card,
+     * not a measured rate.
+     */
+    offPeak?: {
+      /** Share of the on-peak usage the projection moves, in percent. */
+      sharePercent: number;
+      /** Human label of the operator's off-peak windows and timezone. */
+      windowLabel: string;
+      /** Four-week spend projected once that share runs off-peak, in USD. */
+      projectedCostUsd: number;
+      planName: string;
+      planPriceUsd: number;
+      savingsUsd: number;
+    };
+    /**
+     * Present when carrying the same usage entirely during peak hours needs a
+     * larger plan than the recommendation.
+     */
+    allOnPeak?: {
+      /** Four-week spend repriced as if every request ran on-peak, in USD. */
+      costUsd: number;
+      planName: string;
+      planPriceUsd: number;
+    };
   };
   /**
    * Annual usage recap, sent on December 24 to members who used the API during

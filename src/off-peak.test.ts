@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   isOffPeakAt,
+  isOffPeakIn,
   isValidTimeZone,
+  offPeakScheduleLabel,
   normalizeClock,
   normalizeOffPeakSchedule,
   setOffPeakSchedule,
@@ -116,4 +118,50 @@ test("a disabled or empty schedule never matches", () => {
   assert.equal(isOffPeakAt(at("2026-11-30T10:00:00Z")), false);
   setOffPeakSchedule(undefined);
   assert.equal(isOffPeakAt(at("2026-11-30T10:00:00Z")), false);
+});
+
+test("an explicit schedule is evaluated without reading the active one", () => {
+  const schedule = {
+    enabled: true as const,
+    timezone: "UTC",
+    days: { mon: [{ start: "22:00", end: "06:00" }] },
+  };
+  setOffPeakSchedule(undefined);
+  assert.equal(isOffPeakAt(at("2026-11-30T23:00:00Z")), false);
+  assert.equal(isOffPeakIn(schedule, at("2026-11-30T23:00:00Z")), true);
+  assert.equal(isOffPeakIn(schedule, at("2026-11-30T12:00:00Z")), false);
+  assert.equal(isOffPeakIn(schedule, new Date(at("2026-11-30T23:30:00Z"))), true);
+  assert.equal(isOffPeakIn(undefined, at("2026-11-30T23:00:00Z")), false);
+});
+
+test("the email label folds the days that share the same windows", () => {
+  const weekdays = (start: string, end: string) => [{ start, end }];
+  const schedule = {
+    enabled: true,
+    timezone: "Europe/Paris",
+    days: {
+      mon: weekdays("22:00", "06:00"),
+      tue: weekdays("22:00", "06:00"),
+      wed: weekdays("22:00", "06:00"),
+      thu: weekdays("22:00", "06:00"),
+      fri: weekdays("22:00", "06:00"),
+      sat: weekdays("08:00", "20:00"),
+      sun: weekdays("08:00", "20:00"),
+    },
+  };
+  assert.equal(
+    offPeakScheduleLabel(schedule),
+    "Mon–Fri 22:00–06:00; Sat, Sun 08:00–20:00 (Europe/Paris)",
+  );
+  assert.equal(
+    offPeakScheduleLabel({
+      enabled: true,
+      timezone: "UTC",
+      days: { mon: [{ start: "22:00", end: "06:00" }] },
+    }),
+    "Mon 22:00–06:00 (UTC)",
+  );
+  assert.equal(offPeakScheduleLabel({ enabled: false, timezone: "UTC", days: {} }), "");
+  assert.equal(offPeakScheduleLabel(undefined), "");
+  assert.ok(offPeakScheduleLabel(schedule, 20).length <= 20);
 });
