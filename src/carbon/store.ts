@@ -100,6 +100,19 @@ export class CarbonStore {
         PRIMARY KEY (account_id, date)
       );
       CREATE INDEX IF NOT EXISTS runtime_emissions_by_date ON runtime_emissions_daily (date);
+      CREATE TABLE IF NOT EXISTS account_tokens_daily (
+        account_id TEXT NOT NULL,
+        date TEXT NOT NULL,
+        tokens_total INTEGER NOT NULL,
+        tokens_generated INTEGER NOT NULL,
+        captured_at INTEGER NOT NULL,
+        PRIMARY KEY (account_id, date)
+      );
+      CREATE INDEX IF NOT EXISTS account_tokens_by_date ON account_tokens_daily (date);
+      CREATE TABLE IF NOT EXISTS carbon_scanned_days (
+        date TEXT PRIMARY KEY,
+        captured_at INTEGER NOT NULL
+      );
     `);
     this.migrateRuntimeEmissions();
     try {
@@ -131,6 +144,72 @@ export class CarbonStore {
         "ALTER TABLE runtime_emissions_daily ADD COLUMN tokens_generated INTEGER NOT NULL DEFAULT 0",
       );
     }
+  }
+
+  /** Days whose traces were fully aggregated, so no scan is needed again. */
+  scannedDates(filter: { from: string; to: string }): Set<string> {
+    const rows = this.database
+      .prepare("SELECT date FROM carbon_scanned_days WHERE date >= ? AND date <= ?")
+      .all(filter.from, filter.to) as Array<{ date: string }>;
+    return new Set(rows.map((row) => row.date));
+  }
+
+  listAccountTokens(filter: { from: string; to: string }): Array<{
+    accountId: string;
+    date: string;
+    total: number;
+    generated: number;
+  }> {
+    const rows = this.database
+      .prepare(
+        `SELECT account_id, date, tokens_total, tokens_generated
+           FROM account_tokens_daily WHERE date >= ? AND date <= ?`,
+      )
+      .all(filter.from, filter.to) as Array<{
+      account_id: string;
+      date: string;
+      tokens_total: number;
+      tokens_generated: number;
+    }>;
+    return rows.map((row) => ({
+      accountId: row.account_id,
+      date: row.date,
+      total: Number(row.tokens_total) || 0,
+      generated: Number(row.tokens_generated) || 0,
+    }));
+  }
+
+  /** Store a closed day's per-runtime tokens and mark the day as scanned. */
+  saveDayTokens(input: {
+    date: string;
+    rows: Array<{ accountId: string; total: number; generated: number }>;
+    capturedAt: number;
+  }) {
+    const insert = this.database.prepare(
+      `INSERT INTO account_tokens_daily (account_id, date, tokens_total, tokens_generated, captured_at)
+       VALUES (?,?,?,?,?)
+       ON CONFLICT(account_id, date) DO UPDATE SET
+         tokens_total=excluded.tokens_total,
+         tokens_generated=excluded.tokens_generated,
+         captured_at=excluded.captured_at`,
+    );
+    const mark = this.database.prepare(
+      `INSERT INTO carbon_scanned_days (date, captured_at) VALUES (?,?)
+       ON CONFLICT(date) DO UPDATE SET captured_at=excluded.captured_at`,
+    );
+    this.database.transaction(() => {
+      this.database.prepare("DELETE FROM account_tokens_daily WHERE date = ?").run(input.date);
+      for (const row of input.rows) {
+        insert.run(
+          row.accountId,
+          input.date,
+          Math.max(0, Math.round(row.total)),
+          Math.max(0, Math.round(row.generated)),
+          input.capturedAt,
+        );
+      }
+      mark.run(input.date, input.capturedAt);
+    })();
   }
 
   close() {
