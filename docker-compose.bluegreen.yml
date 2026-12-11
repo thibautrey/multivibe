@@ -210,8 +210,13 @@ services:
       - "1455:1455"
       - "1457:1457"
     volumes:
-      - ./deploy/bluegreen/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
-      - ./deploy/bluegreen/nginx:/etc/nginx/multivibe:ro
+      # The live configuration is seeded into .deploy/nginx by the deploy
+      # script, not mounted from the checkout: a branch switch must not be able
+      # to pull the proxy configuration out from under it, and a reload must
+      # never land on a directory that was removed and recreated (a stale bind
+      # mount answers 116: Stale file handle).
+      - ./.deploy/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./.deploy/nginx:/etc/nginx/multivibe:ro
     networks:
       - multivibe
     restart: unless-stopped
