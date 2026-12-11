@@ -130,16 +130,98 @@ export type CarbonSummary = {
 export type CarbonComparisonProfile = {
   id: string;
   label: string;
-  country: string;
-  whPerThousandTokens: number;
+  /** Grid of a self-hosted reference; absent on a published provider estimate. */
+  country?: string;
+  whPerThousandTokens?: number;
+  /** Published estimate: gCO2e per 1,000 output tokens. */
+  gramsPerThousandTokens?: number;
+  gramsBasis?: "location" | "market";
+  benchmarkId?: string;
+  confidence?: string;
 };
+
+/** One known provider and the estimates shipped with the dashboard. */
+export type CarbonBenchmark = {
+  id: string;
+  label: string;
+  wh: { low: number; central: number; high: number };
+  gramsLocation: { low: number; central: number; high: number };
+  gramsMarket: number | null;
+  confidence: string;
+  modelPrefixes: string[];
+  note?: string;
+};
+
+export type CarbonBenchmarkScenario = "low" | "central" | "high";
 
 /** Reference providers the weekly recap compares against, and their mappings. */
 export type CarbonComparisons = {
   profiles: CarbonComparisonProfile[];
   /** Served model id → profile id. */
   models: Record<string, string>;
+  /** Known providers with published estimates, filled by the server. */
+  benchmarks?: CarbonBenchmark[];
 };
+
+/**
+ * A known provider as a ready-to-edit reference: the administrator picks a
+ * provider and a scenario instead of typing energy figures from a paper.
+ */
+export function profileFromBenchmark(
+  benchmark: CarbonBenchmark,
+  scenario: CarbonBenchmarkScenario,
+  basis: "location" | "market",
+  id: string,
+): CarbonComparisonProfile {
+  const market = basis === "market" ? benchmark.gramsMarket : null;
+  return {
+    id,
+    label: `${benchmark.label} · ${scenario}`,
+    gramsPerThousandTokens: market ?? benchmark.gramsLocation[scenario],
+    gramsBasis: market === null ? "location" : "market",
+    whPerThousandTokens: benchmark.wh[scenario],
+    benchmarkId: benchmark.id,
+    confidence: benchmark.confidence,
+  };
+}
+
+/** Which known provider a served model id belongs to, longest prefix first. */
+export function benchmarkIdForModel(model: string, benchmarks: ReadonlyArray<CarbonBenchmark>): string | null {
+  const id = model.trim().toLowerCase();
+  if (!id) return null;
+  let best: { id: string; length: number } | null = null;
+  for (const benchmark of benchmarks) {
+    for (const prefix of benchmark.modelPrefixes) {
+      if (!id.startsWith(prefix)) continue;
+      if (!best || prefix.length > best.length) best = { id: benchmark.id, length: prefix.length };
+    }
+  }
+  return best?.id ?? null;
+}
+
+/**
+ * Mappings an administrator would write by hand: every served model whose name
+ * names a provider that already has a reference profile.
+ */
+export function suggestModelMappings(
+  comparisons: CarbonComparisons,
+  models: ReadonlyArray<string>,
+): Record<string, string> {
+  const benchmarks = comparisons.benchmarks ?? [];
+  const byBenchmark = new Map<string, string>();
+  for (const profile of comparisons.profiles) {
+    if (profile.benchmarkId) byBenchmark.set(profile.benchmarkId, profile.id);
+  }
+  const suggested: Record<string, string> = {};
+  for (const model of models) {
+    if (comparisons.models[model]) continue;
+    const benchmarkId = benchmarkIdForModel(model, benchmarks);
+    if (!benchmarkId) continue;
+    const profileId = byBenchmark.get(benchmarkId);
+    if (profileId) suggested[model] = profileId;
+  }
+  return suggested;
+}
 
 export type CarbonCountryRow = {
   code: string;

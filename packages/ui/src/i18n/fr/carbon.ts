@@ -1,4 +1,18 @@
 const catalog: Record<string, string> = {
+  "Known provider": "Fournisseur connu",
+  "Add known provider": "Ajouter un fournisseur connu",
+  "Add custom reference": "Ajouter une référence personnalisée",
+  "Suggest model mappings": "Proposer les modèles équivalents",
+  "Scenario": "Scénario",
+  "Low estimate": "Estimation basse",
+  "Central estimate": "Estimation centrale",
+  "High estimate": "Estimation haute",
+  "Carbon basis": "Base carbone",
+  "Location-based": "Localisation",
+  "Market-based": "Marché",
+  "gCO₂e per 1k tokens": "gCO₂e pour 1k tokens",
+  "Known-provider figures are estimates: inference only, per 1,000 visible output tokens, and the scenarios are not confidence intervals.":
+    "Les chiffres des fournisseurs connus sont des estimations : inférence seule, pour 1 000 tokens de sortie visibles, et les scénarios ne sont pas des intervalles de confiance.",
   "Every local runtime is listed here. Set its grid and one energy value to price it; cloud providers stay out because their grid is not ours.":
     "Tous vos runtimes locaux sont listés ici. Indiquez leur réseau et une valeur d'énergie pour les chiffrer ; les fournisseurs cloud restent exclus, leur réseau n'étant pas le nôtre.",
   "No local runtime yet. Add an OpenAI-compatible runtime under Providers and its grid appears here.":

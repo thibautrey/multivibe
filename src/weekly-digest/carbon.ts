@@ -96,10 +96,16 @@ function comparisonForUser(input: {
     if (!profileId) continue;
     const profile = profiles.get(profileId);
     if (!profile) continue;
-    const intensity = input.intensityByCountry?.get(profile.country);
-    if (intensity === undefined || !Number.isFinite(intensity)) continue;
-    // tokens / 1000 k-tokens × Wh / 1000 = kWh, priced at the grid intensity.
-    const co2Grams = ((tokens * profile.whPerThousandTokens) / 1_000_000) * intensity;
+    let co2Grams: number;
+    if (profile.gramsPerThousandTokens !== undefined) {
+      // A published estimate: tokens / 1000 × gCO2e per 1,000 output tokens.
+      co2Grams = (tokens / 1000) * profile.gramsPerThousandTokens;
+    } else {
+      const intensity = profile.country ? input.intensityByCountry?.get(profile.country) : undefined;
+      if (intensity === undefined || !Number.isFinite(intensity)) continue;
+      // tokens / 1000 k-tokens × Wh / 1000 = kWh, priced at the grid intensity.
+      co2Grams = ((tokens * (profile.whPerThousandTokens ?? 0)) / 1_000_000) * intensity;
+    }
     const current = perProfile.get(profile.id) ?? { label: profile.label, co2Grams: 0 };
     current.co2Grams += co2Grams;
     perProfile.set(profile.id, current);
