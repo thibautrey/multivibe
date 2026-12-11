@@ -463,3 +463,51 @@ test("a rollup written before generated tokens existed is recomputed once", asyn
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("a day with no generation inside a range never stops the sweep", async () => {
+  const dir = tempDir();
+  const requested: string[] = [];
+  const snapshot = (country: string, date: string) => ({
+    ok: true as const,
+    snapshot: {
+      country,
+      date,
+      gramsPerKwh: 40,
+      mixMwh: { nuclear: 1 },
+      generationMwh: 1,
+      unclassifiedMwh: 0,
+      intervalMinutes: 60,
+      source: "energy-charts" as const,
+      methodology: "production-mix-lifecycle-factors-v1",
+      fetchedAt: NOW,
+    },
+  });
+  const client = {
+    intervalMs: 0,
+    async fetchDay(country: string, date: string) {
+      requested.push(country);
+      return snapshot(country, date);
+    },
+    async fetchRange(country: string, from: string, to: string) {
+      requested.push(country);
+      const days = new Map<string, ReturnType<typeof snapshot> | { ok: false; reason: string }>();
+      for (const date of dateKeyRange(from, to)) {
+        // Every grid reports the first day, then five days without generation.
+        const offset = dateKeyRange(from, to).indexOf(date);
+        days.set(date, offset > 0 && offset < 6 ? { ok: false, reason: "no generation reported for this day" } : snapshot(country, date));
+      }
+      return days;
+    },
+  } as unknown as CarbonFetchClient;
+  const service = serviceWith(dir, client);
+  try {
+    const days = dateKeyRange(shiftDateKey(TODAY_ISO(), -8), shiftDateKey(TODAY_ISO(), -1));
+    const report = await service.refresh({ dates: days });
+    assert.equal(report.failed, 0, "an empty day is not an upstream failure");
+    assert.equal(requested.length, CARBON_COUNTRIES.length, "every grid is asked, none is dropped");
+    assert.ok(service.store.listIntensity({ country: "xk" }).length > 0, "the last grid is stored too");
+  } finally {
+    service.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

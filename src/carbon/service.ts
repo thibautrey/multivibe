@@ -346,7 +346,9 @@ export class CarbonService {
         consecutiveFailures = 0;
         return;
       }
-      if (response.status === 404) {
+      // A grid with nothing to report that day is not a broken upstream: an
+      // answer without an HTTP status comes from parsing the payload.
+      if (response.status === 404 || response.status === undefined) {
         result.noData.push(code);
         return;
       }
