@@ -84,6 +84,7 @@ export type CarbonSummary = {
     co2Grams: number;
     energyKwh: number;
     tokens: number;
+    generatedTokens?: number;
     gramsPerMillionTokens: number | null;
     accounts: CarbonAccountDay[];
   }>;
