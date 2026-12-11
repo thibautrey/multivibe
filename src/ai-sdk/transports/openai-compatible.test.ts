@@ -173,3 +173,66 @@ test("compatible chat never sends the unsupported minimal effort to GPT models",
   }
   assert.deepEqual(sent, ["low", "minimal"]);
 });
+
+test("compatible chat sends completion bounds under the parameter the model certifies", async () => {
+  const cases = [
+    { provider: "openai", modelId: "gpt-6.2-astra", expected: "max_completion_tokens" },
+    { provider: "azure-foundry", modelId: "gpt-4.1", expected: "max_completion_tokens" },
+    { provider: "openrouter", modelId: "openai/gpt-6.2-astra", expected: "max_completion_tokens" },
+    { provider: "deepseek", modelId: "deepseek-chat", expected: "max_tokens" },
+    { provider: "groq", modelId: "llama-3.3-70b", expected: "max_tokens" },
+  ] as const;
+  for (const { provider, modelId, expected } of cases) {
+    let body: any;
+    const model = createOpenAICompatibleModel({
+      provider, modelId, baseURL: "https://fixture.invalid/v1", apiKey: "fixture",
+      fetch: async (_input, init) => {
+        body = JSON.parse(String(init?.body));
+        return Response.json({ choices: [{ message: { content: "ok" }, finish_reason: "stop" }] });
+      },
+    });
+    await model.doGenerate({ prompt: [{ role: "user", content: [{ type: "text", text: "Hi" }] }], maxOutputTokens: 32 });
+    assert.equal(body[expected], 32, `${provider}/${modelId} sends ${expected}`);
+    assert.equal(body[expected === "max_tokens" ? "max_completion_tokens" : "max_tokens"], undefined);
+  }
+});
+
+test("compatible chat retries once with max_completion_tokens when the upstream rejects max_tokens", async () => {
+  const bodies: any[] = [];
+  const model = createOpenAICompatibleModel({
+    provider: "fixture", modelId: "routed-openai-model", baseURL: "https://fixture.invalid/v1", apiKey: "fixture",
+    fetch: async (_input, init) => {
+      const body = JSON.parse(String(init?.body));
+      bodies.push(body);
+      if (body.max_tokens !== undefined) {
+        return Response.json({ error: {
+          message: "Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.",
+          type: "invalid_request_error", param: "max_tokens", code: "unsupported_parameter",
+        } }, { status: 400 });
+      }
+      return Response.json({ choices: [{ message: { content: "ok" }, finish_reason: "stop" }] });
+    },
+  });
+  const result = await model.doGenerate({ prompt: [{ role: "user", content: [{ type: "text", text: "Hi" }] }], maxOutputTokens: 16 });
+  assert.equal(bodies.length, 2);
+  assert.equal(bodies[0].max_tokens, 16);
+  assert.equal(bodies[1].max_tokens, undefined);
+  assert.equal(bodies[1].max_completion_tokens, 16);
+  assert.equal((result.content[0] as any).text, "ok");
+});
+
+test("compatible chat does not retry an unrelated provider rejection", async () => {
+  const bodies: any[] = [];
+  const model = createOpenAICompatibleModel({
+    provider: "fixture", modelId: "routed-openai-model", baseURL: "https://fixture.invalid/v1", apiKey: "fixture",
+    fetch: async (_input, init) => {
+      bodies.push(JSON.parse(String(init?.body)));
+      return Response.json({ error: { message: "Invalid request: unknown field 'n'" } }, { status: 400 });
+    },
+  });
+  await assert.rejects(
+    () => model.doGenerate({ prompt: [{ role: "user", content: [{ type: "text", text: "Hi" }] }], maxOutputTokens: 16 }),
+    /unknown field 'n'/,
+  );
+  assert.equal(bodies.length, 1);
+});

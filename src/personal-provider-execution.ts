@@ -64,7 +64,7 @@ export async function executePersonalProviderChat(input:PersonalProviderExecutio
       }
       const mode=account.provider==='opencode'?openCodeUpstreamMode(account,body.model):account.provider==='github-copilot'?account.copilotModelEndpoints?.[body.model]??account.upstreamMode:account.upstreamMode;
       if(mode!=='responses'&&mode!=='chat/completions')throw Error('unsupported');
-      const responses=mode==='responses',payload=responses?chatCompletionsToResponsesPayload({...body,stream:Boolean(body.stream)}):{...body,max_tokens:tokens};
+      const responses=mode==='responses',payload=responses?chatCompletionsToResponsesPayload({...body,stream:Boolean(body.stream)}):(()=>{const out:Record<string,unknown>={...body};delete out.max_tokens;delete out.max_completion_tokens;out[account.provider==='openai'?'max_completion_tokens':'max_tokens']=tokens;return out;})();
       const endpoint=account.provider==='opencode'?openCodeInferenceUrl(account,body.model):account.provider==='openai'?'https://chatgpt.com/backend-api/codex/responses':`${input.endpoint}/${responses?'responses':'chat/completions'}`;
       const headers:Record<string,string>=account.provider==='github-copilot'?buildCopilotHeaders(account.accessToken,payload,body.stream?'text/event-stream':'application/json'):
         {'content-type':'application/json',accept:body.stream?'text/event-stream':'application/json',authorization:`Bearer ${account.provider==='opencode'?openCodeInferenceToken(runtimeAccount):account.accessToken}`,
