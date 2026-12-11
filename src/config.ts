@@ -48,6 +48,15 @@ export const TRACE_FILE_PATH =
   process.env.TRACE_FILE_PATH ?? "/data/requests-trace.jsonl";
 export const TRACE_STATS_HISTORY_PATH =
   process.env.TRACE_STATS_HISTORY_PATH ?? "/data/requests-stats-history.jsonl";
+/**
+ * Daily carbon-intensity snapshots per European grid and the per-runtime daily
+ * emission rollups. Kept next to the account store.
+ */
+export const CARBON_DB_PATH =
+  process.env.CARBON_DB_PATH ?? path.resolve(path.dirname(STORE_PATH), "carbon.sqlite");
+/** Complete days fetched once at startup when the snapshot is still missing. */
+export const CARBON_BACKFILL_DAYS =
+  Math.max(1, Math.min(Number(process.env.CARBON_BACKFILL_DAYS) || 2, 60));
 /** Persisted runtime models.dev metadata snapshot (best effort, no secrets). */
 export const SDK_MODELS_DEV_CACHE_PATH =
   process.env.SDK_MODELS_DEV_CACHE_PATH ??

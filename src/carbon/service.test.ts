@@ -1,0 +1,222 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { createCarbonFetchClient, type CarbonFetchClient } from "./energy-charts.js";
+import { CarbonService, parseCarbonSettings, shiftDateKey, utcDateKey } from "./service.js";
+import type { Account } from "../types.js";
+
+const DAY_MS = 86_400_000;
+const NOW = Date.parse("2026-12-11T09:00:00.000Z");
+const YESTERDAY = shiftDateKey(utcDateKey(NOW), -1);
+
+function serviceWith(dir: string, client?: CarbonFetchClient, now = () => NOW) {
+  return new CarbonService({
+    dbPath: path.join(dir, "carbon.sqlite"),
+    client,
+    now,
+    autoRefresh: false,
+    backfillDays: 2,
+  }).initialize();
+}
+
+function tempDir() {
+  return fs.mkdtempSync(path.join(os.tmpdir(), "multivibe-carbon-svc-"));
+}
+
+const runtime: Account = {
+  id: "gpu-1",
+  provider: "openai-compatible",
+  accessToken: "local",
+  enabled: true,
+  location: "personal-cluster",
+  carbon: { country: "fr", energyKwhPerDay: 9 },
+};
+
+function snapshotResponse(gramsPerKwh: number) {
+  return Response.json({
+    interval_minutes: 60,
+    data: [
+      {
+        values: {
+          // 15 % nuclear (12 g), 85 % coal (820 g) — then scaled to the wanted value.
+          nuclear: 1000,
+          fossil_hard_coal: gramsPerKwh > 0 ? 1 : 0,
+        },
+      },
+    ],
+  });
+}
+
+test("carbon settings accept a European code and a daily energy estimate", () => {
+  assert.deepEqual(parseCarbonSettings({ country: "FR", energyKwhPerDay: "12.3456" }), {
+    ok: true,
+    value: { country: "fr", energyKwhPerDay: 12.346 },
+  });
+  assert.deepEqual(parseCarbonSettings(undefined), { ok: true, value: undefined });
+  assert.deepEqual(parseCarbonSettings({}), { ok: true, value: undefined });
+  assert.equal(parseCarbonSettings({ country: "us" }).ok, false);
+  assert.equal(parseCarbonSettings({ energyKwhPerDay: -1 }).ok, false);
+  assert.equal(parseCarbonSettings({ energyKwhPerDay: "abc" }).ok, false);
+});
+
+test("the daily sweep stores every grid of a complete day and skips saved rows", async () => {
+  const dir = tempDir();
+  let calls = 0;
+  const client = createCarbonFetchClient({
+    minRequestIntervalMs: 0,
+    fetchImpl: (async () => {
+      calls += 1;
+      return snapshotResponse(0);
+    }) as typeof fetch,
+  });
+  const service = serviceWith(dir, client);
+  try {
+    const report = await service.refresh({ dates: [YESTERDAY] });
+    assert.equal(report.stored, 37);
+    assert.equal(calls, 37);
+    assert.equal(service.store.status().days, 1);
+    // The startup sweep only fills the days that are missing: the day before
+    // yesterday is still absent, yesterday is complete.
+    const second = await service.ensureDailySnapshots();
+    assert.equal(second?.stored, 37);
+    assert.deepEqual(second?.dates.map((entry) => entry.date), [shiftDateKey(YESTERDAY, -1)]);
+    assert.equal(calls, 74);
+    assert.equal(await service.ensureDailySnapshots(), null);
+  } finally {
+    service.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a failing grid does not abort the sweep", async () => {
+  const dir = tempDir();
+  let calls = 0;
+  const client = createCarbonFetchClient({
+    minRequestIntervalMs: 0,
+    fetchImpl: (async (input: string | URL | Request) => {
+      calls += 1;
+      const url = new URL(String(input));
+      return url.searchParams.get("country") === "ua"
+        ? new Response("", { status: 404 })
+        : snapshotResponse(0);
+    }) as typeof fetch,
+  });
+  const service = serviceWith(dir, client);
+  try {
+    const report = await service.refresh({ dates: [YESTERDAY] });
+    assert.equal(calls, 37);
+    assert.equal(report.dates[0].noData.includes("ua"), true);
+    assert.equal(report.stored, 36);
+  } finally {
+    service.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("today's estimate uses the latest saved day and says so", async () => {
+  const dir = tempDir();
+  const service = serviceWith(dir);
+  try {
+    service.store.upsertIntensity({
+      country: "fr",
+      date: YESTERDAY,
+      gramsPerKwh: 50,
+      mixMwh: { nuclear: 1 },
+      generationMwh: 1,
+      unclassifiedMwh: 0,
+      intervalMinutes: 60,
+      source: "energy-charts",
+      methodology: "production-mix-lifecycle-factors-v1",
+      fetchedAt: NOW,
+    });
+    const today = utcDateKey(NOW);
+    const tokens = new Map([["gpu-1", new Map([[today, 2_000_000]])]]);
+    const summary = await service.summarize({ accounts: [runtime], days: [today], tokens });
+    const day = summary.days[0];
+    assert.equal(day.accounts[0].intensityDate, YESTERDAY);
+    assert.equal(day.accounts[0].intensityEstimated, true);
+    assert.equal(day.co2Grams, 9 * 50);
+    assert.equal(day.gramsPerMillionTokens, (9 * 50) / 2_000_000 * 1_000_000);
+  } finally {
+    service.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a closed day is rolled up once and keeps its saved intensity afterwards", async () => {
+  const dir = tempDir();
+  const service = serviceWith(dir, undefined, () => NOW);
+  try {
+    service.store.upsertIntensity({
+      country: "fr",
+      date: YESTERDAY,
+      gramsPerKwh: 40,
+      mixMwh: { nuclear: 1 },
+      generationMwh: 1,
+      unclassifiedMwh: 0,
+      intervalMinutes: 60,
+      source: "energy-charts",
+      methodology: "production-mix-lifecycle-factors-v1",
+      fetchedAt: NOW,
+    });
+    const tokens = new Map([["gpu-1", new Map([[YESTERDAY, 1_000_000]])]]);
+    const first = await service.summarize({ accounts: [runtime], days: [YESTERDAY], tokens });
+    assert.equal(first.days[0].accounts[0].source, "snapshot");
+    const saved = service.store.listRuntimeEmissions({ from: YESTERDAY, to: YESTERDAY });
+    assert.equal(saved.length, 1);
+    // A later settings change must not rewrite the closed day.
+    const account: Account = { ...runtime, carbon: { country: "de", energyKwhPerDay: 100 } };
+    const again = await service.summarize({ accounts: [account], days: [YESTERDAY], tokens });
+    assert.equal(again.days[0].accounts[0].source, "rollup");
+    assert.equal(again.days[0].accounts[0].country, "fr");
+    assert.equal(again.days[0].co2Grams, 9 * 40);
+  } finally {
+    service.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("cloud and unconfigured runtimes are reported, never estimated", async () => {
+  const dir = tempDir();
+  const service = serviceWith(dir);
+  try {
+    const cloud: Account = { id: "openai", provider: "openai", accessToken: "x", enabled: true, location: "cloud" };
+    const noEnergy: Account = { ...runtime, id: "gpu-2", carbon: { country: "fr" } };
+    const noCountry: Account = { ...runtime, id: "gpu-3", carbon: { energyKwhPerDay: 4 } };
+    const summary = await service.summarize({
+      accounts: [cloud, noEnergy, noCountry],
+      days: [YESTERDAY],
+      tokens: new Map(),
+    });
+    assert.equal(summary.runtimes.length, 0);
+    assert.deepEqual(
+      summary.unconfigured.map((entry) => entry.reason).sort(),
+      ["cloud-provider", "missing-country", "missing-energy"],
+    );
+    assert.equal(summary.totals.co2Grams, 0);
+  } finally {
+    service.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a missing intensity leaves the day unpriced instead of zero", async () => {
+  const dir = tempDir();
+  const service = serviceWith(dir);
+  try {
+    const summary = await service.summarize({ accounts: [runtime], days: [YESTERDAY], tokens: new Map() });
+    assert.equal(summary.days[0].accounts[0].co2Grams, null);
+    assert.deepEqual(summary.snapshots.missingIntensity, [{ accountId: "gpu-1", date: YESTERDAY }]);
+  } finally {
+    service.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("date helpers walk UTC days", () => {
+  assert.equal(shiftDateKey("2026-03-01", -1), "2026-02-28");
+  assert.equal(shiftDateKey("2026-12-31", 1), "2027-01-01");
+  assert.equal(utcDateKey(NOW + DAY_MS), "2026-12-12");
+});

@@ -7,11 +7,96 @@ import { aggregateProjectUsage } from "../../src/project-usage";
 import { aggregateSessionUsage, sessionTurnsFor } from "../../src/session-usage";
 import { createDemoFixtures } from "./fixtures";
 import { getCatalogModelPricing } from "../../src/model-pricing";
+import { carbonCountryName } from "../../packages/ui/src/domain/carbon";
 
 export const DEMO_READ_ONLY = "Demo instance is read-only. Provider connections, configuration changes, exports, and inference are unavailable.";
 
+
+/** Grid intensities of the demo carbon tab, in gCO₂e/kWh. */
+const DEMO_GRID_INTENSITY: Record<string, number> = {
+  fr: 56, se: 24, no: 30, at: 92, be: 138, dk: 141, es: 158, pt: 172, it: 224, nl: 246, de: 331, pl: 662,
+};
+
+/** Plausible production mixes (MWh) so the demo shows the sources behind each intensity. */
+const DEMO_GRID_MIX: Record<string, Record<string, number>> = {
+  fr: { nuclear: 41_000, hydro_water_reservoir: 6_200, wind_onshore: 3_100, solar: 900, fossil_gas: 700 },
+  se: { nuclear: 6_800, hydro_water_reservoir: 9_400, wind_onshore: 4_100, biomass: 900 },
+  no: { hydro_water_reservoir: 14_500, wind_onshore: 1_200, fossil_gas: 200 },
+  at: { hydro_water_reservoir: 6_900, wind_onshore: 2_400, solar: 600, fossil_gas: 900 },
+  be: { nuclear: 4_600, wind_onshore: 1_900, solar: 700, fossil_gas: 1_600 },
+  dk: { wind_onshore: 3_400, wind_offshore: 1_800, biomass: 1_100, fossil_gas: 500 },
+  es: { wind_onshore: 8_100, solar: 4_600, nuclear: 4_100, hydro_water_reservoir: 2_600, fossil_gas: 1_900 },
+  pt: { wind_onshore: 2_700, hydro_water_reservoir: 1_800, solar: 900, fossil_gas: 1_100 },
+  it: { solar: 3_100, fossil_gas: 8_600, hydro_water_reservoir: 2_400, wind_onshore: 1_700 },
+  nl: { wind_offshore: 2_200, fossil_gas: 5_400, solar: 1_100, biomass: 700 },
+  de: { wind_onshore: 14_000, solar: 3_200, biomass: 2_900, fossil_hard_coal: 6_100, fossil_gas: 3_800 },
+  pl: { fossil_hard_coal: 14_200, wind_onshore: 2_600, solar: 900, fossil_gas: 1_400 },
+};
+
+function demoCarbon(now: number, demoAccounts: Array<{ id: string; provider?: string; email?: string }>) {
+  const dayKey = (offset: number) => new Date(now - offset * 86_400_000).toISOString().slice(0, 10);
+  const latest = dayKey(1);
+  const countries = Object.entries(DEMO_GRID_INTENSITY)
+    .map(([code, gramsPerKwh]) => ({
+      code,
+      name: carbonCountryName(code),
+      date: latest,
+      gramsPerKwh,
+      generationMwh: Object.values(DEMO_GRID_MIX[code] ?? {}).reduce((sum, mwh) => sum + mwh, 0),
+      mixMwh: DEMO_GRID_MIX[code] ?? {},
+    }))
+    .sort((left, right) => left.gramsPerKwh - right.gramsPerKwh);
+  const runtimes = [
+    { accountId: "demo-gpu-lab", provider: "openai-compatible", email: "rig@example.com", country: "fr", countryName: "France", energyKwhPerDay: 9 },
+    { accountId: "demo-gpu-office", provider: "openai-compatible", email: "office@example.com", country: "de", countryName: "Germany", energyKwhPerDay: 3.5 },
+  ];
+  const days = [6, 5, 4, 3, 2, 1, 0].map((offset) => {
+    const date = dayKey(offset);
+    const accounts = runtimes.map((runtime, index) => {
+      const gramsPerKwh = DEMO_GRID_INTENSITY[runtime.country];
+      const tokens = Math.round(1_800_000 - offset * 120_000 + index * 240_000);
+      const co2Grams = runtime.energyKwhPerDay * gramsPerKwh;
+      return {
+        accountId: runtime.accountId,
+        country: runtime.country,
+        countryName: runtime.countryName,
+        energyKwh: runtime.energyKwhPerDay,
+        gramsPerKwh,
+        intensityDate: latest,
+        intensityEstimated: offset === 0,
+        co2Grams,
+        tokens,
+        gramsPerMillionTokens: (co2Grams / tokens) * 1_000_000,
+        source: offset === 0 ? "snapshot" : "rollup",
+      };
+    });
+    const co2Grams = accounts.reduce((sum, entry) => sum + entry.co2Grams, 0);
+    const tokens = accounts.reduce((sum, entry) => sum + (entry.tokens ?? 0), 0);
+    return { date, co2Grams, energyKwh: 12.5, tokens, gramsPerMillionTokens: (co2Grams / tokens) * 1_000_000, accounts };
+  });
+  const co2Grams = days.reduce((sum, day) => sum + day.co2Grams, 0);
+  const tokens = days.reduce((sum, day) => sum + day.tokens, 0);
+  return {
+    summary: {
+      ok: true,
+      methodology: "production-mix-lifecycle-factors-v1",
+      from: days[0].date,
+      to: days[days.length - 1].date,
+      days,
+      totals: { co2Grams, energyKwh: 12.5 * days.length, tokens, allTokens: tokens * 3, gramsPerMillionTokens: (co2Grams / tokens) * 1_000_000 },
+      runtimes,
+      unconfigured: demoAccounts.map((account) => ({ accountId: account.id, provider: account.provider, email: account.email, reason: "cloud-provider" })),
+      snapshots: { latestDate: latest, missingIntensity: [] },
+      status: { countries: countries.length, days: 30, latestDate: latest, refreshing: false },
+    },
+    countries: { ok: true, methodology: "production-mix-lifecycle-factors-v1", countries },
+    status: { ok: true, status: { countries: countries.length, days: 30, latestDate: latest, refreshing: false } },
+  };
+}
+
 export function createDemoApi(now = Date.now(), workspace: "personal" | "owner" | "admin" | "member" | "billing" = "personal", hostApplication = false) {
   const fixtures = createDemoFixtures(now);
+  const carbon = demoCarbon(now, fixtures.accounts);
   const json = (body: unknown, status = 200) => ({ status, body });
   // Paid marketplace purchase made by the demo member, with the Stripe-hosted
   // document the broker resolves when the payment settles.
@@ -29,6 +114,10 @@ export function createDemoApi(now = Date.now(), workspace: "personal" | "owner" 
     const path = url.pathname;
     // These POSTs normally run automatically. In the demo they only return fixtures.
     if (method === "POST" && path === "/admin/usage/refresh-stale") return json({ accounts: fixtures.accounts });
+    // The carbon sweep is harmless to simulate: the demo never calls the network.
+    if (method === "POST" && path === "/admin/carbon/refresh") {
+      return json({ ok: true, started: false, refreshing: false, methodology: "production-mix-lifecycle-factors-v1" }, 202);
+    }
     if (method !== "GET" && method !== "HEAD") return json({ error: DEMO_READ_ONLY }, 403);
     if (path === "/admin/billing" || path === "/admin/billing/return") {
       if (workspace !== "member") return json({ error: "forbidden" }, 403);
@@ -106,6 +195,9 @@ export function createDemoApi(now = Date.now(), workspace: "personal" | "owner" 
       });
     }
     const reads: Record<string, unknown> = {
+      "/admin/carbon/summary": carbon.summary,
+      "/admin/carbon/countries": carbon.countries,
+      "/admin/carbon/status": carbon.status,
       "/admin/team/workspace": {state: workspace === "personal" ? "personal" : "team", role: workspace === "personal" ? null : workspace},
       "/admin/session": { authenticated: true },
       "/admin/me": workspace === "member"

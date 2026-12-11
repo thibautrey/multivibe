@@ -123,6 +123,9 @@ import { instanceRelayRoutes, type InstanceRelay } from "../../host/instance-rel
 import { legacyHarnessRun } from "../../host/harness-runtime/legacy.js";
 import { isInstallableConversationHarness } from "../../host/conversation-harnesses.js";
 import { audioRoutes } from "../../audio-routes.js";
+import { carbonRoutes } from "./carbon-routes.js";
+import { parseCarbonSettings } from "../../carbon/service.js";
+import type { CarbonService } from "../../carbon/service.js";
 import { headroomRoutes } from "../../headroom-routes.js";
 import type { HeadroomProvisioner } from "../../headroom-provisioner.js";
 import { HEADROOM_PLUGIN } from "../../headroom-plugin.js";
@@ -172,6 +175,8 @@ export type AdminRoutesOptions = {
   quotaResetForecastCache?: Pick<CodexQuotaResetForecastCache, "get">;
   /** Present only when the operator opted into Cloudflare Access provisioning. */
   cloudflareAccess?: CloudflareAccessProvisioner;
+  /** Daily European grid snapshots and per-runtime emission estimates. */
+  carbon?: CarbonService;
 };
 
 function proxyApiKeyPreview(key: string): string {
@@ -754,6 +759,7 @@ export function createAdminRouter(options: AdminRoutesOptions) {
   };
 
   router.use("/audio", audioRoutes({ moduleManager, store }));
+  if (options.carbon) router.use("/carbon", carbonRoutes({ service: options.carbon, store, traceManager }));
   router.use("/headroom", headroomRoutes({
     provisioner: options.headroomProvisioner,
     onUninstalled: async () => {
@@ -2886,6 +2892,15 @@ export function createAdminRouter(options: AdminRoutesOptions) {
     } catch (error: any) {
       return res.status(400).json({ error: error?.message ?? String(error) });
     }
+    const effectiveLocation =
+      body.location === "local" || body.location === "personal-cluster" || body.location === "cloud"
+        ? body.location
+        : inferAccountLocation({ provider, baseUrl });
+    const carbon = parseCarbonSettings(body.carbon);
+    if (!carbon.ok) return res.status(400).json({ error: carbon.error });
+    if (carbon.value && effectiveLocation === "cloud") {
+      return res.status(400).json({ error: "carbon settings need a local or personal-cluster runtime" });
+    }
     const account: Account = {
       id: body.id ?? randomUUID(),
       ownerId: scopedUserId(req),
@@ -2914,10 +2929,8 @@ export function createAdminRouter(options: AdminRoutesOptions) {
           ? body.oidcClientId ?? XAI_OAUTH_CLIENT_ID
           : body.oidcClientId,
       baseUrl: provider === "opencode" ? baseUrl ?? OPENCODE_BASE_URL : baseUrl,
-      location:
-        body.location === "local" || body.location === "personal-cluster" || body.location === "cloud"
-          ? body.location
-          : inferAccountLocation({ provider, baseUrl }),
+      location: effectiveLocation,
+      carbon: carbon.value,
       capacityProfile,
       enabled: body.enabled ?? true,
       priority: body.priority ?? 0,
@@ -2965,6 +2978,15 @@ export function createAdminRouter(options: AdminRoutesOptions) {
     if (existing.multivibeTeam?.readOnly) return res.status(409).json({ error: "Synchronized Team providers are read-only; duplicate the provider for local changes" });
     if (getAuth(req)?.role !== "admin") delete body.ownerId;
     const next = { ...existing, ...body };
+    if ("carbon" in body) {
+      const carbon = parseCarbonSettings(body.carbon);
+      if (!carbon.ok) return res.status(400).json({ error: carbon.error });
+      body.carbon = carbon.value;
+      const carbonLocation = body.location ?? existing.location;
+      if (carbon.value && carbonLocation !== "local" && carbonLocation !== "personal-cluster") {
+        return res.status(400).json({ error: "carbon settings need a local or personal-cluster runtime" });
+      }
+    }
     if (next.provider === "github-copilot") {
       if (existing.provider !== "github-copilot") return res.status(400).json({ error: "Connect GitHub Copilot using device sign-in" });
       try { trustedCopilotBaseUrl(next.baseUrl); } catch (error: any) { return res.status(400).json({ error: error.message }); }
