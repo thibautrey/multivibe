@@ -573,6 +573,26 @@ const TEMPLATES: {
     const periodLabel =
       plainText(data.periodLabel) ||
       t("Last {days} days", { days: emailCount(locale, windowDays) });
+    const offPeak = data.offPeak;
+    const allOnPeak = data.allOnPeak;
+    const shiftPercent = Math.max(
+      1,
+      Math.min(100, Math.round(Number(offPeak?.sharePercent) || 0)),
+    );
+    const windowLabel = plainText(offPeak?.windowLabel).slice(0, 80);
+    const projectedCostUsd = Math.max(
+      0,
+      Number.isFinite(offPeak?.projectedCostUsd) ? (offPeak?.projectedCostUsd ?? 0) : 0,
+    );
+    const peakPlanName = shortLabel(allOnPeak?.planName ?? "", 48);
+    const peakPlanPriceUsd = Math.max(
+      0,
+      Number.isFinite(allOnPeak?.planPriceUsd) ? (allOnPeak?.planPriceUsd ?? 0) : 0,
+    );
+    const peakCostUsd = Math.max(
+      0,
+      Number.isFinite(allOnPeak?.costUsd) ? (allOnPeak?.costUsd ?? 0) : 0,
+    );
     const metrics: MetricTile[] = [
       {
         label: t("Prepaid usage ({days} days)", { days: emailCount(locale, windowDays) }),
@@ -582,12 +602,47 @@ const TEMPLATES: {
           tokens: emailCompact(locale, tokensTotal),
         }),
       },
-      {
-        label: planName,
-        value: t("{price}/month", { price: formatUsd(planPriceUsd) }),
-      },
-      { label: t("Estimated saving"), value: formatUsd(savingsUsd) },
     ];
+    if (offPeak) {
+      metrics.push(
+        {
+          label: t("Off-peak plan"),
+          value: t("{plan} · {price}/month", {
+            plan: planName,
+            price: formatUsd(planPriceUsd),
+          }),
+          hint: t("about {percent} of your peak work moved", {
+            percent: emailPercent(locale, shiftPercent),
+          }),
+        },
+        { label: t("Estimated saving"), value: formatUsd(savingsUsd) },
+      );
+    } else {
+      metrics.push(
+        {
+          label: planName,
+          value: t("{price}/month", { price: formatUsd(planPriceUsd) }),
+        },
+        { label: t("Estimated saving"), value: formatUsd(savingsUsd) },
+      );
+    }
+    if (peakPlanName && peakPlanPriceUsd > 0) {
+      metrics.push({
+        label: t("Run anything on-peak"),
+        value: t("{plan} · {price}/month", {
+          plan: peakPlanName,
+          price: formatUsd(peakPlanPriceUsd),
+        }),
+        ...(peakCostUsd > 0
+          ? {
+              hint: t("{cost} of usage in {days} days", {
+                cost: formatUsd(peakCostUsd),
+                days: emailCount(locale, windowDays),
+              }),
+            }
+          : {}),
+      });
+    }
     const details: DetailRow[] = [
       { label: t("Period"), value: periodLabel },
       { label: t("Plan"), value: planName },
@@ -596,36 +651,96 @@ const TEMPLATES: {
         value: t("{price} per month", { price: formatUsd(planPriceUsd) }),
       },
     ];
+    if (offPeak) {
+      if (windowLabel) {
+        details.push({ label: t("Off-peak hours"), value: windowLabel });
+      }
+      details.push({
+        label: t("Projected usage ({days} days)", { days: emailCount(locale, windowDays) }),
+        value: t("{cost} off-peak", { cost: formatUsd(projectedCostUsd) }),
+      });
+    }
+    if (peakPlanName && peakPlanPriceUsd > 0) {
+      details.push({
+        label: t("No timing rules"),
+        value: t("{plan} · {price} per month", {
+          plan: peakPlanName,
+          price: formatUsd(peakPlanPriceUsd),
+        }),
+      });
+    }
     const unsubscribeUrl = safeHttpUrl(data.unsubscribeUrl);
     const days = emailCount(locale, windowDays);
     const cost = formatUsd(costUsd);
     const price = formatUsd(planPriceUsd);
     const savings = formatUsd(savingsUsd);
+    const peakIntro =
+      peakPlanName && peakPlanPriceUsd > 0
+        ? t(
+            " If you would rather keep every request on-peak, the {peakPlan} plan at {peakPrice}/month is sized for that with no timing rules.",
+            { peakPlan: peakPlanName, peakPrice: formatUsd(peakPlanPriceUsd) },
+          )
+        : "";
     return {
-      subject: t("Start your week saving {amount} on MultiVibe", { amount: savings }),
-      preheader: t(
-        "Your last {days} days cost {cost}; the {plan} plan is {price}/month.",
-        { days, cost, plan: planName, price },
-      ),
-      heading: t("Start your week with lower usage costs"),
-      intro: t(
-        "{greeting} over the last {days} days your pay-as-you-go usage used {cost} of prepaid credit. Switching to the {plan} plan at {price}/month would have cost {price} for the same period — about {savings} less. Start the week with your usage costs under control.",
-        {
-          greeting: greeting(locale, context.recipientName),
-          days,
-          cost,
-          plan: planName,
-          price,
-          savings,
-        },
-      ),
+      subject: offPeak
+        ? t("Save {amount} a month by moving some work off-peak", { amount: savings })
+        : t("Start your week saving {amount} on MultiVibe", { amount: savings }),
+      preheader: offPeak
+        ? t(
+            "Your last {days} days cost {cost}; moving about {percent} of your peak work off-peak fits the {plan} plan at {price}/month.",
+            {
+              days,
+              cost,
+              percent: emailPercent(locale, shiftPercent),
+              plan: planName,
+              price,
+            },
+          )
+        : t(
+            "Your last {days} days cost {cost}; the {plan} plan is {price}/month.",
+            { days, cost, plan: planName, price },
+          ),
+      heading: offPeak
+        ? t("Two ways to lower your usage costs")
+        : t("Start your week with lower usage costs"),
+      intro: offPeak
+        ? t(
+            "{greeting} over the last {days} days your pay-as-you-go usage used {cost} of prepaid credit. Moving about {percent} of your on-peak work into the off-peak hours{window} brings that usage to about {projected}, and the {plan} plan at {price}/month then covers it — about {savings} less over the period.{peak} Start the week with your usage costs under control.",
+            {
+              greeting: greeting(locale, context.recipientName),
+              days,
+              cost,
+              percent: emailPercent(locale, shiftPercent),
+              window: windowLabel ? ` — ${windowLabel} —` : "",
+              projected: formatUsd(projectedCostUsd),
+              plan: planName,
+              price,
+              savings,
+              peak: peakIntro,
+            },
+          )
+        : t(
+            "{greeting} over the last {days} days your pay-as-you-go usage used {cost} of prepaid credit. Switching to the {plan} plan at {price}/month would have cost {price} for the same period — about {savings} less. Start the week with your usage costs under control.",
+            {
+              greeting: greeting(locale, context.recipientName),
+              days,
+              cost,
+              plan: planName,
+              price,
+              savings,
+            },
+          ),
       details,
       metrics,
-      ctaLabel: t("See the plans"),
+      ctaLabel: offPeak ? t("Compare the plans") : t("See the plans"),
       ctaUrl: safeHttpUrl(data.ctaUrl) ?? `${appBaseUrl(context.appUrl)}/?tab=billing`,
-      footerNote: t(
-        "Estimate based on your recorded prepaid pay-as-you-go usage and the plan's published monthly price; plan usage limits may apply. Ask your workspace administrator to switch you to a plan.",
-      ),
+      footerNote: offPeak
+        ? t(
+            "Estimates use your recorded prepaid usage, the operator's off-peak rate card and the plan's published monthly price; the lower rate only applies while your work actually runs inside the off-peak window, and plan usage limits may apply. Ask your workspace administrator to switch you to a plan.",
+          )
+        : t(
+            "Estimate based on your recorded prepaid pay-as-you-go usage and the plan's published monthly price; plan usage limits may apply. Ask your workspace administrator to switch you to a plan.",
+          ),
       ...(unsubscribeUrl
         ? {
             footerLink: {

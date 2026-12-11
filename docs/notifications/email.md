@@ -358,6 +358,32 @@ footnote that the figure is an estimate, that plan usage limits may apply and
 that plans are offered by the workspace administrator. Only the recipient's own
 usage is placed in the message.
 
+#### Off-peak timing
+
+When the administrator has published an **off-peak calendar** (`offPeak`) and at
+least one billed model rate carries an **off-peak rate**, the same offer also
+compares two ways of getting the member's usage down:
+
+- **Move some work off-peak.** `SUBSCRIPTION_NUDGE_OFF_PEAK_SHIFT_SHARE` (35%) of
+  the member's on-peak usage is moved into the first off-peak window that starts
+  after it, spread over at most twelve hours of that window, and repriced at the
+  off-peak rates. A cheaper plan that covers this projected usage is offered
+  only when its price is strictly below the plan the member's current habits
+  already buy, and the message says which share of the work it assumes.
+- **Run everything on-peak.** The recorded off-peak hours are repriced at the
+  standard rate, so the plan sized on that scenario needs no timing discipline.
+  It is shown as the alternative when it is a different (larger) plan.
+
+The blended discount follows the member's own model mix: each model's recorded
+spend weights the rate difference its billed entry declares, and a model without
+an off-peak rate earns nothing. With no calendar, no off-peak rate or no hourly
+timeseries the email is exactly the single-plan offer described above, because
+moving work in time would then cost the same. The saving is always stated
+against the recorded prepaid spend, never against the projection: shifting is
+the condition for the lower price, not a saving the member already has. The
+email also carries the off-peak window label and a footnote that the lower rate
+only applies while the work actually runs inside that window.
+
 Idempotency is per member and per month: `subscriptionOffers.lastSentFor` stores
 the send instant and is written only after the transport reports `sent`, so a
 failed delivery is retried on a later tick and a restart never re-sends a month
