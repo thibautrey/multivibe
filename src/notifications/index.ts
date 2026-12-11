@@ -4,9 +4,18 @@ export {
   notifyUserEvent,
   sendNotification,
   setDefaultNotificationDeliveryLog,
+  setDefaultNotificationLocaleLoader,
   type NotificationLogger,
   type NotificationServiceOptions,
 } from "./service.js";
+export {
+  EMAIL_LOCALES,
+  EMAIL_LOCALE_LABELS,
+  EMAIL_FR_CATALOG,
+  emailText,
+  normalizeEmailLocale,
+  type EmailLocale,
+} from "./i18n.js";
 export {
   NotificationDeliveryLog,
   type NotificationDelivery,
@@ -36,9 +45,11 @@ export {
 export {
   hasCompleteMailConfig,
   mailConfigKind,
+  resolveEmailLocale,
   resolveMailConfig,
   type GmailMailConfig,
   type MailConfig,
+  type MailLocaleLoader,
   type SmtpMailConfig,
 } from "./settings.js";
 export {

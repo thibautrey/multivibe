@@ -545,6 +545,8 @@ export type RoutingRule = {
 export type StoreSettings = {
   defaultPassthroughAccountId?: string;
   imageRequestModelOverride?: string;
+  /** Instance language: every account email is rendered in it. */
+  locale?: "en" | "fr";
   anonymousUsageSharingEnabled?: boolean;
   anonymousUsageSharingEnabledAt?: string;
   communityBenchmarksSharingEnabled?: boolean;
@@ -998,6 +1000,8 @@ export type DashboardEmailNotifications = {
   };
   pendingGoogle: boolean;
   updatedAt?: number;
+  /** Instance language for outgoing email; the panel edits it here. */
+  language?: { current: "en" | "fr"; available: readonly ("en" | "fr")[] };
   /** Exact URI to register in Google Cloud for the OAuth client. */
   redirectUri: string;
   effective: { kind: "smtp" | "gmail"; ready: boolean };
