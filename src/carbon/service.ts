@@ -479,7 +479,10 @@ export class CarbonService {
             : (tokenGenerated / 1000) * (runtime.whPerThousandTokens ?? 0) / 1000
           : runtime.energyKwhPerDay;
         const saved = rollupByKey.get(`${runtime.accountId}\u0000${date}`);
-        if (saved) {
+        // A row written before generated tokens were recorded cannot be trusted
+        // for g/M: recompute it once the live count is known, then it stays.
+        const staleRollup = Boolean(saved) && saved!.tokensGenerated === 0 && (tokenGenerated ?? 0) > 0;
+        if (saved && !staleRollup) {
           accountDays.push({
             accountId: runtime.accountId,
             country: saved.country,
