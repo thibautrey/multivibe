@@ -9,6 +9,7 @@ import { AccountTab } from "./components/tabs/AccountTab";
 import { getRangeBounds } from "./lib/trace-range";
 import { ModelsTab, type ModelsTabSection } from "./components/tabs/ModelsTab";
 import { PricingTab } from "./components/tabs/PricingTab";
+import { CarbonTab } from "./components/tabs/CarbonTab";
 import type { ModelRoute } from "./lib/modelCatalog";
 import { findAvailableCount } from "./lib/resetCredits";
 import ModalPortal from "./components/ModalPortal";
@@ -93,6 +94,7 @@ const TAB_ITEMS: Array<{ id: Tab; label: string; description: string; group: "Op
   { id: "pricing", label: "Pricing", description: "Plans and model prices", group: "Operate" },
   { id: "accounts", label: "Providers", description: "Accounts, models and quotas", group: "Operate" },
   { id: "invoices", label: "Invoices", description: "Subscriptions and API purchases", group: "Operate" },
+  { id: "carbon", label: "Carbon", description: "Grid intensity and runtime emissions", group: "Operate" },
   { id: "aliases", label: "Routing", description: "Rules and fallbacks", group: "Operate" },
   { id: "tracing", label: "Activity", description: "Requests, performance and cost", group: "Operate" },
   { id: "billing", label: "Payment", description: "Plan, credits and invoices", group: "Operate" },
@@ -165,6 +167,9 @@ function TabIcon({ tab }: { tab: string }) {
   }
   if (tab === "pricing") {
     return <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 13.5 13.5 20.5a2.1 2.1 0 0 1-3 0l-7-7A2 2 0 0 1 3 12V5a2 2 0 0 1 2-2h7a2 2 0 0 1 1.5.6l7 7a2.1 2.1 0 0 1 0 3Z"/><circle cx="7.5" cy="7.5" r="1.4"/></svg>;
+  }
+  if (tab === "carbon") {
+    return <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21c-4.5-2-7-5.5-7-9.5C5 7 8 4 12 3c4 1 7 4 7 8.5 0 4-2.5 7.5-7 9.5Z"/><path d="M12 7v9M9 11.5c1.5 0 3 1 3 2.5M15 11.5c-1.5 0-3 1-3 2.5"/></svg>;
   }
   if (tab === "aliases") {
     return <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4v5a3 3 0 0 0 3 3h9"/><path d="m15 9 3 3-3 3"/><path d="M6 20v-3a5 5 0 0 1 5-5"/></svg>;
@@ -457,6 +462,7 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
     (item.id !== "users" || (capabilities.localAuthentication && canManage)) &&
     (item.id !== "updates" || (capabilities.hostUpdates && hostApplication)) &&
     (item.id !== "plugins" || capabilities.plugins) &&
+    (item.id !== "carbon" || capabilities.host) &&
     (allowedPages ? (ACCOUNT_PAGE_IDS.includes(item.id) || allowedPages.includes(item.id)) :
       (item.id !== "invoices" || (canViewInvoices && (isMember || Boolean(pageOverrides.invoices) || pages.some(page => page.id === "invoices") || invoiceData.providers.length > 0))) &&
       (canManage || (item.id === "invoices" && canViewInvoices) || (isMember ? MEMBER_TAB_IDS.includes(item.id) : ["overview", "models", "updates", ...ACCOUNT_PAGE_IDS].includes(item.id)))));
@@ -2364,6 +2370,8 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
           onManagePlans={() => setTab("users")}
           onConfigurePrices={() => setTab("models")}
         />}
+
+        {tab === "carbon" && canManage && capabilities.host && <CarbonTab api={api} onNavigate={(nextTab) => setTab(nextTab)} />}
 
         {tab === "invoices" && <InvoicesTab sanitized={sanitized} overview={invoiceData} loading={invoicesLoading} error={invoicesError} onRefresh={() => setInvoiceRefresh(value => value + 1)} purchases={isMember ? memberPurchases : undefined} onOpenCredit={isMember ? () => setTab("billing") : undefined} />}
 

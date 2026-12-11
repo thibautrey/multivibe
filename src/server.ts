@@ -58,6 +58,7 @@ import {
 import { MultivibeTeamSyncService } from "./team-sync.js";
 import { AccountStoreManagedEnrollmentInstaller, ManagedTeamEnrollmentService } from "./managed-team-enrollment.js";
 import { createAdminRouter } from "./routes/admin/index.js";
+import { CarbonService } from "./carbon/service.js";
 import { createAdminUsersRouter } from "./routes/admin/users.js";
 import { createPasswordResetRouter } from "./routes/password-reset.js";
 import { createAdminSubscriptionPlansRouter } from "./routes/admin/subscription-plans.js";
@@ -102,6 +103,8 @@ import {
   STORE_PATH,
   TRACE_FILE_PATH,
   TRACE_STATS_HISTORY_PATH,
+  CARBON_DB_PATH,
+  CARBON_BACKFILL_DAYS,
   SDK_MODELS_DEV_CACHE_PATH,
   SDK_LIVE_MODEL_CACHE_PATH,
   ANONYMOUS_USAGE_STATE_PATH,
@@ -442,6 +445,11 @@ const traceManager = createTraceManager({
     codexProjectRegistry.resolve(sessionId, projectRoot, projectHost),
 });
 const configuredProxyApiKeys = parseProxyApiKeys(PROXY_API_KEY, PROXY_API_KEYS);
+const carbonService = new CarbonService({
+  dbPath: CARBON_DB_PATH,
+  backfillDays: CARBON_BACKFILL_DAYS,
+}).initialize();
+carbonService.start();
 await Promise.all([
   store.init(),
   teamSync.initialize(),
@@ -740,6 +748,7 @@ const adminRouter = createAdminRouter({
   modelsDevCatalog,
   quotaResetForecastCache,
   cloudflareAccess,
+  carbon: carbonService,
   storagePaths: {
     accountsPath: STORE_PATH,
     oauthStatePath: OAUTH_STATE_PATH,
@@ -1978,6 +1987,7 @@ async function shutdown(signal: NodeJS.Signals) {
   hostHarnessIntegrations?.stopCatalogSynchronization();
   await hostHarnessRuntime?.close();
   usageRefreshMonitor.stop();
+  carbonService.close();
   anonymousUsageSharing.stop();
   communityReportSharing?.stop();
   console.log(`received ${signal}, flushing persistent state`);
