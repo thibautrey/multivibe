@@ -1705,10 +1705,16 @@ if (MULTIVIBE_WEEKLY_DIGEST || MULTIVIBE_YEARLY_RECAP || MULTIVIBE_SUBSCRIPTION_
     const usage = (await queryAnalytics("usage", {
       sinceMs: schedule.sinceMs,
       untilMs: schedule.untilMs,
-    })) as { byAccount?: Array<{ accountId: string; tokens?: { total?: number } }> };
-    const tokensByAccount = new Map<string, number>();
+    })) as {
+      byAccount?: Array<{ accountId: string; tokens?: { total?: number; completion?: number } }>;
+    };
+    const tokensByAccount = new Map<string, { total: number; generated: number }>();
     for (const entry of usage.byAccount ?? []) {
-      if (entry?.accountId) tokensByAccount.set(entry.accountId, Number(entry.tokens?.total) || 0);
+      if (!entry?.accountId) continue;
+      tokensByAccount.set(entry.accountId, {
+        total: Number(entry.tokens?.total) || 0,
+        generated: Number(entry.tokens?.completion) || 0,
+      });
     }
     const week = carbonService.weekFootprint({ accounts, from, to, tokensByAccount });
     if (week.accounts.length === 0) return null;
@@ -1754,7 +1760,7 @@ if (MULTIVIBE_WEEKLY_DIGEST || MULTIVIBE_YEARLY_RECAP || MULTIVIBE_SUBSCRIPTION_
                   untilMs: schedule.untilMs,
                 })) as {
                   byAccount?: Array<{ accountId: string; tokens?: { total?: number } }>;
-                  byModel?: Array<{ model: string; tokens?: { total?: number } }>;
+                  byModel?: Array<{ model: string; tokens?: { total?: number; completion?: number } }>;
                 };
                 return weeklyCarbonForUser({
                   week: context.week,
@@ -1763,9 +1769,11 @@ if (MULTIVIBE_WEEKLY_DIGEST || MULTIVIBE_YEARLY_RECAP || MULTIVIBE_SUBSCRIPTION_
                       accountId: entry.accountId,
                       tokens: Number(entry.tokens?.total) || 0,
                     })),
+                    // The comparison prices generated tokens: a reference profile
+                    // is a measured Wh per 1k completion tokens.
                     byModel: (memberUsage.byModel ?? []).map((entry) => ({
                       model: entry.model,
-                      tokens: Number(entry.tokens?.total) || 0,
+                      tokens: Number(entry.tokens?.completion) || 0,
                     })),
                   },
                   comparisons: context.comparisons,

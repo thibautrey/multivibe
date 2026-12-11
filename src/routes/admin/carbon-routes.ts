@@ -33,11 +33,19 @@ function isDateKey(value: unknown): value is string {
  * request path and works with or without the analytics index. Attempts only:
  * a retried request must not count its prompt twice.
  */
+/**
+ * Tokens a runtime served per day, split the way the carbon report needs it:
+ * `total` attributes a machine's draw between the runtimes sharing it, while
+ * `generated` (completion tokens) is what a measured Wh-per-1k-token figure and
+ * a grams-per-million-token headline are expressed in.
+ */
+export type AccountDayTokens = { total: number; generated: number };
+
 async function tokensByAccountDay(
   traceManager: Pick<TraceManager, "readStatsHistoryRange">,
   dates: string[],
-): Promise<Map<string, Map<string, number>>> {
-  const byAccount = new Map<string, Map<string, number>>();
+): Promise<Map<string, Map<string, AccountDayTokens>>> {
+  const byAccount = new Map<string, Map<string, AccountDayTokens>>();
   for (const date of dates) {
     const start = Date.parse(`${date}T00:00:00.000Z`);
     if (!Number.isFinite(start)) continue;
@@ -45,10 +53,14 @@ async function tokensByAccountDay(
     for (const trace of traces) {
       if (trace.traceKind && trace.traceKind !== "upstream-attempt") continue;
       if (!trace.accountId) continue;
-      const tokens = Math.max(0, Number(trace.tokensInput) || 0) + Math.max(0, Number(trace.tokensOutput) || 0);
-      if (tokens <= 0) continue;
-      const byDay = byAccount.get(trace.accountId) ?? new Map<string, number>();
-      byDay.set(date, (byDay.get(date) ?? 0) + tokens);
+      const prompt = Math.max(0, Number(trace.tokensInput) || 0);
+      const generated = Math.max(0, Number(trace.tokensOutput) || 0);
+      if (prompt + generated <= 0) continue;
+      const byDay = byAccount.get(trace.accountId) ?? new Map<string, AccountDayTokens>();
+      const day = byDay.get(date) ?? { total: 0, generated: 0 };
+      day.total += prompt + generated;
+      day.generated += generated;
+      byDay.set(date, day);
       byAccount.set(trace.accountId, byDay);
     }
   }
