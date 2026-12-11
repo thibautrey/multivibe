@@ -416,3 +416,50 @@ test("a multi-day backfill asks each country once for the whole window", async (
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("a rollup written before generated tokens existed is recomputed once", async () => {
+  const dir = tempDir();
+  const service = serviceWith(dir);
+  try {
+    service.store.upsertIntensity({
+      country: "fr",
+      date: YESTERDAY,
+      gramsPerKwh: 50,
+      mixMwh: { nuclear: 1 },
+      generationMwh: 1,
+      unclassifiedMwh: 0,
+      intervalMinutes: 60,
+      source: "energy-charts",
+      methodology: "production-mix-lifecycle-factors-v1",
+      fetchedAt: NOW,
+    });
+    // Written by a build that only knew the prompt-inclusive count.
+    service.store.upsertRuntimeEmission({
+      accountId: "gpu-1",
+      date: YESTERDAY,
+      country: "fr",
+      basis: "daily-energy",
+      whPerThousandTokens: null,
+      energyKwh: 10,
+      gramsPerKwh: 50,
+      co2Grams: 500,
+      tokensTotal: 1_000_000,
+      tokensGenerated: 0,
+      gramsPerMillionTokens: 500,
+      computedAt: NOW - 1000,
+    });
+    const measured: Account = { ...runtime, id: "gpu-1", carbon: { country: "fr", energyKwhPerDay: 10 } };
+    const summary = await service.summarize({
+      accounts: [measured],
+      days: [YESTERDAY],
+      tokens: new Map([["gpu-1", new Map([[YESTERDAY, toks(100_000, 1_000_000)]])]]),
+    });
+    const day = summary.days[0].accounts[0];
+    assert.equal(day.gramsPerMillionTokens, 5000, "500 g over 0.1M generated");
+    const reread = service.store.listRuntimeEmissions({ accountId: "gpu-1" })[0];
+    assert.equal(reread.tokensGenerated, 100_000, "the stale row is rewritten");
+  } finally {
+    service.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
