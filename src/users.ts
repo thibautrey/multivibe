@@ -523,6 +523,7 @@ export function publicUser(user: User): PublicUser {
     productTips: !user.onboardingEmails?.optedOutAt,
     weeklyRecap: !user.weeklyEmails?.optedOutAt,
     subscriptionOffers: !user.subscriptionOffers?.optedOutAt,
+    allEmails: !user.emailPreferences?.optedOutAt,
     lowBalanceAlert: lowBalanceSettings(user),
     autoRecharge: publicAutoRecharge(user),
   };
