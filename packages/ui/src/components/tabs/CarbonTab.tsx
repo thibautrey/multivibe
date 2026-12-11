@@ -85,12 +85,13 @@ export function CarbonTab({ api, onNavigate }: CarbonTabProps) {
   }, []);
 
   const byRuntime = useMemo(() => {
-    const totals = new Map<string, { co2Grams: number; tokens: number }>();
+    const totals = new Map<string, { co2Grams: number; tokens: number; generatedTokens: number }>();
     for (const day of summary?.days ?? []) {
       for (const entry of day.accounts) {
-        const current = totals.get(entry.accountId) ?? { co2Grams: 0, tokens: 0 };
+        const current = totals.get(entry.accountId) ?? { co2Grams: 0, tokens: 0, generatedTokens: 0 };
         current.co2Grams += entry.co2Grams ?? 0;
         current.tokens += entry.tokens ?? 0;
+        current.generatedTokens += entry.generatedTokens ?? 0;
         totals.set(entry.accountId, current);
       }
     }
@@ -261,7 +262,7 @@ export function CarbonTab({ api, onNavigate }: CarbonTabProps) {
           <small>{t("Daily estimate × number of days.")}</small>
         </article>
         <article className="panel carbon-metric">
-          <span>{t("CO₂e per million tokens")}</span>
+          <span>{t("CO₂e per million generated tokens")}</span>
           <strong>{formatCarbonGrams(totals?.gramsPerMillionTokens)}</strong>
           <small>
             {t("Tokens served by these runtimes: {tokens}.", { tokens: formatTokenCount(totals?.tokens) })}
@@ -296,7 +297,7 @@ export function CarbonTab({ api, onNavigate }: CarbonTabProps) {
                   <th scope="col">{t("Energy basis")}</th>
                   <th scope="col">{t("Intensity")}</th>
                   <th scope="col">{t("CO₂e per day")}</th>
-                  <th scope="col">{t("CO₂e per million tokens")}</th>
+                  <th scope="col">{t("CO₂e per million generated tokens")}</th>
                   <th scope="col">{t("Tokens")}</th>
                 </tr>
               </thead>
@@ -304,7 +305,8 @@ export function CarbonTab({ api, onNavigate }: CarbonTabProps) {
                 {runtimes.map((runtime) => {
                   const total = byRuntime.get(runtime.accountId);
                   const dayCount = Math.max(1, summary?.days.length ?? 1);
-                  const gramsPerMillion = total && total.tokens > 0 ? (total.co2Grams / total.tokens) * 1_000_000 : null;
+                  const gramsPerMillion =
+                    total && total.generatedTokens > 0 ? (total.co2Grams / total.generatedTokens) * 1_000_000 : null;
                   const averageCo2Grams = total ? total.co2Grams / dayCount : null;
                   const day = summary?.days.at(-1)?.accounts.find((entry) => entry.accountId === runtime.accountId);
                   return (

@@ -38,6 +38,8 @@ export type RuntimeEmissionRow = {
   gramsPerKwh: number;
   co2Grams: number;
   tokensTotal: number;
+  /** Completion tokens of the day: the unit behind the efficiency basis. */
+  tokensGenerated: number;
   gramsPerMillionTokens: number | null;
   computedAt: number;
 };
@@ -92,6 +94,7 @@ export class CarbonStore {
         grams_per_kwh REAL NOT NULL,
         co2_grams REAL NOT NULL,
         tokens_total INTEGER NOT NULL,
+        tokens_generated INTEGER NOT NULL DEFAULT 0,
         grams_per_million_tokens REAL,
         computed_at INTEGER NOT NULL,
         PRIMARY KEY (account_id, date)
@@ -122,6 +125,11 @@ export class CarbonStore {
     }
     if (!columns.has("wh_per_thousand_tokens")) {
       this.database.exec("ALTER TABLE runtime_emissions_daily ADD COLUMN wh_per_thousand_tokens REAL");
+    }
+    if (!columns.has("tokens_generated")) {
+      this.database.exec(
+        "ALTER TABLE runtime_emissions_daily ADD COLUMN tokens_generated INTEGER NOT NULL DEFAULT 0",
+      );
     }
   }
 
@@ -229,8 +237,8 @@ export class CarbonStore {
       .prepare(
         `INSERT INTO runtime_emissions_daily
            (account_id, date, country, basis, wh_per_thousand_tokens, energy_kwh, grams_per_kwh,
-            co2_grams, tokens_total, grams_per_million_tokens, computed_at)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?)
+            co2_grams, tokens_total, tokens_generated, grams_per_million_tokens, computed_at)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
          ON CONFLICT(account_id, date) DO UPDATE SET
            country=excluded.country,
            basis=excluded.basis,
@@ -239,6 +247,7 @@ export class CarbonStore {
            grams_per_kwh=excluded.grams_per_kwh,
            co2_grams=excluded.co2_grams,
            tokens_total=excluded.tokens_total,
+           tokens_generated=excluded.tokens_generated,
            grams_per_million_tokens=excluded.grams_per_million_tokens,
            computed_at=excluded.computed_at`,
       )
@@ -252,6 +261,7 @@ export class CarbonStore {
         round(row.gramsPerKwh, 2),
         round(row.co2Grams, 2),
         Math.max(0, Math.round(row.tokensTotal)),
+        Math.max(0, Math.round(row.tokensGenerated)),
         row.gramsPerMillionTokens === null ? null : round(row.gramsPerMillionTokens, 2),
         row.computedAt,
       );
@@ -286,6 +296,7 @@ export class CarbonStore {
       gramsPerKwh: row.grams_per_kwh,
       co2Grams: row.co2_grams,
       tokensTotal: row.tokens_total,
+      tokensGenerated: Number(row.tokens_generated) || 0,
       gramsPerMillionTokens: row.grams_per_million_tokens ?? null,
       computedAt: row.computed_at,
     }));

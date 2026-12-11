@@ -90,6 +90,7 @@ test("runtime rollups are idempotent and filterable", () => {
       gramsPerKwh: 50,
       co2Grams: 600,
       tokensTotal: 3_000_000,
+            tokensGenerated: 3_000_000,
       gramsPerMillionTokens: 200,
       computedAt: 1,
     };
@@ -122,6 +123,7 @@ test("a token-basis rollup keeps its efficiency and survives a reopen", () => {
       gramsPerKwh: 40,
       co2Grams: 82.4,
       tokensTotal: 2_000_000,
+            tokensGenerated: 2_000_000,
       gramsPerMillionTokens: 41.2,
       computedAt: 1,
     });
