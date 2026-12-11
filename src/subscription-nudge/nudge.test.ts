@@ -1,17 +1,23 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { NotificationEvent, NotificationResult } from "../notifications/types.js";
-import type { SubscriptionPlan, User } from "../types.js";
+import type { OffPeakSchedule, SubscriptionPlan, User } from "../types.js";
 import {
   SUBSCRIPTION_NUDGE_CATCH_UP_MS,
   SUBSCRIPTION_NUDGE_MIN_SAVINGS_USD,
+  SUBSCRIPTION_NUDGE_OFF_PEAK_SHIFT_SHARE,
+  blendedOffPeakDiscount,
   chooseNudgeOffer,
+  chooseNudgeOffers,
   eligibleNudgePlans,
   isPrepaidUsageMember,
   isSubscriptionNudgeCandidate,
   isSubscriptionNudgeDue,
   nudgeStatsFromAnalytics,
+  offPeakCalendar,
+  projectOffPeakUsage,
   runSubscriptionNudge,
+  storedBillingRate,
   subscriptionNudgeLinks,
   subscriptionNudgePeriodLabel,
   subscriptionNudgeSchedule,
@@ -726,4 +732,236 @@ test("an analytics failure is reported without blocking other offers", async () 
   assert.equal(result.failed.length, 1);
   assert.equal(result.sent.length, 0);
   assert.deepEqual(reportCalls, ["usr_member"]);
+});
+
+const NIGHT_EVERY_DAY: OffPeakSchedule = {
+  enabled: true,
+  timezone: "UTC",
+  days: {
+    mon: [{ start: "22:00", end: "06:00" }],
+    tue: [{ start: "22:00", end: "06:00" }],
+    wed: [{ start: "22:00", end: "06:00" }],
+    thu: [{ start: "22:00", end: "06:00" }],
+    fri: [{ start: "22:00", end: "06:00" }],
+    sat: [{ start: "22:00", end: "06:00" }],
+    sun: [{ start: "22:00", end: "06:00" }],
+  },
+};
+
+/** Half-price off-peak rates for the one model the fixtures use. */
+const HALF_PRICE_RATES = {
+  "gpt-5.4": {
+    inputPer1M: 2.5,
+    outputPer1M: 15,
+    offPeak: { inputPer1M: 1.25, outputPer1M: 7.5 },
+  },
+};
+
+const UTC_DAY_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * One hour of $1 usage at 12:00 UTC every day of the window: a single hour is
+ * still on-peak, and the daily total is a seventh of each rolling week.
+ */
+function noonReport() {
+  const start = Date.UTC(2026, 10, 10, 12, 0, 0);
+  const buckets = Array.from({ length: 28 }, (_, index) => ({
+    at: start + index * UTC_DAY_MS,
+    requests: 10,
+    tokensTotal: 100_000,
+    costUsd: 1,
+  }));
+  return {
+    stats: {
+      totals: {
+        requests: 280,
+        errors: 0,
+        tokensInput: 2_240_000,
+        tokensOutput: 560_000,
+        tokensTotal: 2_800_000,
+        costUsd: 28,
+        latencyAvgMs: 900,
+      },
+      models: [{ model: "gpt-5.4", count: 280, costUsd: 28 }],
+      timeseries: buckets,
+    },
+  };
+}
+
+test("the off-peak calendar flags the operator's windows and groups their runs", () => {
+  const calendar = offPeakCalendar(
+    NIGHT_EVERY_DAY,
+    Date.UTC(2026, 10, 10, 0, 0, 0),
+    Date.UTC(2026, 10, 11, 0, 0, 0),
+  );
+  assert.ok(calendar);
+  assert.equal(calendar.offPeak.length, 24);
+  assert.equal(calendar.offPeak[12], false);
+  assert.deepEqual(calendar.offPeak.slice(22), [true, true]);
+  assert.deepEqual(calendar.runs, [
+    { start: 0, length: 6 },
+    { start: 22, length: 2 },
+  ]);
+  assert.equal(
+    offPeakCalendar(
+      { enabled: false, timezone: "UTC", days: {} },
+      Date.UTC(2026, 10, 10),
+      Date.UTC(2026, 10, 11),
+    ),
+    undefined,
+  );
+});
+
+test("the blended discount follows the member's own model mix", () => {
+  assert.equal(blendedOffPeakDiscount([{ model: "gpt-5.4", costUsd: 10 }], HALF_PRICE_RATES), 0.5);
+  // A model the operator bills without an off-peak rate earns nothing.
+  assert.equal(blendedOffPeakDiscount([{ model: "unknown-model", costUsd: 10 }], HALF_PRICE_RATES), 0);
+  // A dated sibling inherits the configured rate; a smaller sibling does not.
+  assert.equal(
+    storedBillingRate("gpt-5.4-2026-04-21", HALF_PRICE_RATES)?.offPeak?.inputPer1M,
+    1.25,
+  );
+  assert.equal(storedBillingRate("gpt-5.4-mini", HALF_PRICE_RATES), undefined);
+  assert.equal(
+    blendedOffPeakDiscount(
+      [
+        { model: "gpt-5.4", costUsd: 10 },
+        { model: "unknown-model", costUsd: 10 },
+      ],
+      HALF_PRICE_RATES,
+    ),
+    0.25,
+  );
+});
+
+test("the projection defers the shiftable share to the next off-peak window at the off-peak rate", () => {
+  const stats = nudgeStatsFromAnalytics(noonReport());
+  assert.ok(stats);
+  const projection = projectOffPeakUsage(stats, {
+    schedule: NIGHT_EVERY_DAY,
+    modelBilling: HALF_PRICE_RATES,
+    share: SUBSCRIPTION_NUDGE_OFF_PEAK_SHIFT_SHARE,
+  });
+  assert.ok(projection);
+  assert.equal(projection.discount, 0.5);
+  assert.equal(projection.share, SUBSCRIPTION_NUDGE_OFF_PEAK_SHIFT_SHARE);
+  assert.match(projection.windowLabel, /22:00–06:00/);
+  // 35% of the spend moves at half price: 28 - 28 × 0.35 × 0.5.
+  assert.equal(projection.shifted.costUsd, 23.1);
+  // Nothing was recorded off-peak, so pricing everything on-peak changes nothing.
+  assert.equal(projection.allOnPeak.costUsd, 28);
+  assert.equal(projection.allOnPeak.peakWeek.costUsd, 7);
+  // A five-hour window cannot span noon and the following night, so the peak
+  // is the interactive part only, while a week carries both.
+  assert.ok(Math.abs(projection.shifted.peakFiveHour.costUsd - 0.65) < 0.01);
+  assert.ok(Math.abs(projection.shifted.peakWeek.costUsd - 5.775) < 0.01);
+  // The shifted tokens and requests are the same volume, only timed differently.
+  assert.equal(projection.shifted.tokensTotal, stats.tokensTotal);
+  assert.equal(projection.shifted.requests, stats.requests);
+});
+
+test("no off-peak rate and no window both leave the offer alone", () => {
+  const stats = nudgeStatsFromAnalytics(noonReport());
+  assert.ok(stats);
+  assert.equal(
+    projectOffPeakUsage(stats, { schedule: NIGHT_EVERY_DAY }),
+    undefined,
+  );
+  assert.equal(
+    projectOffPeakUsage(stats, {
+      schedule: { enabled: true, timezone: "UTC", days: {} },
+      modelBilling: HALF_PRICE_RATES,
+    }),
+    undefined,
+  );
+});
+
+test("a cheaper plan unlocked by the shift is offered next to the all-on-peak one", () => {
+  const stats = nudgeStatsFromAnalytics(noonReport());
+  assert.ok(stats);
+  const plans = eligibleNudgePlans([
+    // The member's busiest week costs $7, so the $6 cap misses today's usage.
+    plan({ id: "starter", name: "Starter", priceUsd: 5, week: { creditUsd: 6 } }),
+    plan({ id: "pro", name: "Pro", priceUsd: 20, week: { creditUsd: 60 } }),
+  ]);
+  const offers = chooseNudgeOffers(plans, stats, {
+    schedule: NIGHT_EVERY_DAY,
+    modelBilling: HALF_PRICE_RATES,
+  });
+  assert.equal(offers.observed?.plan.id, "pro");
+  assert.equal(offers.offPeak?.plan.id, "starter");
+  assert.equal(offers.offPeak?.savingsUsd, 23);
+  assert.equal(offers.offPeak?.sharePercent, 35);
+  assert.equal(offers.offPeak?.projectedCostUsd, 23.1);
+  assert.equal(offers.allOnPeak?.plan.id, "pro");
+  assert.equal(offers.allOnPeak?.costUsd, 28);
+
+  // Without an off-peak rate the member keeps the plan their habits already buy.
+  const withoutRates = chooseNudgeOffers(plans, stats, { schedule: NIGHT_EVERY_DAY });
+  assert.equal(withoutRates.offPeak, undefined);
+  assert.equal(withoutRates.observed?.plan.id, "pro");
+  assert.equal(withoutRates.allOnPeak, undefined);
+});
+
+test("the run emails both proposals when the shift unlocks a cheaper plan", async () => {
+  const users = [makeUser()];
+  const sends: Send[] = [];
+  const result = await runSubscriptionNudge({
+    store: {
+      async listUsers() {
+        return users.map((user) => structuredClone(user));
+      },
+      async findUser(id) {
+        const user = users.find((entry) => entry.id === id);
+        return user ? structuredClone(user) : null;
+      },
+      async patchUser(id, patch) {
+        const index = users.findIndex((user) => user.id === id);
+        if (index === -1) return null;
+        users[index] = { ...users[index], ...patch };
+        return structuredClone(users[index]);
+      },
+      async getSettings() {
+        return {
+          subscriptionPlans: [
+            plan({ id: "starter", name: "Starter", priceUsd: 5, week: { creditUsd: 6 } }),
+            plan({ id: "pro", name: "Pro", priceUsd: 20, week: { creditUsd: 60 } }),
+          ],
+          offPeak: NIGHT_EVERY_DAY,
+          modelBilling: HALF_PRICE_RATES,
+        };
+      },
+    },
+    now: MONDAY,
+    appUrl: "https://dash.example.test",
+    report: async () => noonReport(),
+    send: async (user, event) => {
+      sends.push({ user, event });
+      return { status: "sent", type: event.type, to: user.email };
+    },
+  });
+
+  assert.equal(result.sent.length, 1);
+  assert.deepEqual(result.sent[0], {
+    userId: "usr_member",
+    planId: "starter",
+    savingsUsd: 23,
+    allOnPeakPlanId: "pro",
+    offPeak: true,
+  });
+  assert.equal(sends.length, 1);
+  const event = sends[0].event;
+  if (event.type !== "subscription_offer") throw new Error("unexpected event");
+  const data = event.data;
+  assert.equal(data.offPeak?.planName, "Starter");
+  assert.equal(data.offPeak?.planPriceUsd, 5);
+  assert.equal(data.offPeak?.sharePercent, 35);
+  assert.equal(data.offPeak?.projectedCostUsd, 23.1);
+  assert.equal(data.offPeak?.savingsUsd, 23);
+  assert.match(data.offPeak?.windowLabel ?? "", /22:00–06:00/);
+  assert.deepEqual(data.allOnPeak, {
+    costUsd: 28,
+    planName: "Pro",
+    planPriceUsd: 20,
+  });
 });

@@ -217,6 +217,31 @@ const FR_CATALOG: Record<string, string> = {
   "See the plans": "Voir les offres",
   "Estimate based on your recorded prepaid pay-as-you-go usage and the plan's published monthly price; plan usage limits may apply. Ask your workspace administrator to switch you to a plan.":
     "Estimation basée sur votre usage prépayé enregistré et sur le prix mensuel publié de l'offre ; des limites d'usage peuvent s'appliquer. Demandez à l'administrateur de votre espace de vous faire passer sur une offre.",
+  // subscription_offer - off-peak option
+  "Off-peak plan": "Offre heures creuses",
+  "{plan} · {price}/month": "{plan} · {price}/mois",
+  "about {percent} of your peak work moved":
+    "environ {percent} de votre travail en heures pleines déplacé",
+  "Run anything on-peak": "Tout exécuter en heures pleines",
+  "{cost} of usage in {days} days": "{cost} d'usage en {days} jours",
+  "Off-peak hours": "Heures creuses",
+  "Projected usage ({days} days)": "Usage projeté ({days} jours)",
+  "{cost} off-peak": "{cost} en heures creuses",
+  "No timing rules": "Sans contrainte horaire",
+  "{plan} · {price} per month": "{plan} · {price} par mois",
+  "Save {amount} a month by moving some work off-peak":
+    "Économisez {amount} par mois en déplaçant une partie du travail en heures creuses",
+  "Your last {days} days cost {cost}; moving about {percent} of your peak work off-peak fits the {plan} plan at {price}/month.":
+    "Vos {days} derniers jours ont coûté {cost} ; en déplaçant environ {percent} de votre travail en heures pleines vers les heures creuses, l'offre {plan} à {price}/mois suffit.",
+  "Two ways to lower your usage costs": "Deux façons de réduire vos coûts d'usage",
+  "{greeting} over the last {days} days your pay-as-you-go usage used {cost} of prepaid credit. Moving about {percent} of your on-peak work into the off-peak hours{window} brings that usage to about {projected}, and the {plan} plan at {price}/month then covers it — about {savings} less over the period.{peak} Start the week with your usage costs under control.":
+    "{greeting} sur les {days} derniers jours, votre usage à l'acte a consommé {cost} de crédit prépayé. En déplaçant environ {percent} de votre travail en heures pleines vers les heures creuses{window}, cet usage revient à environ {projected}, et l'offre {plan} à {price}/mois le couvre alors — environ {savings} de moins sur la période.{peak} Commencez la semaine en gardant vos coûts d'usage sous contrôle.",
+  " If you would rather keep every request on-peak, the {peakPlan} plan at {peakPrice}/month is sized for that with no timing rules.":
+    " Si vous préférez garder toutes vos requêtes en heures pleines, l'offre {peakPlan} à {peakPrice}/mois est dimensionnée pour cela, sans contrainte horaire.",
+  "Compare the plans": "Comparer les offres",
+  "Estimates use your recorded prepaid usage, the operator's off-peak rate card and the plan's published monthly price; the lower rate only applies while your work actually runs inside the off-peak window, and plan usage limits may apply. Ask your workspace administrator to switch you to a plan.":
+    "Les estimations reposent sur votre usage prépayé enregistré, la grille heures creuses de l'opérateur et le prix mensuel publié de l'offre ; le tarif réduit ne s'applique que si votre travail s'exécute réellement dans la plage heures creuses, et des limites d'usage peuvent s'appliquer. Demandez à l'administrateur de votre espace de vous faire passer sur une offre.",
+
   // yearly_recap
   "Your MultiVibe year in review": "Votre année MultiVibe en revue",
   "{requests} requests, {tokens} tokens and {days} active days in {year}.":
