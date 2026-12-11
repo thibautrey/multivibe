@@ -391,6 +391,29 @@ export function createMarketplaceApp(options: MarketplaceAppOptions): express.Ex
     }
   });
 
+  instanceRouter.get("/subscriptions", (req, res) => {
+    const instance = req.instance as Instance;
+    const userRef = typeof req.query.userRef === "string" ? req.query.userRef : "";
+    res.setHeader("cache-control", "no-store");
+    if (userRef) {
+      res.json({ subscription: broker.subscriptionFor(instance, userRef) ?? null });
+      return;
+    }
+    res.json({ subscriptions: broker.listSubscriptions(instance) });
+  });
+
+  instanceRouter.post("/subscriptions/:id/cancel", idempotency, async (req, res) => {
+    try {
+      const subscription = await broker.cancelSubscription(
+        req.instance as Instance,
+        String(req.params.id ?? ""),
+      );
+      res.json({ subscription });
+    } catch (error) {
+      return sendError(res, error);
+    }
+  });
+
   instanceRouter.get("/events", (req, res) => {
     const after = Number(req.query.after ?? 0);
     const limit = Number(req.query.limit ?? 100);

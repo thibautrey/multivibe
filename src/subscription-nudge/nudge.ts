@@ -386,7 +386,7 @@ export function subscriptionNudgeLinks(
   const base = baseUrl(appUrl);
   return {
     appUrl: base,
-    plansUrl: `${base}/?tab=pricing`,
+    plansUrl: `${base}/?tab=billing`,
     unsubscribeUrl: `${base}/unsubscribe/subscription-offers?token=${encodeURIComponent(token)}`,
   };
 }

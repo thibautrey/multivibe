@@ -76,6 +76,22 @@ export type StripeInvoice = {
   hosted_invoice_url?: string;
   invoice_pdf?: string;
   status?: string;
+  subscription?: string;
+  amount_paid?: number;
+  currency?: string;
+  /** "subscription_create", "subscription_cycle", "subscription_update"… */
+  billing_reason?: string;
+};
+
+/** The fields of a Stripe subscription the broker actually needs. */
+export type StripeSubscription = {
+  id: string;
+  status: string;
+  customer?: string;
+  /** Stripe moved this to the subscription item in recent API versions. */
+  current_period_end?: number;
+  cancel_at_period_end?: boolean;
+  canceled_at?: number;
 };
 
 export type StripeRefund = {
@@ -161,6 +177,15 @@ export interface StripeGateway {
     invoiceId: string,
     stripeAccountId?: string,
   ): Promise<StripeInvoice>;
+  retrieveSubscription(
+    subscriptionId: string,
+    stripeAccountId?: string,
+  ): Promise<StripeSubscription>;
+  updateSubscription(
+    subscriptionId: string,
+    input: { cancelAtPeriodEnd: boolean },
+    stripeAccountId?: string,
+  ): Promise<StripeSubscription>;
   createRefund(
     input: CreateRefundInput,
     stripeAccountId: string | undefined,
@@ -519,7 +544,41 @@ export class StripeRestClient implements StripeGateway {
         ? { invoice_pdf: payload.invoice_pdf }
         : {}),
       ...(typeof payload.status === "string" ? { status: payload.status } : {}),
+      ...(typeof payload.subscription === "string" ? { subscription: payload.subscription } : {}),
+      ...(typeof payload.amount_paid === "number" ? { amount_paid: payload.amount_paid } : {}),
+      ...(typeof payload.currency === "string" ? { currency: payload.currency } : {}),
+      ...(typeof payload.billing_reason === "string"
+        ? { billing_reason: payload.billing_reason }
+        : {}),
     };
+  }
+
+  async retrieveSubscription(
+    subscriptionId: string,
+    stripeAccountId?: string,
+  ): Promise<StripeSubscription> {
+    const payload = await this.request<Record<string, unknown>>(
+      "GET",
+      `/v1/subscriptions/${encodeURIComponent(subscriptionId)}`,
+      { stripeAccount: stripeAccountId },
+    );
+    return normalizeSubscription(payload, subscriptionId);
+  }
+
+  async updateSubscription(
+    subscriptionId: string,
+    input: { cancelAtPeriodEnd: boolean },
+    stripeAccountId?: string,
+  ): Promise<StripeSubscription> {
+    const payload = await this.request<Record<string, unknown>>(
+      "POST",
+      `/v1/subscriptions/${encodeURIComponent(subscriptionId)}`,
+      {
+        stripeAccount: stripeAccountId,
+        body: { cancel_at_period_end: input.cancelAtPeriodEnd },
+      },
+    );
+    return normalizeSubscription(payload, subscriptionId);
   }
 
   async createRefund(
@@ -579,6 +638,32 @@ function normalizePaymentIntent(payload: Record<string, unknown>): StripePayment
           },
         }
       : {}),
+  };
+}
+
+function normalizeSubscription(
+  payload: Record<string, unknown>,
+  fallbackId: string,
+): StripeSubscription {
+  // Stripe has moved `current_period_end` onto the subscription item in recent
+  // API versions, so read both shapes.
+  const items = (payload.items ?? {}) as Record<string, unknown>;
+  const firstItem = Array.isArray(items.data)
+    ? ((items.data as Record<string, unknown>[])[0] ?? {})
+    : {};
+  const periodEnd =
+    typeof payload.current_period_end === "number"
+      ? payload.current_period_end
+      : typeof firstItem.current_period_end === "number"
+        ? firstItem.current_period_end
+        : undefined;
+  return {
+    id: String(payload.id ?? fallbackId),
+    status: String(payload.status ?? "unknown"),
+    ...(typeof payload.customer === "string" ? { customer: payload.customer } : {}),
+    ...(periodEnd !== undefined ? { current_period_end: periodEnd } : {}),
+    cancel_at_period_end: payload.cancel_at_period_end === true,
+    ...(typeof payload.canceled_at === "number" ? { canceled_at: payload.canceled_at } : {}),
   };
 }
 

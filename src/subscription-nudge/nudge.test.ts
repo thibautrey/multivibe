@@ -500,7 +500,7 @@ test("an active member with spend above the plan price receives the offer", asyn
   assert.equal(data.planName, "Starter");
   assert.equal(data.planPriceUsd, 5);
   assert.equal(data.savingsUsd, 25);
-  assert.equal(data.ctaUrl, "https://dash.example.test/?tab=pricing");
+  assert.equal(data.ctaUrl, "https://dash.example.test/?tab=billing");
   const links = subscriptionNudgeLinks(
     "https://dash.example.test",
     users[0].subscriptionOffers?.token ?? "",

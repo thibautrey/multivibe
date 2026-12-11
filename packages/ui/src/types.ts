@@ -548,6 +548,8 @@ export type RoutingRule = {
 export type StoreSettings = {
   defaultPassthroughAccountId?: string;
   imageRequestModelOverride?: string;
+  /** Instance language: every account email is rendered in it. */
+  locale?: "en" | "fr";
   anonymousUsageSharingEnabled?: boolean;
   anonymousUsageSharingEnabledAt?: string;
   communityBenchmarksSharingEnabled?: boolean;
@@ -687,7 +689,11 @@ export type DashboardSubscriptionPlanLimits = {
 export type DashboardSubscriptionPlan = {
   id: string;
   name: string;
+  /** Optional illustration shown on the plan card. */
+  imageUrl?: string;
   priceUsd?: number;
+  /** Amount charged per period, in the instance sale currency. */
+  amountCents?: number;
   enabled?: boolean;
   fiveHour?: DashboardSubscriptionPlanLimits;
   week?: DashboardSubscriptionPlanLimits;
@@ -783,6 +789,8 @@ export type DashboardUser = {
   usage: DashboardUserUsage;
   /** Prepaid balance, when the member has one. Never reset by the quota period. */
   walletUsd?: number;
+  /** Unspent allowance carried into this period, when the setting granted one. */
+  carryUsd?: number;
   plan?: DashboardUserPlan;
   allowedModels?: string[];
   quotaWindows?: DashboardUserQuotaWindowState[];
@@ -877,6 +885,38 @@ export type DashboardPayment = {
   invoicePdf?: string;
 };
 
+export type DashboardMemberPlanLimits = {
+  creditUsd?: number;
+  maxTokens?: number;
+  maxRequests?: number;
+};
+
+/** A plan a member can buy, as the instance publishes it. */
+export type DashboardMemberPlan = {
+  id: string;
+  name: string;
+  /** Optional illustration shown on the plan card. */
+  imageUrl?: string;
+  priceUsd?: number;
+  /** Amount charged per period, in the instance sale currency. */
+  amountCents?: number;
+  fiveHour?: DashboardMemberPlanLimits;
+  week?: DashboardMemberPlanLimits;
+};
+
+/** The member's recurring subscription, mirroring the broker state. */
+export type DashboardMemberSubscription = {
+  id: string;
+  planRef: string;
+  status: "active" | "past_due" | "unpaid" | "incomplete" | "canceled";
+  cancelAtPeriodEnd: boolean;
+  currentPeriodEnd?: number;
+  interval: "month" | "year";
+  amountCents: number;
+  currency: string;
+  paidPeriods: number;
+};
+
 export type DashboardMemberBilling = {
   enabled: boolean;
   connected: boolean;
@@ -884,6 +924,8 @@ export type DashboardMemberBilling = {
   walletUsd: number;
   remainingCreditUsd?: number;
   packs: DashboardPaymentPack[];
+  plans?: DashboardMemberPlan[];
+  subscription?: DashboardMemberSubscription | null;
   payments: DashboardPayment[];
   connect: DashboardConnectStatus;
   /** Card the broker keeps for an off-session auto top-up, when known. */
@@ -898,6 +940,8 @@ export type DashboardPaymentsSettings = {
   chargeMode?: "direct" | "destination";
   currency: string;
   packs: DashboardPaymentPack[];
+  /** Subscription credit rollover, configured by the administrator. */
+  carryOverUnusedCredits?: boolean;
   lastEventCursor?: number;
   lastSyncAt?: number;
   connect?: DashboardConnectStatus;
@@ -963,6 +1007,8 @@ export type DashboardEmailNotifications = {
   };
   pendingGoogle: boolean;
   updatedAt?: number;
+  /** Instance language for outgoing email; the panel edits it here. */
+  language?: { current: "en" | "fr"; available: readonly ("en" | "fr")[] };
   /** Exact URI to register in Google Cloud for the OAuth client. */
   redirectUri: string;
   effective: { kind: "smtp" | "gmail"; ready: boolean };

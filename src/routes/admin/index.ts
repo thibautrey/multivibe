@@ -2007,7 +2007,17 @@ export function createAdminRouter(options: AdminRoutesOptions) {
       anonymousUsageSharingEnabled?: boolean;
       communityBenchmarksSharingEnabled?: boolean;
       adminTokenLogin?: "auto" | "enabled" | "disabled";
+      locale?: "en" | "fr";
     } = {};
+
+    // Instance language: every account email is rendered in it, so one setting
+    // here is enough for the whole workspace. English is the source language.
+    if ("locale" in body) {
+      if (body.locale !== "en" && body.locale !== "fr") {
+        return res.status(400).json({ error: "locale must be en or fr" });
+      }
+      patch.locale = body.locale;
+    }
 
     if ("adminTokenLogin" in body) {
       const mode = normalizeAdminTokenLoginMode(body.adminTokenLogin);

@@ -1910,6 +1910,19 @@ tbody tr:hover {
   background: var(--panel);
 }
 
+.plan-illustration {
+  display: block;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  object-fit: cover;
+  border-radius: calc(var(--radius-panel) - 8px);
+  background: var(--panel);
+}
+
+.plan-illustration-empty {
+  background: linear-gradient(135deg, rgba(9, 20, 17, 0.05), rgba(9, 20, 17, 0.02));
+}
+
 .plan-card-head {
   display: flex;
   align-items: center;
