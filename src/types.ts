@@ -345,6 +345,24 @@ export type SystemOneSettings = {
   models?: Record<string, SystemOneModelProfile>;
 };
 
+/**
+ * A reference profile used to answer "what would these same tokens have emitted
+ * elsewhere": the grid the other provider runs on, and its energy per 1k tokens.
+ */
+export type CarbonComparisonProfile = {
+  id: string;
+  label: string;
+  /** European grid code, resolved to the saved daily intensity. */
+  country: string;
+  whPerThousandTokens: number;
+};
+
+export type CarbonComparisonSettings = {
+  profiles: CarbonComparisonProfile[];
+  /** Served model id → profile id. Unmapped models are not compared. */
+  models: Record<string, string>;
+};
+
 export type StoreSettings = {
   /** Legacy admin-token sign-in policy; absent means `auto`. */
   adminTokenLogin?: AdminTokenLoginMode;
@@ -357,6 +375,8 @@ export type StoreSettings = {
   modelBilling?: Record<string, ModelBillingRate>;
   /** System One profiles, read by the Rust edge. */
   systemOne?: SystemOneSettings;
+  /** Reference profiles and per-model equivalents for the weekly recap. */
+  carbonComparisons?: CarbonComparisonSettings;
   /** Administrator-defined subscription plans, offered as presets on members. */
   subscriptionPlans?: SubscriptionPlan[];
   /** Optional weekly off-peak calendar, evaluated in its own timezone. */

@@ -112,6 +112,20 @@ export type CarbonSummary = {
   };
 };
 
+export type CarbonComparisonProfile = {
+  id: string;
+  label: string;
+  country: string;
+  whPerThousandTokens: number;
+};
+
+/** Reference providers the weekly recap compares against, and their mappings. */
+export type CarbonComparisons = {
+  profiles: CarbonComparisonProfile[];
+  /** Served model id → profile id. */
+  models: Record<string, string>;
+};
+
 export type CarbonCountryRow = {
   code: string;
   name: string;

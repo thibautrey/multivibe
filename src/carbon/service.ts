@@ -123,6 +123,26 @@ export type CarbonSummaryAccountDay = {
   source: "snapshot" | "rollup";
 };
 
+export type CarbonAccountFootprint = {
+  accountId: string;
+  country: string;
+  basis: CarbonEnergyBasis;
+  tokens: number;
+  energyKwh: number;
+  gramsPerKwh: number;
+  /** Snapshots averaged into the intensity (1 when it fell back to a single day). */
+  intensityDays: number;
+  co2Grams: number;
+};
+
+export type CarbonWeekFootprint = {
+  from: string;
+  to: string;
+  days: number;
+  accounts: CarbonAccountFootprint[];
+  totals: { co2Grams: number; energyKwh: number; tokens: number };
+};
+
 export type CarbonSummaryDay = {
   date: string;
   co2Grams: number;
@@ -533,6 +553,76 @@ export class CarbonService {
         missingIntensity: missingIntensity.slice(0, 50),
       },
     };
+  }
+
+  /**
+   * Mean saved intensity of one grid over a window.
+   *
+   * A weekly recap spans several snapshots; averaging them keeps the comparison
+   * honest when a grid moves during the week. Falls back to the latest saved
+   * day at or before the window when the period itself has no snapshot.
+   */
+  averageIntensity(country: string, from: string, to: string): { gramsPerKwh: number; days: number; from: string; to: string } | null {
+    const rows = this.store
+      .listIntensity({ country, from, to, limit: 400 })
+      .filter((row) => row.date >= from && row.date <= to);
+    if (rows.length === 0) {
+      const latest = this.store.latestByCountry(to).find((row) => row.country === country);
+      return latest ? { gramsPerKwh: latest.gramsPerKwh, days: 1, from: latest.date, to: latest.date } : null;
+    }
+    const gramsPerKwh = rows.reduce((sum, row) => sum + row.gramsPerKwh, 0) / rows.length;
+    return { gramsPerKwh, days: rows.length, from: rows[rows.length - 1].date, to: rows[0].date };
+  }
+
+  /**
+   * Footprint of every configured runtime over a window, without per-day detail.
+   *
+   * The weekly recap only knows a member's week totals, so the token basis is
+   * priced with the window's mean intensity; the daily summary keeps the exact
+   * per-day figures. Runtimes whose grid has no saved snapshot are omitted —
+   * never priced at zero.
+   */
+  weekFootprint(input: {
+    accounts: Account[];
+    from: string;
+    to: string;
+    /** Tokens served by each account over the window, all members included. */
+    tokensByAccount: Map<string, number>;
+  }): CarbonWeekFootprint {
+    const days = Math.max(1, dateKeyRange(input.from, input.to).length);
+    const accounts: CarbonAccountFootprint[] = [];
+    for (const account of input.accounts) {
+      if (!accountSupportsCarbon(account)) continue;
+      const country = normalizeCarbonCountry(account.carbon?.country);
+      if (!country) continue;
+      const wh = Number(account.carbon?.whPerThousandTokens);
+      const tokenBasis = Number.isFinite(wh) && wh > 0;
+      const dailyEnergy = Number(account.carbon?.energyKwhPerDay);
+      const dailyBasis = !tokenBasis && Number.isFinite(dailyEnergy) && dailyEnergy > 0;
+      if (!tokenBasis && !dailyBasis) continue;
+      const intensity = this.averageIntensity(country, input.from, input.to);
+      if (!intensity) continue;
+      const tokens = Math.max(0, Math.round(input.tokensByAccount.get(account.id) ?? 0));
+      const energyKwh = tokenBasis
+        ? (tokens / 1000) * wh / 1000
+        : dailyEnergy * days;
+      accounts.push({
+        accountId: account.id,
+        country,
+        basis: tokenBasis ? "tokens" : "daily-energy",
+        tokens,
+        energyKwh,
+        gramsPerKwh: intensity.gramsPerKwh,
+        intensityDays: intensity.days,
+        co2Grams: energyKwh * intensity.gramsPerKwh,
+      });
+    }
+    const totals = {
+      co2Grams: accounts.reduce((sum, entry) => sum + entry.co2Grams, 0),
+      energyKwh: accounts.reduce((sum, entry) => sum + entry.energyKwh, 0),
+      tokens: accounts.reduce((sum, entry) => sum + entry.tokens, 0),
+    };
+    return { from: input.from, to: input.to, days, accounts, totals };
   }
 
   /** Latest saved snapshot per grid, cheapest first. */

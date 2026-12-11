@@ -53,3 +53,20 @@
   .carbon-section { padding: 18px; }
   .carbon-metric strong { font-size: 20px; }
 }
+
+/* Provider comparison editor: profiles, then the model → profile mapping. */
+.carbon-comparison-profiles { display: grid; gap: 10px; }
+.carbon-comparison-profile { display: grid; grid-template-columns: minmax(0, 2fr) minmax(160px, 1fr) 130px auto; align-items: end; gap: 10px; }
+.carbon-comparison-field { display: grid; gap: 5px; color: var(--muted); font-size: 12px; font-weight: 700; }
+.carbon-comparison-remove { align-self: end; }
+.carbon-comparison-actions { display: flex; justify-content: flex-start; }
+.carbon-comparison-models { display: grid; gap: 10px; border-top: 1px solid var(--border); padding-top: 14px; }
+.carbon-comparison-models h4 { margin: 0; }
+.carbon-comparison-models p { margin: 0; color: var(--muted); font-size: 12px; }
+.carbon-comparison-mapping { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 2fr) auto; align-items: center; gap: 10px; }
+.carbon-comparison-mapping .mono { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (max-width: 820px) {
+  .carbon-comparison-profile { grid-template-columns: 1fr 1fr; }
+  .carbon-comparison-remove { grid-column: 1 / -1; justify-self: start; }
+  .carbon-comparison-mapping { grid-template-columns: 1fr; }
+}

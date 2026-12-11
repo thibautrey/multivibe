@@ -172,6 +172,13 @@ const FR_CATALOG: Record<string, string> = {
   "{day} · {requests}": "{day} · {requests}",
   "#{rank} of {total}": "#{rank} sur {total}",
   "ahead of {percent}% of members": "devant {percent} % des membres",
+  // weekly_digest — carbon footprint
+  "Carbon footprint": "Empreinte carbone",
+  "{rate} of your tokens ran on a hosted runtime":
+    "{rate} de vos jetons ont tourné sur un runtime hébergé",
+  "Same tokens on {provider}": "Les mêmes jetons chez {provider}",
+  "+{count} other provider": "+{count} autre fournisseur",
+  "+{count} other providers": "+{count} autres fournisseurs",
   // subscription_offer
   "the subscription plan": "l'abonnement",
   "Last {days} days": "{days} derniers jours",
@@ -292,6 +299,22 @@ export function emailPercent(locale: EmailLocale, value: number): string {
   }).format(bounded);
   // French typography separates the number and the percent sign with a space.
   return locale === "fr" ? `${digits} %` : `${digits}%`;
+}
+
+/**
+ * Grams of CO₂e, switching to kilograms above 1 kg so a busy week stays
+ * readable. The unit keeps a narrow no-break space, French typography included.
+ */
+export function emailGrams(locale: EmailLocale, value: number): string {
+  if (!Number.isFinite(value) || value < 0) return "—";
+  if (value >= 1000) {
+    const kilograms = new Intl.NumberFormat(intlTag(locale), { maximumFractionDigits: 2 }).format(value / 1000);
+    return `${kilograms} kg CO₂e`;
+  }
+  const grams = new Intl.NumberFormat(intlTag(locale), {
+    maximumFractionDigits: value < 10 ? 1 : 0,
+  }).format(value);
+  return `${grams} g CO₂e`;
 }
 
 export function emailLatency(locale: EmailLocale, value: number): string {
