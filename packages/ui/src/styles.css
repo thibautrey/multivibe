@@ -4140,6 +4140,12 @@ body:has(> .modal-backdrop) {
   backdrop-filter: blur(16px);
 }
 
+/* The carbon view carries its own window controls: the trace filters below
+   would look actionable while changing nothing. */
+.workspace-tracing .trace-workspace-header-solo .trace-workspace-controls {
+  display: none;
+}
+
 .workspace-tracing .chart-wrap {
   min-height: 230px;
 }

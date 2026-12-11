@@ -216,11 +216,12 @@ export function CarbonTab({ api, onNavigate }: CarbonTabProps) {
   const hasRuntimes = runtimes.length > 0;
 
   return (
-    <section className="carbon-page" aria-labelledby="carbon-title" aria-busy={loading}>
+    <section className="carbon-page" aria-labelledby="carbon-eyebrow" aria-busy={loading}>
       <header className="carbon-hero panel">
         <div>
-          <span className="carbon-eyebrow">{t("Estimated footprint")}</span>
-          <h2 id="carbon-title">{t("Carbon")}</h2>
+          {/* The Activity tab already names this view, so the pane opens on the
+              number itself instead of repeating a page title. */}
+          <span className="carbon-eyebrow" id="carbon-eyebrow">{t("Estimated footprint")}</span>
           <p>
             {t("Every day MultiVibe saves the production mix and the CO₂e intensity of each European grid. A self-hosted runtime then turns its daily energy estimate into grams of CO₂e per million tokens it serves.")}
           </p>
