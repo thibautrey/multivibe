@@ -104,8 +104,19 @@ export type CarbonSummary = {
     basis: CarbonEnergyBasis;
     energyKwhPerDay: number | null;
     whPerThousandTokens: number | null;
+    host?: string | null;
   }>;
-  unconfigured: Array<{ accountId: string; provider: string | null; email?: string; reason: string }>;
+  unconfigured: Array<{
+    accountId: string;
+    provider: string | null;
+    email?: string;
+    reason: string;
+    host?: string | null;
+    country?: string | null;
+    tokens?: number;
+    machineAccountId?: string;
+    machineLabel?: string;
+  }>;
   snapshots: { latestDate?: string; missingIntensity: Array<{ accountId: string; date: string }> };
   status?: {
     countries: number;

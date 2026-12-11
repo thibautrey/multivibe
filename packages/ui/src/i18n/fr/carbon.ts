@@ -1,4 +1,22 @@
 const catalog: Record<string, string> = {
+  "Every local runtime is listed here. Set its grid and one energy value to price it; cloud providers stay out because their grid is not ours.":
+    "Tous vos runtimes locaux sont listés ici. Indiquez leur réseau et une valeur d'énergie pour les chiffrer ; les fournisseurs cloud restent exclus, leur réseau n'étant pas le nôtre.",
+  "No local runtime yet. Add an OpenAI-compatible runtime under Providers and its grid appears here.":
+    "Aucun runtime local pour l'instant. Ajoutez un runtime compatible OpenAI dans Fournisseurs et son réseau apparaîtra ici.",
+  "Daily energy (kWh/day)": "Énergie quotidienne (kWh/jour)",
+  "Select a grid": "Choisir un réseau",
+  "Save": "Enregistrer",
+  "Set its own value": "Saisir sa propre valeur",
+  "One runtime per machine carries its draw: leave this empty if another row already does.":
+    "Un seul runtime par machine porte sa consommation : laissez vide si une autre ligne s'en charge déjà.",
+  "Counted once per machine": "Compté une fois par machine",
+  "Already counted with {runtime}": "Déjà compté avec {runtime}",
+  "Also counts {runtime} on this machine": "Compte aussi {runtime} sur cette machine",
+  "Also counts {count} runtimes on this machine": "Compte aussi {count} runtimes sur cette machine",
+  "Runtime saved. The next snapshot prices it.": "Runtime enregistré. Le prochain relevé le chiffrera.",
+  "The runtime could not be saved.": "Le runtime n'a pas pu être enregistré.",
+  "{count} cloud providers stay out of the estimate": "{count} fournisseurs cloud restent hors de l'estimation",
+  "No grid data is available for a cloud provider.": "Aucune donnée de réseau n'est disponible pour un fournisseur cloud.",
   // Tab and hero
   "Grid intensity and runtime emissions": "Intensité du réseau et émissions des runtimes",
   "Estimated footprint": "Empreinte estimée",

@@ -184,8 +184,26 @@ export type CarbonSummary = {
     /** Flat daily estimate, or the average day implied by the efficiency. */
     energyKwhPerDay: number | null;
     whPerThousandTokens: number | null;
+    /** Machine the runtime answers on, when its URL names one. */
+    host: string | null;
   }>;
-  unconfigured: Array<{ accountId: string; provider: string | null; email?: string; reason: string }>;
+  /**
+   * Local runtimes the report cannot price yet. They carry everything the UI
+   * needs to prefill an editor: the host they share, the grid already chosen for
+   * them, the tokens they moved and, when another runtime on the same machine is
+   * already priced, who owns that count.
+   */
+  unconfigured: Array<{
+    accountId: string;
+    provider: string | null;
+    email?: string;
+    reason: string;
+    host?: string | null;
+    country?: string | null;
+    tokens?: number;
+    machineAccountId?: string;
+    machineLabel?: string;
+  }>;
   snapshots: {
     latestDate?: string;
     missingIntensity: Array<{ accountId: string; date: string }>;
@@ -426,17 +444,32 @@ export class CarbonService {
     const today = utcDateKey(this.now());
     const runtimes: CarbonSummary["runtimes"] = [];
     const unconfigured: CarbonSummary["unconfigured"] = [];
+    const tokensFor = (accountId: string) => {
+      let sum = 0;
+      for (const day of input.tokens.get(accountId)?.values() ?? []) sum += Math.max(0, day.total);
+      return sum;
+    };
     for (const account of input.accounts) {
       const provider = account.provider ?? null;
+      const host = accountHost(account);
+      const chosenCountry = normalizeCarbonCountry(account.carbon?.country);
       if (!accountSupportsCarbon(account)) {
         unconfigured.push({ accountId: account.id, provider, email: account.email, reason: "cloud-provider" });
         continue;
       }
-      const country = normalizeCarbonCountry(account.carbon?.country);
-      if (!country) {
-        unconfigured.push({ accountId: account.id, provider, email: account.email, reason: "missing-country" });
+      if (!chosenCountry) {
+        unconfigured.push({
+          accountId: account.id,
+          provider,
+          email: account.email,
+          reason: "missing-country",
+          host,
+          country: null,
+          tokens: tokensFor(account.id),
+        });
         continue;
       }
+      const country = chosenCountry;
       // A measured efficiency beats a flat estimate: the runtime then pays for
       // the tokens it actually served, not for being switched on.
       const wh = Number(account.carbon?.whPerThousandTokens);
@@ -444,13 +477,22 @@ export class CarbonService {
       const dailyEnergy = Number(account.carbon?.energyKwhPerDay);
       const dailyBasis = !tokenBasis && Number.isFinite(dailyEnergy) && dailyEnergy > 0;
       if (!tokenBasis && !dailyBasis) {
-        unconfigured.push({ accountId: account.id, provider, email: account.email, reason: "missing-energy" });
+        unconfigured.push({
+          accountId: account.id,
+          provider,
+          email: account.email,
+          reason: "missing-energy",
+          host,
+          country,
+          tokens: tokensFor(account.id),
+        });
         continue;
       }
       runtimes.push({
         accountId: account.id,
         provider,
         email: account.email,
+        host,
         country,
         countryName: carbonCountryName(country),
         basis: tokenBasis ? "tokens" : "daily-energy",
@@ -459,6 +501,24 @@ export class CarbonService {
       });
     }
 
+    // A machine is priced once: its other runtimes inherit the count instead of
+    // asking the administrator to enter the same draw again.
+    const pricedByHost = new Map<string, { accountId: string; label: string }>();
+    for (const runtime of runtimes) {
+      if (runtime.host && !pricedByHost.has(runtime.host)) {
+        pricedByHost.set(runtime.host, {
+          accountId: runtime.accountId,
+          label: runtime.email || runtime.accountId,
+        });
+      }
+    }
+    for (const entry of unconfigured) {
+      if (entry.reason === "cloud-provider" || !entry.host) continue;
+      const owner = pricedByHost.get(entry.host);
+      if (!owner || owner.accountId === entry.accountId) continue;
+      entry.machineAccountId = owner.accountId;
+      entry.machineLabel = owner.label;
+    }
     const savedRollups = input.persist === false
       ? []
       : this.store.listRuntimeEmissions({ from, to }).filter((row) => row.date < today);
@@ -691,6 +751,18 @@ export class CarbonService {
       mixMwh: row.mixMwh,
       generationMwh: row.generationMwh,
     }));
+  }
+}
+
+/** Hostname behind a runtime URL, tolerating a missing scheme and a port. */
+export function accountHost(account: { baseUrl?: string | null }): string | null {
+  const raw = String(account.baseUrl ?? "").trim();
+  if (!raw) return null;
+  const candidate = raw.includes("://") ? raw : `http://${raw}`;
+  try {
+    return new URL(candidate).hostname || null;
+  } catch {
+    return null;
   }
 }
 

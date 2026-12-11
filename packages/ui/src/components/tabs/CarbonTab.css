@@ -24,6 +24,17 @@
 .carbon-table td small { display: block; color: var(--muted); font-size: 11px; margin-top: 3px; }
 .carbon-table tr:last-child td { border-bottom: 0; }
 .carbon-empty { margin: 0; padding: 26px; border: 1px dashed var(--border); border-radius: 12px; color: var(--muted); text-align: center; }
+.carbon-runtime-pending { background: color-mix(in srgb, var(--primary) 4%, var(--panel)); }
+.carbon-runtime-editor { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.carbon-runtime-editor select,
+.carbon-runtime-editor input { min-width: 84px; padding: 5px 8px; font-size: 12px; }
+.carbon-runtime-editor input { width: 92px; font-variant-numeric: tabular-nums; }
+.carbon-reveal { padding: 4px 9px; font-size: 12px; }
+.carbon-runtime-editor .btn { padding: 5px 10px; font-size: 12px; }
+.carbon-shared-host { color: var(--muted); font-size: 11px; }
+.carbon-notice { margin: 10px 0 0; color: var(--success, #1f9d55); font-size: 13px; }
+.carbon-error { margin: 10px 0 0; color: var(--danger, #b42318); font-size: 13px; }
+.carbon-table select { max-width: 190px; }
 .carbon-unconfigured { border-top: 1px solid var(--border); padding-top: 12px; }
 .carbon-unconfigured summary { cursor: pointer; font-weight: 700; color: var(--muted); }
 .carbon-unconfigured ul { display: grid; gap: 6px; margin: 12px 0 0; padding-left: 18px; }
