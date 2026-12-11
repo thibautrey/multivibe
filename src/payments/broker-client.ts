@@ -52,6 +52,22 @@ export type BrokerPayment = {
   invoicePdf?: string;
 };
 
+export type BrokerSubscription = {
+  id: string;
+  userRef: string;
+  planRef: string;
+  status: "active" | "past_due" | "unpaid" | "incomplete" | "canceled";
+  cancelAtPeriodEnd: boolean;
+  currentPeriodEnd?: number;
+  interval: "month" | "year";
+  amountCents: number;
+  currency: string;
+  paidPeriods: number;
+  createdAt: number;
+  updatedAt: number;
+  canceledAt?: number;
+};
+
 export type BrokerEvent = {
   seq: number;
   type: string;
@@ -261,6 +277,23 @@ export class BrokerClient {
 
   async listPayments(since = 0, limit = 100): Promise<{ payments: BrokerPayment[] }> {
     return this.call("GET", `/v1/payments?since=${since}&limit=${limit}`);
+  }
+
+  async subscription(
+    userRef: string,
+  ): Promise<{ subscription: BrokerSubscription | null }> {
+    return this.call(
+      "GET",
+      `/v1/subscriptions?userRef=${encodeURIComponent(userRef)}`,
+    );
+  }
+
+  async cancelSubscription(subscriptionId: string): Promise<{ subscription: BrokerSubscription }> {
+    return this.call(
+      "POST",
+      `/v1/subscriptions/${encodeURIComponent(subscriptionId)}/cancel`,
+      { body: {}, idempotencyKey: `cancel-${subscriptionId}` },
+    );
   }
 
   async listEvents(after: number, limit = 100): Promise<{

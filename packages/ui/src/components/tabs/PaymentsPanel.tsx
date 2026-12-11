@@ -27,7 +27,11 @@ type WindowCapsDraft = { credit: string; tokens: string; requests: string };
 type SubscriptionPlanDraft = {
   id: string;
   name: string;
+  /** Optional illustration URL, empty for none. */
+  image: string;
   price: string;
+  /** Charged amount in the sale currency; empty means "use the USD price". */
+  amount: string;
   enabled: boolean;
   fiveHour: WindowCapsDraft;
   week: WindowCapsDraft;
@@ -285,6 +289,8 @@ function subscriptionPlanDraft(plan: DashboardSubscriptionPlan): SubscriptionPla
     id: plan.id,
     name: plan.name,
     price: plan.priceUsd === undefined ? "" : String(plan.priceUsd),
+    amount: plan.amountCents === undefined ? "" : priceInput(plan.amountCents),
+    image: plan.imageUrl ?? "",
     enabled: plan.enabled !== false,
     fiveHour: windowCapsDraft(plan.fiveHour),
     week: windowCapsDraft(plan.week),
@@ -298,6 +304,10 @@ function planPayload(draft: SubscriptionPlanDraft): Record<string, unknown> {
     name: draft.name.trim(),
     enabled: draft.enabled,
     ...(draft.price.trim() ? { priceUsd: Number(draft.price.replace(",", ".")) } : {}),
+    ...(draft.image.trim() ? { imageUrl: draft.image.trim() } : {}),
+    ...(draft.amount.trim()
+      ? { amountCents: Math.round(Number(draft.amount.replace(",", ".")) * 100) }
+      : {}),
     fiveHour: {
       creditUsd: draft.fiveHour.credit,
       maxTokens: draft.fiveHour.tokens,
@@ -309,6 +319,20 @@ function planPayload(draft: SubscriptionPlanDraft): Record<string, unknown> {
       maxRequests: draft.week.requests,
     },
   };
+}
+
+/** Mirrors the server rule: http(s) URL or a path on this instance. */
+function validPlanImage(value: string): boolean {
+  const url = value.trim();
+  if (!url) return true;
+  if (url.length > 500) return false;
+  if (url.startsWith("/")) return !url.startsWith("//");
+  try {
+    const parsed = new URL(url);
+    return (parsed.protocol === "https:" || parsed.protocol === "http:") && !parsed.username && !parsed.password;
+  } catch {
+    return false;
+  }
 }
 
 function validWindowCaps(caps: WindowCapsDraft): boolean {
@@ -340,6 +364,7 @@ export function PaymentsPanel({ api }: Props) {
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [enabled, setEnabled] = useState(false);
+  const [carryOver, setCarryOver] = useState(false);
   const [currency, setCurrency] = useState("EUR");
   const [packs, setPacks] = useState<PackDraft[]>([]);
   const [plans, setPlans] = useState<SubscriptionPlanDraft[]>([]);
@@ -365,6 +390,7 @@ export function PaymentsPanel({ api }: Props) {
       const data = paymentResult.value;
       setOverview(data);
       setEnabled(data.settings.enabled === true);
+      setCarryOver(data.settings.carryOverUnusedCredits === true);
       setCurrency(data.settings.currency || "EUR");
       setPacks((data.settings.packs ?? []).map(packDraft));
       // A reload must not lose a ticket that is still waiting for approval.
@@ -646,6 +672,18 @@ export function PaymentsPanel({ api }: Props) {
     });
   };
 
+  const toggleCarryOver = (next: boolean) => {
+    setCarryOver(next);
+    void run("carry", async () => {
+      await saveSettings({ carryOverUnusedCredits: next });
+      setNotice(
+        next
+          ? tr("Unused subscription credit now carries over.")
+          : tr("Unused subscription credit expires at the end of the month again."),
+      );
+    });
+  };
+
   const addPack = () => {
     setPacks((current) => [
       ...current,
@@ -669,11 +707,17 @@ export function PaymentsPanel({ api }: Props) {
         const price = draft.price.trim()
           ? Number(draft.price.replace(",", "."))
           : 0;
+        const amount = draft.amount.trim()
+          ? Number(draft.amount.replace(",", "."))
+          : 0;
         return (
           !draft.id.trim() ||
           !draft.name.trim() ||
           !Number.isFinite(price) ||
           price < 0 ||
+          !Number.isFinite(amount) ||
+          amount < 0 ||
+          !validPlanImage(draft.image) ||
           !validWindowCaps(draft.fiveHour) ||
           !validWindowCaps(draft.week)
         );
@@ -698,7 +742,9 @@ export function PaymentsPanel({ api }: Props) {
       {
         id: `plan_${current.length + 1}`,
         name: "",
+        image: "",
         price: "",
+        amount: "",
         enabled: true,
         fiveHour: { ...EMPTY_WINDOW_CAPS },
         week: { ...EMPTY_WINDOW_CAPS },
@@ -1038,6 +1084,22 @@ export function PaymentsPanel({ api }: Props) {
             </p>
           </div>
         </div>
+        <label className="inline payment-settings-switch">
+          <input
+            type="checkbox"
+            checked={carryOver}
+            disabled={Boolean(busy)}
+            onChange={(event) => toggleCarryOver(event.target.checked)}
+          />
+          <span>
+            <strong>{tr("Carry over unused credit")}</strong>
+            <small className="muted">
+              {tr(
+                "A subscriber keeps the monthly credit they did not spend: it is added to the next month's quota, and while it lasts the 5-hour and weekly limits do not apply. It is lost if the subscription ends.",
+              )}
+            </small>
+          </span>
+        </label>
         {plans.length === 0 ? (
           <div className="compact-empty-state">
             <strong>{tr("No plans yet")}</strong>
@@ -1054,6 +1116,12 @@ export function PaymentsPanel({ api }: Props) {
                       {draft.price
                         ? tr("{price} USD / month", { price: draft.price })
                         : tr("No monthly price")}
+                      {draft.amount
+                        ? tr(" · {amount} {currency} charged", {
+                            amount: draft.amount,
+                            currency: settings?.currency ?? "EUR",
+                          })
+                        : null}
                     </small>
                   </div>
                   <label className="inline">
@@ -1088,6 +1156,15 @@ export function PaymentsPanel({ api }: Props) {
                     />
                   </label>
                   <label className="control-field">
+                    <span className="control-label">{tr("Illustration URL (optional)")}</span>
+                    <input
+                      value={draft.image}
+                      placeholder="https://…"
+                      disabled={Boolean(busy)}
+                      onChange={(event) => updatePlan(index, { image: event.target.value })}
+                    />
+                  </label>
+                  <label className="control-field">
                     <span className="control-label">{tr("Monthly price (USD)")}</span>
                     <input
                       type="number"
@@ -1097,6 +1174,22 @@ export function PaymentsPanel({ api }: Props) {
                       placeholder={tr("Optional")}
                       disabled={Boolean(busy)}
                       onChange={(event) => updatePlan(index, { price: event.target.value })}
+                    />
+                  </label>
+                  <label className="control-field">
+                    <span className="control-label">
+                      {tr("Charged per month ({currency})", {
+                        currency: settings?.currency ?? "EUR",
+                      })}
+                    </span>
+                    <input
+                      type="number"
+                      min="0"
+                      step="0.01"
+                      value={draft.amount}
+                      placeholder={tr("Defaults to the USD price")}
+                      disabled={Boolean(busy)}
+                      onChange={(event) => updatePlan(index, { amount: event.target.value })}
                     />
                   </label>
                 </div>

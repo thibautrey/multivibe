@@ -4,7 +4,10 @@ import type {
   PaymentsSettings,
   PublicUser,
   StoreSettings,
+  SubscriptionPlan,
   User,
+  UserPlan,
+  UserSubscriptionState,
 } from "../types.js";
 import { publicUser } from "../users.js";
 import {
@@ -15,6 +18,7 @@ import {
   type BrokerConnectStatus,
   type BrokerEvent,
   type BrokerPayment,
+  type BrokerSubscription,
   type CheckoutRequest,
   type EnrollmentProfile,
 } from "./broker-client.js";
@@ -28,6 +32,7 @@ import {
 import { MARKETPLACE_POLL_INTERVAL_MS, MARKETPLACE_REQUEST_TIMEOUT_MS } from "../config.js";
 import { trimTrailingSlashes } from "../string-utils.js";
 import { autoRechargeSettings } from "../auto-recharge.js";
+import { subscriptionPlanToUserPlan } from "../subscription-plans.js";
 
 export class PaymentsError extends Error {
   constructor(
@@ -71,13 +76,31 @@ export type PublicPayment = {
   invoicePdf?: string;
 };
 
+/** A plan a member may buy, with the amount the broker will charge. */
+export type MemberPlanView = {
+  id: string;
+  name: string;
+  /** Optional illustration shown on the plan card. */
+  imageUrl?: string;
+  /** Display price in USD, matching the offer email. */
+  priceUsd?: number;
+  /** Amount actually charged, in the instance sale currency. */
+  amountCents?: number;
+  fiveHour?: SubscriptionPlan["fiveHour"];
+  week?: SubscriptionPlan["week"];
+};
+
 export type MemberBilling = {
   enabled: boolean;
   connected: boolean;
   currency: string;
   walletUsd: number;
   remainingCreditUsd?: number;
+  /** Unspent allowance carried into this period, when the setting granted one. */
+  carryUsd?: number;
   packs: PaymentPack[];
+  plans: MemberPlanView[];
+  subscription: BrokerSubscription | null;
   payments: PublicPayment[];
   connect: BrokerConnectStatus;
   /** Card the broker keeps for an off-session auto top-up, when known. */
@@ -85,6 +108,35 @@ export type MemberBilling = {
 };
 
 const DEFAULT_PACKS: PaymentPack[] = [];
+
+/**
+ * Amount the broker charges for a plan, in the instance sale currency.
+ * `priceUsd` stays the display price; `amountCents` lets an instance that sells
+ * in another currency charge the right amount instead of reusing the USD label.
+ */
+export function subscriptionChargeCents(plan: SubscriptionPlan): number | undefined {
+  if (Number.isInteger(plan.amountCents) && (plan.amountCents ?? 0) >= 50) {
+    return plan.amountCents;
+  }
+  if (typeof plan.priceUsd === "number" && plan.priceUsd > 0) {
+    return Math.round(plan.priceUsd * 100);
+  }
+  return undefined;
+}
+
+function memberPlanView(plan: SubscriptionPlan): MemberPlanView {
+  return {
+    id: plan.id,
+    name: plan.name,
+    ...(plan.imageUrl ? { imageUrl: plan.imageUrl } : {}),
+    ...(plan.priceUsd !== undefined ? { priceUsd: plan.priceUsd } : {}),
+    ...(subscriptionChargeCents(plan) !== undefined
+      ? { amountCents: subscriptionChargeCents(plan) }
+      : {}),
+    ...(plan.fiveHour ? { fiveHour: plan.fiveHour } : {}),
+    ...(plan.week ? { week: plan.week } : {}),
+  };
+}
 
 function moneyNote(payment: { amountCents: number; currency: string }): string {
   const amount = (payment.amountCents / 100).toFixed(2);
@@ -526,6 +578,137 @@ export class PaymentsService {
     return client.createCheckout(request);
   }
 
+  // --- Subscriptions -------------------------------------------------------
+
+  /** The member's live subscription, read from the broker. */
+  async subscription(user: User): Promise<BrokerSubscription | null> {
+    const settings = await this.settings();
+    if (!settings.enabled) return null;
+    const client = await this.client();
+    const result = await client.subscription(user.id);
+    return result.subscription ?? null;
+  }
+
+  /**
+   * Start a recurring Stripe Checkout for one published plan. The broker owns
+   * the Stripe side; the plan only becomes active from the webhook, never from
+   * the browser redirect.
+   */
+  async subscribe(
+    user: User,
+    planId: string,
+    origin: string,
+  ): Promise<{ url: string; sessionId: string }> {
+    const settings = await this.settings();
+    if (!settings.enabled) {
+      throw new PaymentsError(409, "payments_disabled", "Marketplace billing is disabled.");
+    }
+    if (!settings.connect?.chargesEnabled) {
+      throw new PaymentsError(409, "not_connected", "This instance cannot charge cards yet.");
+    }
+    const plan = ((await this.store.getSettings()).subscriptionPlans ?? []).find(
+      (candidate) => candidate.id === planId && candidate.enabled !== false,
+    );
+    if (!plan) throw new PaymentsError(404, "plan_not_found", "Unknown subscription plan.");
+    const amountCents = subscriptionChargeCents(plan);
+    if (!amountCents) {
+      throw new PaymentsError(400, "plan_not_priced", "This plan has no price yet.");
+    }
+    const existing = await this.subscription(user).catch(() => null);
+    if (existing) {
+      throw new PaymentsError(
+        409,
+        "already_subscribed",
+        "This member already has a subscription.",
+      );
+    }
+    const base = trimTrailingSlashes(origin);
+    const client = await this.client();
+    const checkout: CheckoutRequest = {
+      amountCents,
+      currency: (settings.currency || "EUR").toUpperCase(),
+      userRef: user.id,
+      ...(user.email ? { customerEmail: user.email } : {}),
+      successUrl: `${base}/?tab=billing&checkout=success&session_id={CHECKOUT_SESSION_ID}`,
+      cancelUrl: `${base}/?tab=billing&checkout=cancelled`,
+      kind: "subscription",
+      planRef: plan.id,
+      interval: "month",
+      productName: plan.name,
+    };
+    const session = await client.createCheckout(checkout);
+    return { url: session.url, sessionId: session.sessionId };
+  }
+
+  /** Stop future renewals; the period already paid for stays usable. */
+  async cancelSubscription(user: User): Promise<BrokerSubscription> {
+    const current = await this.subscription(user);
+    if (!current) {
+      throw new PaymentsError(404, "subscription_not_found", "There is no active subscription.");
+    }
+    if (current.status === "canceled") {
+      throw new PaymentsError(409, "subscription_canceled", "This subscription is already canceled.");
+    }
+    const client = await this.client();
+    const result = await client.cancelSubscription(current.id);
+    return result.subscription;
+  }
+
+  /**
+   * Apply one broker subscription event to the member plan. Replaying the same
+   * event rewrites the same plan, so the outbox stays at-least-once safe.
+   */
+  private async applySubscriptionEvent(
+    type: string,
+    payload: Record<string, unknown>,
+  ): Promise<void> {
+    const userId = String(payload.userRef ?? "");
+    const planId = String(payload.planRef ?? "");
+    const subscriptionId = String(payload.id ?? "");
+    if (!userId || !subscriptionId) return;
+    const user = await this.store.findUser(userId);
+    if (!user) return;
+    const now = this.now();
+    const currentPeriodEnd = Number(payload.currentPeriodEnd ?? 0) || undefined;
+    const rawStatus = String(payload.status ?? "active");
+    const status: UserSubscriptionState["status"] = (
+      ["active", "past_due", "unpaid", "incomplete", "canceled"] as const
+    ).includes(rawStatus as UserSubscriptionState["status"])
+      ? (rawStatus as UserSubscriptionState["status"])
+      : "active";
+    const state: UserSubscriptionState = {
+      id: subscriptionId,
+      planId,
+      status,
+      cancelAtPeriodEnd: payload.cancelAtPeriodEnd === true,
+      ...(currentPeriodEnd ? { currentPeriodEnd } : {}),
+      ...(payload.interval === "year" || payload.interval === "month"
+        ? { interval: payload.interval }
+        : {}),
+      ...(typeof payload.amountCents === "number" ? { amountCents: payload.amountCents } : {}),
+      ...(typeof payload.currency === "string" ? { currency: payload.currency } : {}),
+    };
+    const paidPeriodRunning = currentPeriodEnd !== undefined && currentPeriodEnd > now;
+    if (type === "subscription.canceled" && !paidPeriodRunning) {
+      // The subscription ended: the carried remainder is forfeited with it.
+      await this.store.patchUser(userId, { plan: { mode: "usage" }, carryUsd: undefined });
+      return;
+    }
+    const plan = ((await this.store.getSettings()).subscriptionPlans ?? []).find(
+      (candidate) => candidate.id === planId,
+    );
+    if (!plan) {
+      // The plan was removed while the subscription runs: keep the windows the
+      // member still pays for and only track the billing state.
+      if (user.plan?.mode === "subscription") {
+        await this.store.patchUser(userId, { plan: { ...user.plan, subscription: state } });
+      }
+      return;
+    }
+    const next: UserPlan = { ...subscriptionPlanToUserPlan(plan), subscription: state };
+    await this.store.patchUser(userId, { plan: next });
+  }
+
   // --- Events and credit ---------------------------------------------------
 
   async syncEvents(): Promise<{ applied: number; cursor: number }> {
@@ -623,6 +806,13 @@ export class PaymentsService {
         });
         return;
       }
+      case "subscription.activated":
+      case "subscription.updated":
+      case "subscription.renewed":
+      case "subscription.canceled": {
+        await this.applySubscriptionEvent(event.type, payload);
+        return;
+      }
       case "connect.updated": {
         const chargesEnabled = payload.chargesEnabled === true;
         await this.patchSettings({
@@ -714,7 +904,16 @@ export class PaymentsService {
       ...(view.usage.remainingCreditUsd !== undefined
         ? { remainingCreditUsd: view.usage.remainingCreditUsd }
         : {}),
+      ...(view.carryUsd !== undefined ? { carryUsd: view.carryUsd } : {}),
       packs: settings.enabled ? await this.listPacks() : [],
+      plans: settings.enabled
+        ? ((await this.store.getSettings()).subscriptionPlans ?? [])
+            .filter((plan) => plan.enabled !== false)
+            .map(memberPlanView)
+        : [],
+      subscription: settings.enabled
+        ? await this.subscription(user).catch(() => null)
+        : null,
       payments: await this.history(user.id).catch(() => []),
       connect: settings.connect ?? emptyConnect(),
       paymentMethod: await this.savedPaymentMethod(user.id),

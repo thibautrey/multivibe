@@ -344,8 +344,14 @@ export function buildQuotaSurface(
   const accounts = accountScope(store, user?.id);
   const state = user ? quotaState(user, now) : undefined;
   const usage = user ? activeUsage(user, now) : undefined;
+  // A carried balance widens the period allowance the surface reports; it is
+  // spent before the allowance and it lifts the plan windows.
+  const baseAllowance =
+    user?.quota.creditUsd === undefined
+      ? undefined
+      : user.quota.creditUsd + Math.max(0, user.carryUsd ?? 0);
   const credit = moneyAllowance(
-    user?.quota.creditUsd,
+    baseAllowance,
     usage?.costUsd ?? 0,
     usage && user?.quota.creditUsd !== undefined
       ? grantedCostOf(usage, user.quota.creditUsd)
