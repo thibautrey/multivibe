@@ -173,6 +173,7 @@ import {
   runWeeklyDigest,
   weeklyDigestSchedule,
 } from "./weekly-digest/digest.js";
+import { weeklyCarbonForUser } from "./weekly-digest/carbon.js";
 import {
   findUserByWeeklyDigestToken,
   optOutOfWeeklyDigest,
@@ -1684,6 +1685,38 @@ if (MULTIVIBE_WEEKLY_DIGEST || MULTIVIBE_YEARLY_RECAP || MULTIVIBE_SUBSCRIPTION_
     return config.enabled && hasCompleteMailConfig(config);
   };
 
+  /**
+   * Carbon context of one recap week, built once per run: the footprint of every
+   * configured runtime, and the grid intensities the comparison profiles need.
+   * Returns null when no runtime is configured, which keeps the carbon block out
+   * of every email on an instance that has not opted in.
+   */
+  const weeklyCarbonContext = async (schedule: { sinceMs: number; untilMs: number }) => {
+    if (!queryAnalytics) return null;
+    const settings = await store.getSettings();
+    const accounts = await store.listAccounts();
+    const from = new Date(schedule.sinceMs).toISOString().slice(0, 10);
+    const to = new Date(schedule.untilMs - 1).toISOString().slice(0, 10);
+    const usage = (await queryAnalytics("usage", {
+      sinceMs: schedule.sinceMs,
+      untilMs: schedule.untilMs,
+    })) as { byAccount?: Array<{ accountId: string; tokens?: { total?: number } }> };
+    const tokensByAccount = new Map<string, number>();
+    for (const entry of usage.byAccount ?? []) {
+      if (entry?.accountId) tokensByAccount.set(entry.accountId, Number(entry.tokens?.total) || 0);
+    }
+    const week = carbonService.weekFootprint({ accounts, from, to, tokensByAccount });
+    if (week.accounts.length === 0) return null;
+    const intensityByCountry = new Map<string, number>();
+    for (const entry of week.accounts) intensityByCountry.set(entry.country, entry.gramsPerKwh);
+    for (const profile of settings.carbonComparisons?.profiles ?? []) {
+      if (intensityByCountry.has(profile.country)) continue;
+      const average = carbonService.averageIntensity(profile.country, from, to);
+      if (average) intensityByCountry.set(profile.country, average.gramsPerKwh);
+    }
+    return { week, comparisons: settings.carbonComparisons, intensityByCountry };
+  };
+
   if (MULTIVIBE_WEEKLY_DIGEST) {
     createRecapScheduler({
       label: "Weekly digest",
@@ -1693,6 +1726,9 @@ if (MULTIVIBE_WEEKLY_DIGEST || MULTIVIBE_YEARLY_RECAP || MULTIVIBE_SUBSCRIPTION_
       ready: recapReadiness,
       run: (schedule, at) =>
         recapQueue(async () => {
+          // One carbon context per run: every recipient shares the instance's
+          // per-runtime footprint, only their own token split differs.
+          const carbonContext = weeklyCarbonContext(schedule);
           const result = await runWeeklyDigest({
             store,
             now: at,
@@ -1703,6 +1739,35 @@ if (MULTIVIBE_WEEKLY_DIGEST || MULTIVIBE_YEARLY_RECAP || MULTIVIBE_SUBSCRIPTION_
             send: (user, event) =>
               recapNotifications.notifyUserEvent(store, user.id, event),
             mailReady: recapMailReady,
+            carbon: {
+              forUser: async (userId) => {
+                const context = await carbonContext;
+                if (!context || !queryAnalytics) return undefined;
+                const memberUsage = (await queryAnalytics("usage", {
+                  userId,
+                  sinceMs: schedule.sinceMs,
+                  untilMs: schedule.untilMs,
+                })) as {
+                  byAccount?: Array<{ accountId: string; tokens?: { total?: number } }>;
+                  byModel?: Array<{ model: string; tokens?: { total?: number } }>;
+                };
+                return weeklyCarbonForUser({
+                  week: context.week,
+                  usage: {
+                    byAccount: (memberUsage.byAccount ?? []).map((entry) => ({
+                      accountId: entry.accountId,
+                      tokens: Number(entry.tokens?.total) || 0,
+                    })),
+                    byModel: (memberUsage.byModel ?? []).map((entry) => ({
+                      model: entry.model,
+                      tokens: Number(entry.tokens?.total) || 0,
+                    })),
+                  },
+                  comparisons: context.comparisons,
+                  intensityByCountry: context.intensityByCountry,
+                });
+              },
+            },
             logger: { warn: (message) => console.warn(message) },
           });
           return {

@@ -97,6 +97,17 @@ function demoCarbon(now: number, demoAccounts: Array<{ id: string; provider?: st
       status: { countries: countries.length, days: 30, latestDate: latest, refreshing: false },
     },
     countries: { ok: true, methodology: "production-mix-lifecycle-factors-v1", countries },
+    comparisons: {
+      ok: true,
+      comparisons: {
+        profiles: [
+          { id: "openai-us", label: "OpenAI GPT-5.5 (US grid)", country: "uk", whPerThousandTokens: 1.2 },
+        ],
+        models: { "gpt-5.4": "openai-us" },
+      },
+      availableModels: ["gpt-5.4", "gpt-5.3-codex", "mistral-small-latest"],
+      countries: [],
+    },
     status: { ok: true, status: { countries: countries.length, days: 30, latestDate: latest, refreshing: false } },
   };
 }
@@ -212,6 +223,7 @@ export function createDemoApi(now = Date.now(), workspace: "personal" | "owner" 
       "/admin/carbon/summary": carbon.summary,
       "/admin/carbon/countries": carbon.countries,
       "/admin/carbon/status": carbon.status,
+      "/admin/carbon/comparisons": carbon.comparisons,
       "/admin/team/workspace": {state: workspace === "personal" ? "personal" : "team", role: workspace === "personal" ? null : workspace},
       "/admin/session": { authenticated: true },
       "/admin/me": workspace === "member"

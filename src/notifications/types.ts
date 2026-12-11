@@ -128,6 +128,28 @@ export type NotificationPayloads = {
     tokensRankWeek?: TokenRankSummary;
     /** Position among members by total tokens generated this month. */
     tokensRankMonth?: TokenRankSummary;
+    /**
+     * Estimated carbon footprint of the member's own usage. Present only when
+     * the instance has a configured runtime and a saved grid snapshot.
+     */
+    carbon?: {
+      /** Grams of CO₂e over the covered window. */
+      co2Grams: number;
+      /** Tokens the attribution could price. */
+      tokens: number;
+      /** Share of the member's tokens that ran on a hosted runtime (0..1). */
+      coverageRatio?: number;
+      /**
+       * What the same tokens would have emitted on the administrator's
+       * reference provider. Absent when no model used has an equivalent.
+       */
+      comparison?: {
+        label: string;
+        co2Grams: number;
+        /** Other reference profiles that also took part. */
+        extraProfiles: number;
+      };
+    };
   };
   /**
    * Promotional monthly offer for members still billed pay-as-you-go, showing

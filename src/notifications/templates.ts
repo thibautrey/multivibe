@@ -4,6 +4,7 @@ import {
   emailCount,
   emailCounted,
   emailDate,
+  emailGrams,
   emailGreeting,
   emailLatency,
   emailPercent,
@@ -463,6 +464,46 @@ const TEMPLATES: {
             })
           : busiestDay,
       });
+    }
+    const carbon = data.carbon;
+    if (carbon && Number.isFinite(carbon.co2Grams) && carbon.co2Grams >= 0) {
+      const coverage = carbon.coverageRatio;
+      metrics.push({
+        label: t("Carbon footprint"),
+        value: emailGrams(locale, carbon.co2Grams),
+        ...(typeof coverage === "number" && coverage > 0 && coverage < 0.999
+          ? {
+              hint: t("{rate} of your tokens ran on a hosted runtime", {
+                rate: emailPercent(locale, coverage * 100),
+              }),
+            }
+          : {}),
+      });
+      const comparison = carbon.comparison;
+      if (comparison && Number.isFinite(comparison.co2Grams)) {
+        const delta = carbon.co2Grams > 0
+          ? ((comparison.co2Grams - carbon.co2Grams) / carbon.co2Grams) * 100
+          : 0;
+        const deltaLabel = Math.abs(delta) < 0.5
+          ? ""
+          : `${delta > 0 ? "+" : "−"}${emailPercent(locale, Math.abs(delta))}`;
+        details.push({
+          label: t("Same tokens on {provider}", {
+            provider: shortLabel(comparison.label, 40) || t("another provider"),
+          }),
+          value: [
+            emailGrams(locale, comparison.co2Grams),
+            deltaLabel,
+            comparison.extraProfiles > 0
+              ? comparison.extraProfiles === 1
+                ? t("+{count} other provider", { count: 1 })
+                : t("+{count} other providers", { count: comparison.extraProfiles })
+              : "",
+          ]
+            .filter(Boolean)
+            .join(" · "),
+        });
+      }
     }
     const unsubscribeUrl = safeHttpUrl(data.unsubscribeUrl);
     return {

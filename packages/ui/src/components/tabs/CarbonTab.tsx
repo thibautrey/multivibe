@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useT } from "../../i18n";
 import {
+  CARBON_COUNTRY_OPTIONS,
   carbonSourceLabel,
   formatCarbonGrams,
   formatEfficiency,
@@ -9,6 +10,8 @@ import {
   formatTokenCount,
   intensityBand,
   mixShares,
+  type CarbonComparisonProfile,
+  type CarbonComparisons,
   type CarbonCountryRow,
   type CarbonSummary,
 } from "../../domain/carbon";
@@ -40,18 +43,29 @@ export function CarbonTab({ api, onNavigate }: CarbonTabProps) {
   const [error, setError] = useState("");
   const [refreshing, setRefreshing] = useState(false);
   const [refreshNotice, setRefreshNotice] = useState("");
+  const [comparisons, setComparisons] = useState<CarbonComparisons>({ profiles: [], models: {} });
+  const [availableModels, setAvailableModels] = useState<string[]>([]);
+  const [comparisonModel, setComparisonModel] = useState("");
+  const [comparisonProfile, setComparisonProfile] = useState("");
+  const [comparisonSaving, setComparisonSaving] = useState(false);
+  const [comparisonNotice, setComparisonNotice] = useState("");
+  const [comparisonError, setComparisonError] = useState("");
   const pollTimer = useRef<number | null>(null);
 
   const load = useCallback(async (signal?: AbortSignal) => {
     setLoading(true);
     setError("");
     try {
-      const [summaryResponse, countriesResponse] = await Promise.all([
+      const [summaryResponse, countriesResponse, comparisonsResponse] = await Promise.all([
         api(`carbon/summary?days=${range}`, { signal }),
         api("carbon/countries", { signal }),
+        api("carbon/comparisons", { signal }),
       ]);
       setSummary(summaryResponse as CarbonSummary);
       setCountries((countriesResponse?.countries ?? []) as CarbonCountryRow[]);
+      const loaded = (comparisonsResponse?.comparisons ?? { profiles: [], models: {} }) as CarbonComparisons;
+      setComparisons(loaded);
+      setAvailableModels((comparisonsResponse?.availableModels ?? []) as string[]);
     } catch (cause) {
       if ((cause as Error)?.name === "AbortError") return;
       setError(t("Carbon data could not be loaded. Try refreshing."));
@@ -131,6 +145,67 @@ export function CarbonTab({ api, onNavigate }: CarbonTabProps) {
     } catch {
       setRefreshing(false);
       setError(t("The snapshot could not be started."));
+    }
+  };
+
+  const updateProfile = (id: string, patch: Partial<CarbonComparisonProfile>) =>
+    setComparisons((current) => ({
+      ...current,
+      profiles: current.profiles.map((profile) => (profile.id === id ? { ...profile, ...patch } : profile)),
+    }));
+
+  const addProfile = () =>
+    setComparisons((current) => ({
+      ...current,
+      profiles: [
+        ...current.profiles,
+        { id: `profile-${Date.now().toString(36)}`, label: "", country: "fr", whPerThousandTokens: 1 },
+      ],
+    }));
+
+  const removeProfile = (id: string) =>
+    setComparisons((current) => ({
+      profiles: current.profiles.filter((profile) => profile.id !== id),
+      models: Object.fromEntries(Object.entries(current.models).filter(([, target]) => target !== id)),
+    }));
+
+  const mapModel = () => {
+    if (!comparisonModel || !comparisonProfile) return;
+    setComparisons((current) => ({ ...current, models: { ...current.models, [comparisonModel]: comparisonProfile } }));
+    setComparisonModel("");
+  };
+
+  const unmapModel = (model: string) =>
+    setComparisons((current) => {
+      const models = { ...current.models };
+      delete models[model];
+      return { ...current, models };
+    });
+
+  const saveComparisons = async () => {
+    setComparisonSaving(true);
+    setComparisonNotice("");
+    setComparisonError("");
+    try {
+      const response = await api("carbon/comparisons", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          profiles: comparisons.profiles.map((profile) => ({
+            id: profile.id,
+            label: profile.label.trim(),
+            country: profile.country,
+            whPerThousandTokens: Number(profile.whPerThousandTokens),
+          })),
+          models: comparisons.models,
+        }),
+      });
+      setComparisons((response?.comparisons ?? { profiles: [], models: {} }) as CarbonComparisons);
+      setComparisonNotice(t("Comparison saved. It applies to the next weekly recap."));
+    } catch (cause) {
+      setComparisonError((cause as Error)?.message || t("The comparison could not be saved."));
+    } finally {
+      setComparisonSaving(false);
     }
   };
 
@@ -321,6 +396,105 @@ export function CarbonTab({ api, onNavigate }: CarbonTabProps) {
         <p className="carbon-footnote">
           {t("Source: Energy-Charts production data. Intensity is a production-mix estimate: imports, exports and storage are excluded, and the factors are indicative lifecycle medians.")}
         </p>
+      </article>
+
+      <article className="panel carbon-section">
+        <header className="carbon-section-heading">
+          <div>
+            <h3>{t("Provider comparison")}</h3>
+            <p>
+              {t("Optional. Describe the provider each model could have run on instead; the weekly recap then shows what your members' tokens would have emitted there.")}
+            </p>
+          </div>
+          <button
+            type="button"
+            className="btn secondary"
+            disabled={comparisonSaving || comparisons.profiles.some((profile) => !profile.label.trim() || !(Number(profile.whPerThousandTokens) > 0))}
+            onClick={() => void saveComparisons()}
+          >
+            {comparisonSaving ? t("Saving…") : t("Save comparison")}
+          </button>
+        </header>
+        {comparisonNotice && <p className="carbon-notice" role="status">{comparisonNotice}</p>}
+        {comparisonError && <p className="carbon-notice error" role="alert">{comparisonError}</p>}
+        <div className="carbon-comparison-profiles">
+          {comparisons.profiles.map((profile) => (
+            <div key={profile.id} className="carbon-comparison-profile">
+              <label className="carbon-comparison-field">
+                <span>{t("Reference provider")}</span>
+                <input
+                  type="text"
+                  value={profile.label}
+                  placeholder={t("OpenAI GPT-5.5 (US grid)")}
+                  onChange={(event) => updateProfile(profile.id, { label: event.target.value })}
+                />
+              </label>
+              <label className="carbon-comparison-field">
+                <span>{t("Its grid")}</span>
+                <select value={profile.country} onChange={(event) => updateProfile(profile.id, { country: event.target.value })}>
+                  {CARBON_COUNTRY_OPTIONS.map((country) => (
+                    <option key={country.code} value={country.code}>{t(country.name)}</option>
+                  ))}
+                </select>
+              </label>
+              <label className="carbon-comparison-field">
+                <span>{t("Wh per 1k tokens")}</span>
+                <input
+                  type="number"
+                  min="0"
+                  step="0.01"
+                  value={profile.whPerThousandTokens}
+                  onChange={(event) => updateProfile(profile.id, { whPerThousandTokens: Number(event.target.value) })}
+                />
+              </label>
+              <button type="button" className="btn secondary carbon-comparison-remove" onClick={() => removeProfile(profile.id)}>
+                {t("Remove")}
+              </button>
+            </div>
+          ))}
+        </div>
+        <div className="carbon-comparison-actions">
+          <button type="button" className="btn secondary" onClick={addProfile}>{t("Add reference provider")}</button>
+        </div>
+        {comparisons.profiles.length > 0 && (
+          <div className="carbon-comparison-models">
+            <h4>{t("Model equivalents")}</h4>
+            <p>{t("Each served model points at a reference provider; tokens of unmapped models are not compared.")}</p>
+            {Object.entries(comparisons.models).map(([model, profileId]) => (
+              <div key={model} className="carbon-comparison-mapping">
+                <span className="mono">{model}</span>
+                <select
+                  value={profileId}
+                  onChange={(event) => setComparisons((current) => ({ ...current, models: { ...current.models, [model]: event.target.value } }))}
+                >
+                  {comparisons.profiles.map((profile) => (
+                    <option key={profile.id} value={profile.id}>{profile.label || profile.id}</option>
+                  ))}
+                </select>
+                <button type="button" className="btn secondary" onClick={() => unmapModel(model)}>{t("Remove")}</button>
+              </div>
+            ))}
+            <div className="carbon-comparison-mapping">
+              <select value={comparisonModel} onChange={(event) => setComparisonModel(event.target.value)}>
+                <option value="">{t("Choose a model")}</option>
+                {availableModels
+                  .filter((model) => !comparisons.models[model])
+                  .map((model) => (
+                    <option key={model} value={model}>{model}</option>
+                  ))}
+              </select>
+              <select value={comparisonProfile} onChange={(event) => setComparisonProfile(event.target.value)}>
+                <option value="">{t("Choose a provider")}</option>
+                {comparisons.profiles.map((profile) => (
+                  <option key={profile.id} value={profile.id}>{profile.label || profile.id}</option>
+                ))}
+              </select>
+              <button type="button" className="btn secondary" disabled={!comparisonModel || !comparisonProfile} onClick={mapModel}>
+                {t("Map model")}
+              </button>
+            </div>
+          </div>
+        )}
       </article>
     </section>
   );

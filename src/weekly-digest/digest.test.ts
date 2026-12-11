@@ -83,6 +83,7 @@ async function run(input: {
   report?: (input: { userId: string; sinceMs: number; untilMs: number }) => Promise<unknown>;
   monthlyReport?: (input: { userId: string; sinceMs: number; untilMs: number }) => Promise<unknown>;
   mailReady?: () => Promise<boolean>;
+  carbon?: { forUser(userId: string): Promise<any> };
 }) {
   const { store, users } = makeStore(input.users);
   const sends: Send[] = [];
@@ -93,6 +94,7 @@ async function run(input: {
     now: input.now ?? SUNDAY,
     appUrl: "https://dash.example.test",
     ...(input.mailReady ? { mailReady: input.mailReady } : {}),
+    ...(input.carbon ? { carbon: input.carbon } : {}),
     ...(input.monthlyReport ? { monthlyReport: async (args) => {
       monthlyCalls.push(args);
       return input.monthlyReport!(args);
@@ -649,4 +651,33 @@ test("links point at the member's own instance", () => {
     links.unsubscribeUrl,
     "https://vibe.example.test/unsubscribe/weekly?token=tok%20en",
   );
+});
+
+test("the recap carries the member's carbon footprint when the instance prices one", async () => {
+  const { sends } = await run({
+    users: [makeUser()],
+    carbon: {
+      forUser: async () => ({
+        co2Grams: 942,
+        tokens: 3_000_000,
+        coverageRatio: 0.5,
+        comparison: { label: "OpenAI GPT-5.5 (US grid)", co2Grams: 525, extraProfiles: 0 },
+      }),
+    },
+  });
+  assert.equal(sends.length, 1);
+  const carbon = (sends[0].event.data as { carbon?: { co2Grams: number; comparison?: { label: string } } }).carbon;
+  assert.equal(carbon?.co2Grams, 942);
+  assert.equal(carbon?.comparison?.label, "OpenAI GPT-5.5 (US grid)");
+});
+
+test("a failing carbon footprint never withholds the recap", async () => {
+  const { result, sends } = await run({
+    users: [makeUser()],
+    carbon: { forUser: async () => { throw new Error("carbon.sqlite is locked"); } },
+  });
+  assert.equal(result.sent.length, 1);
+  assert.equal(sends.length, 1);
+  const data = sends[0].event.data as { carbon?: unknown };
+  assert.equal(data.carbon, undefined);
 });

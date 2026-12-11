@@ -6,6 +6,7 @@ import type {
   TokenRankSummary,
 } from "../notifications/types.js";
 import type { User, UserWeeklyDigestEmails } from "../types.js";
+import type { WeeklyCarbon } from "./carbon.js";
 
 /**
  * The recap is sent on Sunday at 18:00 in the server's local timezone.
@@ -362,6 +363,12 @@ export type RunWeeklyDigestOptions = {
   appUrl?: string;
   /** Checked once per run so a disabled relay writes no skipped entries. */
   mailReady?: () => Promise<boolean>;
+  /**
+   * Optional carbon footprint of one member for the covered window. When it
+   * returns nothing (no runtime configured, no saved grid snapshot) the email
+   * simply carries no carbon block.
+   */
+  carbon?: { forUser(userId: string): Promise<WeeklyCarbon | undefined> };
   logger?: { warn(message: string): void };
 };
 
@@ -423,10 +430,12 @@ export async function runWeeklyDigest(
   const cohort: Array<{
     user: User;
     stats: WeeklyDigestStats;
+    carbon?: WeeklyCarbon;
   }> = [];
   const pending: Array<{
     user: User;
     stats: WeeklyDigestStats;
+    carbon?: WeeklyCarbon;
   }> = [];
 
   for (const user of candidates) {
@@ -458,7 +467,19 @@ export async function runWeeklyDigest(
       continue;
     }
 
-    const entry = { user, stats };
+    // The carbon block is an extra: a failed footprint must never withhold
+    // the recap itself.
+    let carbon: WeeklyCarbon | undefined;
+    if (options.carbon) {
+      try {
+        carbon = await options.carbon.forUser(user.id);
+      } catch (error) {
+        options.logger?.warn(
+          `weekly digest: carbon footprint failed for ${user.id}: ${errorText(error)}`,
+        );
+      }
+    }
+    const entry = { user, stats, ...(carbon ? { carbon } : {}) };
     cohort.push(entry);
     if (!alreadySent) pending.push(entry);
   }
@@ -509,7 +530,7 @@ export async function runWeeklyDigest(
     if (monthlyRanks.size === 0) monthlyRanks = undefined;
   }
 
-  for (const { user, stats } of pending) {
+  for (const { user, stats, carbon } of pending) {
     let state = stateFor(user);
     let token = state.token;
     if (!token) {
@@ -538,6 +559,7 @@ export async function runWeeklyDigest(
         unsubscribeUrl: links.unsubscribeUrl,
         ...(weekRank ? { tokensRankWeek: weekRank } : {}),
         ...(monthRank ? { tokensRankMonth: monthRank } : {}),
+        ...(carbon ? { carbon } : {}),
       },
     };
 
