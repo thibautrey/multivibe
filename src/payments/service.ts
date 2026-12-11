@@ -96,6 +96,8 @@ export type MemberBilling = {
   currency: string;
   walletUsd: number;
   remainingCreditUsd?: number;
+  /** Unspent allowance carried into this period, when the setting granted one. */
+  carryUsd?: number;
   packs: PaymentPack[];
   plans: MemberPlanView[];
   subscription: BrokerSubscription | null;
@@ -688,7 +690,8 @@ export class PaymentsService {
     };
     const paidPeriodRunning = currentPeriodEnd !== undefined && currentPeriodEnd > now;
     if (type === "subscription.canceled" && !paidPeriodRunning) {
-      await this.store.patchUser(userId, { plan: { mode: "usage" } });
+      // The subscription ended: the carried remainder is forfeited with it.
+      await this.store.patchUser(userId, { plan: { mode: "usage" }, carryUsd: undefined });
       return;
     }
     const plan = ((await this.store.getSettings()).subscriptionPlans ?? []).find(
@@ -901,6 +904,7 @@ export class PaymentsService {
       ...(view.usage.remainingCreditUsd !== undefined
         ? { remainingCreditUsd: view.usage.remainingCreditUsd }
         : {}),
+      ...(view.carryUsd !== undefined ? { carryUsd: view.carryUsd } : {}),
       packs: settings.enabled ? await this.listPacks() : [],
       plans: settings.enabled
         ? ((await this.store.getSettings()).subscriptionPlans ?? [])

@@ -359,6 +359,14 @@ export function BillingTab({ api }: Props) {
             <p className="muted">
               {tr("Your prepaid balance and what is left in the current period. Only you can see this page.")}
             </p>
+            {user && (user.carryUsd ?? 0) > 0 ? (
+              <p className="muted">
+                {tr(
+                  "{amount} carried over from last month: the 5-hour and weekly limits resume once it is spent.",
+                  { amount: money(user.carryUsd) },
+                )}
+              </p>
+            ) : null}
           </div>
           <button
             className="btn secondary"

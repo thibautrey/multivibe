@@ -6,7 +6,16 @@ import type { PaymentsService } from "../../payments/service.js";
 import { PaymentsError } from "../../payments/service.js";
 import type { PaymentPack } from "../../types.js";
 
-type Options = { store: AccountStore; payments: PaymentsService; publicBaseUrl?: string };
+type Options = {
+  store: AccountStore;
+  payments: PaymentsService;
+  publicBaseUrl?: string;
+  /**
+   * Announce the credit rollover to members. Called once when the
+   * administrator turns the option on; failures are logged by the caller.
+   */
+  announceCarryOver?: () => Promise<unknown>;
+};
 
 /**
  * Public origin used for Stripe redirects. The edge terminates TLS and proxies
@@ -63,7 +72,12 @@ function cleanPacks(value: unknown): PaymentPack[] | undefined {
   return packs;
 }
 
-export function createAdminPaymentsRouter({ store, payments, publicBaseUrl }: Options) {
+export function createAdminPaymentsRouter({
+  store,
+  payments,
+  publicBaseUrl,
+  announceCarryOver,
+}: Options) {
   const router = express.Router();
   router.use(requireAdmin);
 
@@ -128,6 +142,12 @@ export function createAdminPaymentsRouter({ store, payments, publicBaseUrl }: Op
       }
       patch.enabled = body.enabled;
     }
+    if ("carryOverUnusedCredits" in body) {
+      if (typeof body.carryOverUnusedCredits !== "boolean") {
+        return res.status(400).json({ error: "invalid_carry_over" });
+      }
+      patch.carryOverUnusedCredits = body.carryOverUnusedCredits;
+    }
     if ("currency" in body) {
       const currency = String(body.currency ?? "").trim().toUpperCase();
       if (!/^[A-Z]{3}$/.test(currency)) {
@@ -155,7 +175,20 @@ export function createAdminPaymentsRouter({ store, payments, publicBaseUrl }: Op
         await payments.disconnect();
       }
     }
+    const enabling =
+      patch.carryOverUnusedCredits === true && current.carryOverUnusedCredits !== true;
     const settings = await payments.updateSettings(patch);
+    if (enabling) {
+      // Claim the announcement before sending so two quick clicks cannot mail
+      // the whole instance twice; the campaign follows without blocking the
+      // dashboard response.
+      await payments.updateSettings({ carryOverAnnouncedAt: Date.now() });
+      void announceCarryOver?.().catch((error: unknown) => {
+        console.warn(
+          `carry-over announcement failed: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      });
+    }
     invalidateOverview();
     res.json({ settings });
   });

@@ -662,6 +662,16 @@ export type PaymentsSettings = {
   chargeMode?: "direct" | "destination";
   currency: string;
   packs: PaymentPack[];
+  /**
+   * Subscription add-on: the unspent monthly allowance of a member is added to
+   * the next month's quota instead of expiring. Absent means disabled.
+   */
+  carryOverUnusedCredits?: boolean;
+  /**
+   * When the rollover was announced to members, epoch ms. Written when the
+   * administrator turns the option on, so the campaign is sent once.
+   */
+  carryOverAnnouncedAt?: number;
   /** Last broker outbox sequence applied to the local ledger. */
   lastEventCursor?: number;
   /** Last successful event sync. */
@@ -809,6 +819,13 @@ export type User = {
   allowedModels?: string[];
   windowUsage?: Record<string, UserWindowUsage>;
   /**
+   * Unspent monthly allowance carried into the current period by the
+   * administrator's carry-over setting. Consumed before the period allowance,
+   * and while it lasts the plan windows are not enforced. Forfeited when the
+   * subscription ends.
+   */
+  carryUsd?: number;
+  /**
    * Recently accounted trace ids. The Rust edge writes the journal the control
    * plane reads, so usage is reconciled from the analytics index instead of
    * the in-process trace observer; this bounded ring keeps a replay idempotent.
@@ -853,6 +870,8 @@ export type PublicUser = {
   usage: Omit<UserUsage, "grantedCostUsd"> & { remainingCreditUsd?: number };
   /** Prepaid balance, when the member has one. */
   walletUsd?: number;
+  /** Unspent allowance carried into this period, when the setting granted one. */
+  carryUsd?: number;
   plan?: UserPlan;
   allowedModels?: string[];
   quotaWindows?: PublicUserQuotaWindow[];

@@ -337,3 +337,88 @@ test("signed sessions round-trip and reject tampering or expiry", () => {
   });
   assert.equal(verifySession(undefined, secret), null);
 });
+
+test("a closed month carries the unspent allowance into an active subscription", () => {
+  const user = makeUser({
+    quota: { period: "month", creditUsd: 10 },
+    plan: { mode: "subscription" },
+    usage: {
+      periodStart: "2026-10-01T00:00:00.000Z",
+      requests: 5,
+      tokens: 100,
+      costUsd: 5,
+      grantedCostUsd: 5,
+    },
+  });
+  assert.equal(rollUsagePeriod(user, new Date(NOW), { carryOver: true }), true);
+  assert.equal(user.carryUsd, 5);
+  assert.equal(user.usage.costUsd, 0);
+  // The carried balance widens the period allowance the member still has.
+  assert.equal(quotaState(user, new Date(NOW)).remaining.creditUsd, 15);
+});
+
+test("the carry-over setting is what grants a rollover", () => {
+  const spend = {
+    periodStart: "2026-10-01T00:00:00.000Z",
+    requests: 5,
+    tokens: 100,
+    costUsd: 5,
+    grantedCostUsd: 5,
+  };
+  const off = makeUser({
+    quota: { period: "month", creditUsd: 10 },
+    plan: { mode: "subscription" },
+    usage: { ...spend },
+  });
+  rollUsagePeriod(off, new Date(NOW));
+  assert.equal(off.carryUsd, undefined);
+  assert.equal(quotaState(off, new Date(NOW)).remaining.creditUsd, 10);
+
+  // A member who is not subscribed keeps no rollover, and forfeits one they
+  // had when the subscription ended.
+  const usageOnly = makeUser({
+    quota: { period: "month", creditUsd: 10 },
+    usage: { ...spend },
+    carryUsd: 3,
+  });
+  rollUsagePeriod(usageOnly, new Date(NOW), { carryOver: true });
+  assert.equal(usageOnly.carryUsd, undefined);
+});
+
+test("a fresh member never receives a second allowance", () => {
+  const user = makeUser({
+    quota: { period: "month", creditUsd: 10 },
+    plan: { mode: "subscription" },
+    usage: { periodStart: "", requests: 0, tokens: 0, costUsd: 0 },
+  });
+  assert.equal(rollUsagePeriod(user, new Date(NOW), { carryOver: true }), true);
+  assert.equal(user.carryUsd, undefined);
+});
+
+test("a carried balance lifts the plan windows until it is spent", () => {
+  const user = makeUser({
+    quota: { period: "month", creditUsd: 10 },
+    usage: { periodStart: periodStartFor("month", new Date(NOW)), requests: 0, tokens: 0, costUsd: 0 },
+    plan: {
+      mode: "subscription",
+      windows: [{ id: "week", period: "week", creditUsd: 5 }],
+    },
+    windowUsage: {
+      week: { startedAt: NOW - 60_000, requests: 0, tokens: 0, costUsd: 5 },
+    },
+    carryUsd: 2,
+  });
+  const state = quotaState(user, new Date(NOW));
+  assert.equal(state.blocked, false);
+  assert.deepEqual(state.blockedWindows, []);
+  // The window still reports its own counters; it just no longer blocks.
+  assert.equal(state.windows[0]?.blocked, false);
+  // Credit remaining is the month allowance plus the carried balance, the
+  // window cap no longer being the binding constraint.
+  assert.equal(state.remaining.creditUsd, 12);
+
+  delete user.carryUsd;
+  const spent = quotaState(user, new Date(NOW));
+  assert.equal(spent.blocked, true);
+  assert.deepEqual(spent.blockedWindows, ["week"]);
+});

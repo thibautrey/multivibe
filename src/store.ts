@@ -587,6 +587,11 @@ export class AccountStore {
     return { ...this.inMemorySettings };
   }
 
+  /** Whether the administrator enabled the subscription credit rollover. */
+  private carryOverEnabled(): boolean {
+    return this.inMemorySettings.payments?.carryOverUnusedCredits === true;
+  }
+
   async getSettings(): Promise<StoreSettings> {
     return this.getCachedSettings();
   }
@@ -862,7 +867,7 @@ export class AccountStore {
     const now = new Date();
     let changed = false;
     for (const user of this.inMemoryUsers) {
-      if (rollUsagePeriod(user, now)) changed = true;
+      if (rollUsagePeriod(user, now, { carryOver: this.carryOverEnabled() })) changed = true;
       if (rollUserWindows(user, now)) changed = true;
     }
     if (!changed) return;
@@ -1064,7 +1069,7 @@ export class AccountStore {
     const user = this.userById.get(userId);
     if (!user) return false;
     if (traceId && !this.recordAccountedTrace(user, traceId)) return false;
-    const rolled = rollUsagePeriod(user) || rollUserWindows(user);
+    const rolled = rollUsagePeriod(user, undefined, { carryOver: this.carryOverEnabled() }) || rollUserWindows(user);
     if (rolled) {
       // A new period re-arms both balance reactions: the allowance reset
       // changes what "low" means, so a drop in the new period must alert (and
@@ -1083,30 +1088,47 @@ export class AccountStore {
       }
     }
     const cost = roundUsd(Math.max(0, delta.costUsd ?? 0));
+    // A carried balance is spent first, and while it lasts the plan windows do
+    // not apply: the member is deliberately consuming the previous period's
+    // remainder without the weekly or 5-hour ceilings.
+    const carryBefore =
+      typeof user.carryUsd === "number" && user.carryUsd > 0 ? user.carryUsd : 0;
+    let carryCovered = 0;
     if (cost > 0) {
       const allowance =
         typeof user.quota.creditUsd === "number" ? user.quota.creditUsd : undefined;
       const hasWallet = typeof user.walletUsd === "number" && Number.isFinite(user.walletUsd);
       // Freeze the covered counter on first spend so a later allowance change
-      // never retroactively bills machine history.
+      // never retroactively bills machine history. It is written even when the
+      // carry pays for the whole request, or a later read would mistake carry
+      // spend for allowance spend through the legacy fallback.
       const granted = grantedCostOf(user.usage, allowance);
-      if (allowance !== undefined) {
-        // The period allowance is consumed first, the prepaid wallet covers
-        // the rest. An exhausted allowance keeps its cap so a rollover is the
-        // only thing that reopens it.
-        const covered = Math.min(cost, Math.max(0, allowance - granted));
-        user.usage.grantedCostUsd = roundUsd(granted + covered);
-        const uncovered = roundUsd(cost - covered);
-        if (uncovered > 0 && hasWallet) {
-          user.walletUsd = roundUsd((user.walletUsd ?? 0) - uncovered);
+      user.usage.grantedCostUsd = granted;
+      if (carryBefore > 0) {
+        carryCovered = roundUsd(Math.min(cost, carryBefore));
+        const left = roundUsd(carryBefore - carryCovered);
+        if (left > 0) user.carryUsd = left;
+        else delete user.carryUsd;
+      }
+      const billable = roundUsd(cost - carryCovered);
+      if (billable > 0) {
+        if (allowance !== undefined) {
+          // The period allowance is consumed first, the prepaid wallet covers
+          // the rest. An exhausted allowance keeps its cap so a rollover is the
+          // only thing that reopens it.
+          const covered = Math.min(billable, Math.max(0, allowance - granted));
+          user.usage.grantedCostUsd = roundUsd(granted + covered);
+          const uncovered = roundUsd(billable - covered);
+          if (uncovered > 0 && hasWallet) {
+            user.walletUsd = roundUsd((user.walletUsd ?? 0) - uncovered);
+          }
+        } else if (hasWallet) {
+          // Wallet-only billing: the balance is the sole credit source.
+          user.walletUsd = roundUsd((user.walletUsd ?? 0) - billable);
+        } else {
+          // Unlimited credit: keep the counter in sync with the total spend.
+          user.usage.grantedCostUsd = roundUsd(granted + billable);
         }
-      } else if (hasWallet) {
-        // Wallet-only billing: the balance is the sole credit source.
-        user.usage.grantedCostUsd = granted;
-        user.walletUsd = roundUsd((user.walletUsd ?? 0) - cost);
-      } else {
-        // Unlimited credit: keep the counter in sync with the total spend.
-        user.usage.grantedCostUsd = roundUsd(granted + cost);
       }
     }
     user.usage.requests += Math.max(0, delta.requests ?? 0);
@@ -1125,7 +1147,7 @@ export class AccountStore {
     }
     user.usage.costUsd = roundUsd(user.usage.costUsd + cost);
     user.usage.updatedAt = Date.now();
-    if (user.plan?.mode === "subscription") {
+    if (user.plan?.mode === "subscription" && carryBefore === 0) {
       user.windowUsage ??= {};
       for (const window of user.plan.windows ?? []) {
         const record = (user.windowUsage[window.id] ??= {
@@ -1364,7 +1386,7 @@ export class AccountStore {
     if (!user) return null;
     const amount = roundUsd(amountUsd);
     if (!Number.isFinite(amount) || amount <= 0) return null;
-    rollUsagePeriod(user);
+    rollUsagePeriod(user, undefined, { carryOver: this.carryOverEnabled() });
     user.quota = {
       ...user.quota,
       creditUsd: roundUsd((user.quota.creditUsd ?? 0) + amount),
@@ -1402,7 +1424,7 @@ export class AccountStore {
     if (!user) return null;
     const amount = roundUsd(amountUsd);
     if (!Number.isFinite(amount) || amount === 0) return null;
-    rollUsagePeriod(user);
+    rollUsagePeriod(user, undefined, { carryOver: this.carryOverEnabled() });
     if (user.usage.grantedCostUsd === undefined) {
       user.usage.grantedCostUsd = roundUsd(
         grantedCostOf(user.usage, user.quota.creditUsd),
@@ -1444,7 +1466,7 @@ export class AccountStore {
     if ((user.paymentAwards?.[input.paymentId]?.creditUsd ?? 0) > 0) {
       return { user: this.cloneUser(user), applied: false };
     }
-    rollUsagePeriod(user);
+    rollUsagePeriod(user, undefined, { carryOver: this.carryOverEnabled() });
     if (user.usage.grantedCostUsd === undefined) {
       user.usage.grantedCostUsd = roundUsd(grantedCostOf(user.usage, user.quota.creditUsd));
     }
@@ -1500,7 +1522,7 @@ export class AccountStore {
     if (delta <= 0) {
       return { user: this.cloneUser(user), applied: false, amountUsd: 0 };
     }
-    rollUsagePeriod(user);
+    rollUsagePeriod(user, undefined, { carryOver: this.carryOverEnabled() });
     if (user.usage.grantedCostUsd === undefined) {
       user.usage.grantedCostUsd = roundUsd(grantedCostOf(user.usage, user.quota.creditUsd));
     }
