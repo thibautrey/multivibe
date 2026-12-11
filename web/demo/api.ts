@@ -33,6 +33,13 @@ const DEMO_GRID_MIX: Record<string, Record<string, number>> = {
   pl: { fossil_hard_coal: 14_200, wind_onshore: 2_600, solar: 900, fossil_gas: 1_400 },
 };
 
+/** The provider estimates the server ships, kept short for the demo picker. */
+const DEMO_CARBON_BENCHMARKS = [
+  { id: "openai", label: "OpenAI", wh: { low: 0.4, central: 1, high: 3.5 }, gramsLocation: { low: 0.13, central: 0.46, high: 1.75 }, gramsMarket: 0.46, confidence: "medium", modelPrefixes: ["gpt", "o3", "codex"] },
+  { id: "anthropic", label: "Anthropic", wh: { low: 0.8, central: 1.8, high: 5 }, gramsLocation: { low: 0.23, central: 0.68, high: 2.5 }, gramsMarket: null, confidence: "low", modelPrefixes: ["claude"] },
+  { id: "google", label: "Google", wh: { low: 0.3, central: 0.7, high: 2 }, gramsLocation: { low: 0.06, central: 0.25, high: 0.9 }, gramsMarket: 0.09, confidence: "medium", modelPrefixes: ["gemini", "gemma"] },
+];
+
 function demoCarbon(now: number, demoAccounts: Array<{ id: string; provider?: string; email?: string }>) {
   const dayKey = (offset: number) => new Date(now - offset * 86_400_000).toISOString().slice(0, 10);
   const latest = dayKey(1);
@@ -135,10 +142,20 @@ function demoCarbon(now: number, demoAccounts: Array<{ id: string; provider?: st
       comparisons: {
         profiles: [
           { id: "openai-us", label: "OpenAI GPT-5.5 (US grid)", country: "uk", whPerThousandTokens: 1.2 },
+          {
+            id: "openai-central",
+            label: "OpenAI · central",
+            gramsPerThousandTokens: 0.46,
+            gramsBasis: "location",
+            whPerThousandTokens: 1,
+            benchmarkId: "openai",
+            confidence: "medium",
+          },
         ],
-        models: { "gpt-5.4": "openai-us" },
+        models: { "gpt-5.4": "openai-us", "gpt-5.3-codex": "openai-central" },
+        benchmarks: DEMO_CARBON_BENCHMARKS,
       },
-      availableModels: ["gpt-5.4", "gpt-5.3-codex", "mistral-small-latest"],
+      availableModels: ["gpt-5.4", "gpt-5.3-codex", "claude-sonnet-5", "gemini-3-pro", "mistral-small-latest"],
       countries: [],
     },
     status: { ok: true, status: { countries: countries.length, days: 30, latestDate: latest, refreshing: false } },

@@ -142,3 +142,48 @@ test("a member with nothing priced and nothing compared gets no block", () => {
     undefined,
   );
 });
+
+test("a published provider estimate is priced without any grid lookup", () => {
+  const carbon = weeklyCarbonForUser({
+    week: {
+      from: "2026-12-05",
+      to: "2026-12-11",
+      days: 7,
+      accounts: [
+        {
+          accountId: "gpu-1",
+          country: "fr",
+          basis: "daily-energy",
+          tokens: 10_000_000,
+          generatedTokens: 2_000_000,
+          energyKwh: 20,
+          gramsPerKwh: 40,
+          intensityDays: 7,
+          co2Grams: 800,
+        },
+      ],
+      totals: { co2Grams: 800, energyKwh: 20, tokens: 10_000_000 },
+    },
+    usage: {
+      byAccount: [{ accountId: "gpu-1", tokens: 10_000_000 }],
+      byModel: [
+        { model: "gpt-6.1-terra", tokens: 1_000_000 },
+        { model: "claude-sonnet-5", tokens: 1_000_000 },
+      ],
+    },
+    comparisons: {
+      profiles: [
+        { id: "openai", label: "OpenAI", gramsPerThousandTokens: 0.46 },
+        { id: "anthropic", label: "Anthropic", gramsPerThousandTokens: 0.68 },
+      ],
+      models: { "gpt-6.1-terra": "openai", "claude-sonnet-5": "anthropic" },
+    },
+    // No grid intensity at all: a published estimate must not need one.
+    intensityByCountry: new Map(),
+  });
+  assert.ok(carbon?.comparison);
+  // 1M tokens each: 1000 × 0.46 + 1000 × 0.68 = 1140 g, Anthropic largest.
+  assert.equal(Math.round(carbon!.comparison!.co2Grams), 1140);
+  assert.equal(carbon!.comparison!.label, "Anthropic");
+  assert.equal(carbon!.comparison!.extraProfiles, 1);
+});

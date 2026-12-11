@@ -10,6 +10,9 @@ import {
   formatTokenCount,
   intensityBand,
   mixShares,
+  profileFromBenchmark,
+  suggestModelMappings,
+  type CarbonBenchmarkScenario,
   type CarbonComparisonProfile,
   type CarbonComparisons,
   type CarbonCountryRow,
@@ -48,6 +51,9 @@ export function CarbonTab({ api, onNavigate }: CarbonTabProps) {
   const [refreshNotice, setRefreshNotice] = useState("");
   const [comparisons, setComparisons] = useState<CarbonComparisons>({ profiles: [], models: {} });
   const [availableModels, setAvailableModels] = useState<string[]>([]);
+  const [benchmarkPick, setBenchmarkPick] = useState("");
+  const [benchmarkScenario, setBenchmarkScenario] = useState<CarbonBenchmarkScenario>("central");
+  const [benchmarkBasis, setBenchmarkBasis] = useState<"location" | "market">("location");
   const [comparisonModel, setComparisonModel] = useState("");
   const [comparisonProfile, setComparisonProfile] = useState("");
   const [comparisonSaving, setComparisonSaving] = useState(false);
@@ -172,8 +178,28 @@ export function CarbonTab({ api, onNavigate }: CarbonTabProps) {
       ],
     }));
 
+  const addBenchmarkProfile = () => {
+    const benchmark = (comparisons.benchmarks ?? []).find((entry) => entry.id === benchmarkPick);
+    if (!benchmark) return;
+    setComparisons((current) => ({
+      ...current,
+      profiles: [
+        ...current.profiles,
+        profileFromBenchmark(benchmark, benchmarkScenario, benchmarkBasis, `profile-${Date.now().toString(36)}`),
+      ],
+    }));
+    setBenchmarkPick("");
+  };
+
+  const suggestMappings = () =>
+    setComparisons((current) => ({
+      ...current,
+      models: { ...current.models, ...suggestModelMappings(current, availableModels) },
+    }));
+
   const removeProfile = (id: string) =>
     setComparisons((current) => ({
+      ...current,
       profiles: current.profiles.filter((profile) => profile.id !== id),
       models: Object.fromEntries(Object.entries(current.models).filter(([, target]) => target !== id)),
     }));
@@ -249,8 +275,18 @@ export function CarbonTab({ api, onNavigate }: CarbonTabProps) {
           profiles: comparisons.profiles.map((profile) => ({
             id: profile.id,
             label: profile.label.trim(),
-            country: profile.country,
-            whPerThousandTokens: Number(profile.whPerThousandTokens),
+            ...(profile.country ? { country: profile.country } : {}),
+            ...(profile.whPerThousandTokens !== undefined
+              ? { whPerThousandTokens: Number(profile.whPerThousandTokens) }
+              : {}),
+            ...(profile.gramsPerThousandTokens !== undefined
+              ? {
+                  gramsPerThousandTokens: Number(profile.gramsPerThousandTokens),
+                  gramsBasis: profile.gramsBasis ?? "location",
+                }
+              : {}),
+            ...(profile.benchmarkId ? { benchmarkId: profile.benchmarkId } : {}),
+            ...(profile.confidence ? { confidence: profile.confidence } : {}),
           })),
           models: comparisons.models,
         }),
@@ -605,7 +641,16 @@ export function CarbonTab({ api, onNavigate }: CarbonTabProps) {
           <button
             type="button"
             className="btn secondary"
-            disabled={comparisonSaving || comparisons.profiles.some((profile) => !profile.label.trim() || !(Number(profile.whPerThousandTokens) > 0))}
+            disabled={
+              comparisonSaving ||
+              comparisons.profiles.some(
+                (profile) =>
+                  !profile.label.trim() ||
+                  (profile.gramsPerThousandTokens !== undefined
+                    ? !(Number(profile.gramsPerThousandTokens) > 0)
+                    : !(Number(profile.whPerThousandTokens) > 0)),
+              )
+            }
             onClick={() => void saveComparisons()}
           >
             {comparisonSaving ? t("Saving…") : t("Save comparison")}
@@ -625,24 +670,45 @@ export function CarbonTab({ api, onNavigate }: CarbonTabProps) {
                   onChange={(event) => updateProfile(profile.id, { label: event.target.value })}
                 />
               </label>
-              <label className="carbon-comparison-field">
-                <span>{t("Its grid")}</span>
-                <select value={profile.country} onChange={(event) => updateProfile(profile.id, { country: event.target.value })}>
-                  {CARBON_COUNTRY_OPTIONS.map((country) => (
-                    <option key={country.code} value={country.code}>{t(country.name)}</option>
-                  ))}
-                </select>
-              </label>
-              <label className="carbon-comparison-field">
-                <span>{t("Wh per 1k tokens")}</span>
-                <input
-                  type="number"
-                  min="0"
-                  step="0.01"
-                  value={profile.whPerThousandTokens}
-                  onChange={(event) => updateProfile(profile.id, { whPerThousandTokens: Number(event.target.value) })}
-                />
-              </label>
+              {profile.gramsPerThousandTokens !== undefined ? (
+                <>
+                  <label className="carbon-comparison-field">
+                    <span>{t("gCO₂e per 1k tokens")}</span>
+                    <input
+                      type="number"
+                      min="0"
+                      step="0.01"
+                      value={profile.gramsPerThousandTokens}
+                      onChange={(event) => updateProfile(profile.id, { gramsPerThousandTokens: Number(event.target.value) })}
+                    />
+                  </label>
+                  <span className="badge">
+                    {profile.gramsBasis === "market" ? t("Market-based") : t("Location-based")}
+                  </span>
+                  {profile.confidence && <span className="muted carbon-confidence">{profile.confidence}</span>}
+                </>
+              ) : (
+                <>
+                  <label className="carbon-comparison-field">
+                    <span>{t("Its grid")}</span>
+                    <select value={profile.country ?? ""} onChange={(event) => updateProfile(profile.id, { country: event.target.value })}>
+                      {CARBON_COUNTRY_OPTIONS.map((country) => (
+                        <option key={country.code} value={country.code}>{t(country.name)}</option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="carbon-comparison-field">
+                    <span>{t("Wh per 1k tokens")}</span>
+                    <input
+                      type="number"
+                      min="0"
+                      step="0.01"
+                      value={profile.whPerThousandTokens ?? ""}
+                      onChange={(event) => updateProfile(profile.id, { whPerThousandTokens: Number(event.target.value) })}
+                    />
+                  </label>
+                </>
+              )}
               <button type="button" className="btn secondary carbon-comparison-remove" onClick={() => removeProfile(profile.id)}>
                 {t("Remove")}
               </button>
@@ -650,8 +716,48 @@ export function CarbonTab({ api, onNavigate }: CarbonTabProps) {
           ))}
         </div>
         <div className="carbon-comparison-actions">
-          <button type="button" className="btn secondary" onClick={addProfile}>{t("Add reference provider")}</button>
+          <select
+            aria-label={t("Known provider")}
+            value={benchmarkPick}
+            onChange={(event) => setBenchmarkPick(event.target.value)}
+          >
+            <option value="">{t("Known provider")}</option>
+            {(comparisons.benchmarks ?? []).map((benchmark) => (
+              <option key={benchmark.id} value={benchmark.id}>
+                {benchmark.label}
+              </option>
+            ))}
+          </select>
+          <select
+            aria-label={t("Scenario")}
+            value={benchmarkScenario}
+            onChange={(event) => setBenchmarkScenario(event.target.value as CarbonBenchmarkScenario)}
+          >
+            <option value="low">{t("Low estimate")}</option>
+            <option value="central">{t("Central estimate")}</option>
+            <option value="high">{t("High estimate")}</option>
+          </select>
+          <select
+            aria-label={t("Carbon basis")}
+            value={benchmarkBasis}
+            onChange={(event) => setBenchmarkBasis(event.target.value === "market" ? "market" : "location")}
+          >
+            <option value="location">{t("Location-based")}</option>
+            <option value="market">{t("Market-based")}</option>
+          </select>
+          <button type="button" className="btn secondary" disabled={!benchmarkPick} onClick={addBenchmarkProfile}>
+            {t("Add known provider")}
+          </button>
+          <button type="button" className="btn secondary" onClick={addProfile}>{t("Add custom reference")}</button>
+          {comparisons.profiles.length > 0 && (
+            <button type="button" className="btn secondary" onClick={suggestMappings}>
+              {t("Suggest model mappings")}
+            </button>
+          )}
         </div>
+        <p className="carbon-benchmark-note muted">
+          {t("Known-provider figures are estimates: inference only, per 1,000 visible output tokens, and the scenarios are not confidence intervals.")}
+        </p>
         {comparisons.profiles.length > 0 && (
           <div className="carbon-comparison-models">
             <h4>{t("Model equivalents")}</h4>
