@@ -51,7 +51,7 @@ export type Account = {
   priority?: number;
   location?: "local" | "personal-cluster" | "cloud";
   /** Grid country and daily energy estimate used for carbon accounting. */
-  carbon?: { country?: string; energyKwhPerDay?: number };
+  carbon?: { country?: string; energyKwhPerDay?: number; whPerThousandTokens?: number };
   localRuntime?: LocalRuntimeMetadata;
   capacityProfile?: {
     maxConcurrent?: number;

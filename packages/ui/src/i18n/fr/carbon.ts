@@ -68,6 +68,19 @@ const catalog: Record<string, string> = {
   "Grid country": "Pays du réseau",
   "Energy per day (kWh)": "Énergie par jour (kWh)",
   "For example 9": "Par exemple 9",
+  "Energy input": "Source de l'énergie",
+  "Fixed daily estimate": "Estimation journalière fixe",
+  "Measured per 1k tokens": "Mesuré par 1k tokens",
+  "Energy the runtime draws in a day, whether or not it is busy.":
+    "Énergie consommée par le runtime sur une journée, qu'il soit sollicité ou non.",
+  "Wh per 1k tokens": "Wh par 1k tokens",
+  "For example 1.03": "Par exemple 1,03",
+  "Measured energy per 1k tokens served; the day is then computed from real usage.":
+    "Énergie mesurée par 1k tokens servis ; la journée est alors calculée à partir de l'usage réel.",
+  "Energy basis": "Base énergie",
+  "Measured": "Mesuré",
+  "Estimate": "Estimation",
+  "{country} · {energy} Wh/1k tok": "{country} · {energy} Wh/1k tok",
   "Carbon accounting: grid country and daily energy estimate":
     "Comptabilité carbone : pays du réseau et estimation d'énergie quotidienne",
   "{country} · {energy} kWh/day": "{country} · {energy} kWh/jour",

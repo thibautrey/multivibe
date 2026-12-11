@@ -28,6 +28,7 @@ const cloud: Account = { id: "openai-1", provider: "openai", accessToken: "x", e
 async function withServer(
   run: (base: string, service: CarbonService, dir: string) => Promise<void>,
   fetchImpl?: typeof fetch,
+  accounts: Account[] = [runtime, cloud],
 ) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "multivibe-carbon-routes-"));
   const service = new CarbonService({
@@ -56,7 +57,7 @@ async function withServer(
     "/admin/carbon",
     carbonRoutes({
       service,
-      store: { listAccounts: async () => [runtime, cloud] } as any,
+      store: { listAccounts: async () => accounts } as any,
       traceManager: {
         readStatsHistoryRange: async (sinceMs: number, untilMs: number) =>
           sinceMs <= NOW && untilMs >= NOW
@@ -136,4 +137,26 @@ test("POST /carbon/refresh accepts a background sweep", async () => {
     assert.equal(body.ok, true);
     assert.equal(body.methodology, "production-mix-lifecycle-factors-v1");
   });
+});
+
+test("a runtime measured in Wh per 1k tokens is priced from the tokens it served", async () => {
+  const measured: Account = {
+    id: "gpu-1",
+    provider: "openai-compatible",
+    accessToken: "local",
+    enabled: true,
+    location: "personal-cluster",
+    carbon: { country: "fr", whPerThousandTokens: 1.03 },
+  };
+  await withServer(async (base) => {
+    const body = await (await fetch(`${base}/carbon/summary?days=1`)).json();
+    const day = body.days[0].accounts[0];
+    assert.equal(day.basis, "tokens");
+    assert.equal(day.tokens, 1_000_000);
+    assert.equal(day.energyKwh, 1.03);
+    assert.equal(day.co2Grams, 1.03 * 50);
+    assert.equal(day.gramsPerMillionTokens, 1.03 * 50);
+    assert.equal(body.runtimes[0].whPerThousandTokens, 1.03);
+    assert.equal(body.runtimes[0].energyKwhPerDay, null);
+  }, undefined, [measured]);
 });

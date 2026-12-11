@@ -47,20 +47,26 @@ function demoCarbon(now: number, demoAccounts: Array<{ id: string; provider?: st
     }))
     .sort((left, right) => left.gramsPerKwh - right.gramsPerKwh);
   const runtimes = [
-    { accountId: "demo-gpu-lab", provider: "openai-compatible", email: "rig@example.com", country: "fr", countryName: "France", energyKwhPerDay: 9 },
-    { accountId: "demo-gpu-office", provider: "openai-compatible", email: "office@example.com", country: "de", countryName: "Germany", energyKwhPerDay: 3.5 },
+    { accountId: "demo-gpu-lab", provider: "openai-compatible", email: "rig@example.com", country: "fr", countryName: "France", basis: "daily-energy" as const, energyKwhPerDay: 9, whPerThousandTokens: null },
+    { accountId: "demo-gpu-office", provider: "openai-compatible", email: "office@example.com", country: "de", countryName: "Germany", basis: "daily-energy" as const, energyKwhPerDay: 3.5, whPerThousandTokens: null },
+    { accountId: "demo-gpu-measured", provider: "openai-compatible", email: "cluster@example.com", country: "se", countryName: "Sweden", basis: "tokens" as const, energyKwhPerDay: null, whPerThousandTokens: 1.03 },
   ];
   const days = [6, 5, 4, 3, 2, 1, 0].map((offset) => {
     const date = dayKey(offset);
     const accounts = runtimes.map((runtime, index) => {
       const gramsPerKwh = DEMO_GRID_INTENSITY[runtime.country];
       const tokens = Math.round(1_800_000 - offset * 120_000 + index * 240_000);
-      const co2Grams = runtime.energyKwhPerDay * gramsPerKwh;
+      const energyKwh = runtime.basis === "tokens"
+        ? (tokens / 1000) * (runtime.whPerThousandTokens ?? 0) / 1000
+        : runtime.energyKwhPerDay;
+      const co2Grams = energyKwh * gramsPerKwh;
       return {
         accountId: runtime.accountId,
         country: runtime.country,
         countryName: runtime.countryName,
-        energyKwh: runtime.energyKwhPerDay,
+        basis: runtime.basis,
+        whPerThousandTokens: runtime.whPerThousandTokens,
+        energyKwh,
         gramsPerKwh,
         intensityDate: latest,
         intensityEstimated: offset === 0,
@@ -72,7 +78,8 @@ function demoCarbon(now: number, demoAccounts: Array<{ id: string; provider?: st
     });
     const co2Grams = accounts.reduce((sum, entry) => sum + entry.co2Grams, 0);
     const tokens = accounts.reduce((sum, entry) => sum + (entry.tokens ?? 0), 0);
-    return { date, co2Grams, energyKwh: 12.5, tokens, gramsPerMillionTokens: (co2Grams / tokens) * 1_000_000, accounts };
+    const energyKwh = accounts.reduce((sum, entry) => sum + entry.energyKwh, 0);
+    return { date, co2Grams, energyKwh, tokens, gramsPerMillionTokens: (co2Grams / tokens) * 1_000_000, accounts };
   });
   const co2Grams = days.reduce((sum, day) => sum + day.co2Grams, 0);
   const tokens = days.reduce((sum, day) => sum + day.tokens, 0);
@@ -83,7 +90,7 @@ function demoCarbon(now: number, demoAccounts: Array<{ id: string; provider?: st
       from: days[0].date,
       to: days[days.length - 1].date,
       days,
-      totals: { co2Grams, energyKwh: 12.5 * days.length, tokens, allTokens: tokens * 3, gramsPerMillionTokens: (co2Grams / tokens) * 1_000_000 },
+      totals: { co2Grams, energyKwh: days.reduce((sum, day) => sum + day.energyKwh, 0), tokens, allTokens: tokens * 3, gramsPerMillionTokens: (co2Grams / tokens) * 1_000_000 },
       runtimes,
       unconfigured: demoAccounts.map((account) => ({ accountId: account.id, provider: account.provider, email: account.email, reason: "cloud-provider" })),
       snapshots: { latestDate: latest, missingIntensity: [] },

@@ -8,7 +8,12 @@ import { CarbonStore, type CarbonIntensityRow, type RuntimeEmissionRow } from ".
 export type { RuntimeCarbonSettings };
 
 const MAX_ENERGY_KWH_PER_DAY = 1_000_000;
+/** A GPU serving 1k tokens for more than 1 kWh is a measurement error, not a runtime. */
+const MAX_WH_PER_THOUSAND_TOKENS = 1_000;
 const MAX_SNAPSHOT_AGE_DAYS = 7;
+
+/** How a runtime's electricity is accounted: a flat day, or per 1k tokens served. */
+export type CarbonEnergyBasis = "daily-energy" | "tokens";
 const DAY_MS = 86_400_000;
 
 export function parseCarbonSettings(
@@ -32,7 +37,20 @@ export function parseCarbonSettings(
     }
     settings.energyKwhPerDay = Math.round(energy * 1000) / 1000;
   }
-  if (settings.country === undefined && settings.energyKwhPerDay === undefined) return { ok: true, value: undefined };
+  if (input.whPerThousandTokens !== undefined && input.whPerThousandTokens !== null && input.whPerThousandTokens !== "") {
+    const wh = Number(input.whPerThousandTokens);
+    if (!Number.isFinite(wh) || wh < 0 || wh > MAX_WH_PER_THOUSAND_TOKENS) {
+      return { ok: false, error: `carbon.whPerThousandTokens must be between 0 and ${MAX_WH_PER_THOUSAND_TOKENS}` };
+    }
+    if (wh > 0) settings.whPerThousandTokens = Math.round(wh * 10_000) / 10_000;
+  }
+  if (
+    settings.country === undefined &&
+    settings.energyKwhPerDay === undefined &&
+    settings.whPerThousandTokens === undefined
+  ) {
+    return { ok: true, value: undefined };
+  }
   return { ok: true, value: settings };
 }
 
@@ -89,7 +107,12 @@ export type CarbonSummaryAccountDay = {
   accountId: string;
   country: string;
   countryName: string;
-  energyKwh: number;
+  /** Which input produced the energy: a flat day, or the tokens served. */
+  basis: CarbonEnergyBasis;
+  /** Daily energy: configured, or derived from tokens × efficiency. Null when unknown. */
+  energyKwh: number | null;
+  /** Configured efficiency, only for the token basis. */
+  whPerThousandTokens: number | null;
   gramsPerKwh: number | null;
   /** Snapshot day whose intensity was used; older than `date` when today is not saved yet. */
   intensityDate: string | null;
@@ -128,7 +151,10 @@ export type CarbonSummary = {
     email?: string;
     country: string;
     countryName: string;
-    energyKwhPerDay: number;
+    basis: CarbonEnergyBasis;
+    /** Flat daily estimate, or the average day implied by the efficiency. */
+    energyKwhPerDay: number | null;
+    whPerThousandTokens: number | null;
   }>;
   unconfigured: Array<{ accountId: string; provider: string | null; email?: string; reason: string }>;
   snapshots: {
@@ -349,12 +375,17 @@ export class CarbonService {
         continue;
       }
       const country = normalizeCarbonCountry(account.carbon?.country);
-      const energy = Number(account.carbon?.energyKwhPerDay);
       if (!country) {
         unconfigured.push({ accountId: account.id, provider, email: account.email, reason: "missing-country" });
         continue;
       }
-      if (!Number.isFinite(energy) || energy <= 0) {
+      // A measured efficiency beats a flat estimate: the runtime then pays for
+      // the tokens it actually served, not for being switched on.
+      const wh = Number(account.carbon?.whPerThousandTokens);
+      const tokenBasis = Number.isFinite(wh) && wh > 0;
+      const dailyEnergy = Number(account.carbon?.energyKwhPerDay);
+      const dailyBasis = !tokenBasis && Number.isFinite(dailyEnergy) && dailyEnergy > 0;
+      if (!tokenBasis && !dailyBasis) {
         unconfigured.push({ accountId: account.id, provider, email: account.email, reason: "missing-energy" });
         continue;
       }
@@ -364,7 +395,9 @@ export class CarbonService {
         email: account.email,
         country,
         countryName: carbonCountryName(country),
-        energyKwhPerDay: energy,
+        basis: tokenBasis ? "tokens" : "daily-energy",
+        energyKwhPerDay: tokenBasis ? null : dailyEnergy,
+        whPerThousandTokens: tokenBasis ? wh : null,
       });
     }
 
@@ -384,18 +417,27 @@ export class CarbonService {
       const accountDays: CarbonSummaryAccountDay[] = [];
       for (const runtime of runtimes) {
         const tokens = input.tokens.get(runtime.accountId)?.get(date);
+        const tokenTotal = typeof tokens === "number" ? tokens : null;
+        // Energy of the day: configured, or the tokens served × the efficiency.
+        const energyKwh = runtime.basis === "tokens"
+          ? tokenTotal === null
+            ? null
+            : (tokenTotal / 1000) * (runtime.whPerThousandTokens ?? 0) / 1000
+          : runtime.energyKwhPerDay;
         const saved = rollupByKey.get(`${runtime.accountId}\u0000${date}`);
         if (saved) {
           accountDays.push({
             accountId: runtime.accountId,
             country: saved.country,
             countryName: carbonCountryName(saved.country),
+            basis: saved.basis,
             energyKwh: saved.energyKwh,
+            whPerThousandTokens: saved.whPerThousandTokens,
             gramsPerKwh: saved.gramsPerKwh,
             intensityDate: saved.date,
             intensityEstimated: false,
             co2Grams: saved.co2Grams,
-            tokens: typeof tokens === "number" ? tokens : saved.tokensTotal,
+            tokens: tokenTotal ?? saved.tokensTotal,
             gramsPerMillionTokens: saved.gramsPerMillionTokens,
             source: "rollup",
           });
@@ -408,25 +450,30 @@ export class CarbonService {
             accountId: runtime.accountId,
             country: runtime.country,
             countryName: runtime.countryName,
-            energyKwh: runtime.energyKwhPerDay,
+            basis: runtime.basis,
+            energyKwh,
+            whPerThousandTokens: runtime.whPerThousandTokens,
             gramsPerKwh: null,
             intensityDate: null,
             intensityEstimated: false,
             co2Grams: null,
-            tokens: typeof tokens === "number" ? tokens : null,
+            tokens: tokenTotal,
             gramsPerMillionTokens: null,
             source: "snapshot",
           });
           continue;
         }
-        const co2Grams = runtime.energyKwhPerDay * resolved.row.gramsPerKwh;
-        const tokenTotal = typeof tokens === "number" ? tokens : null;
-        const gramsPerMillionTokens = tokenTotal && tokenTotal > 0 ? (co2Grams / tokenTotal) * 1_000_000 : null;
+        const co2Grams = energyKwh === null ? null : energyKwh * resolved.row.gramsPerKwh;
+        const gramsPerMillionTokens = co2Grams !== null && tokenTotal && tokenTotal > 0
+          ? (co2Grams / tokenTotal) * 1_000_000
+          : null;
         accountDays.push({
           accountId: runtime.accountId,
           country: runtime.country,
           countryName: runtime.countryName,
-          energyKwh: runtime.energyKwhPerDay,
+          basis: runtime.basis,
+          energyKwh,
+          whPerThousandTokens: runtime.whPerThousandTokens,
           gramsPerKwh: resolved.row.gramsPerKwh,
           intensityDate: resolved.row.date,
           intensityEstimated: resolved.estimated,
@@ -435,12 +482,14 @@ export class CarbonService {
           gramsPerMillionTokens,
           source: "snapshot",
         });
-        if (input.persist !== false && date < today && tokenTotal !== null) {
+        if (input.persist !== false && date < today && tokenTotal !== null && energyKwh !== null && co2Grams !== null) {
           const row: RuntimeEmissionRow = {
             accountId: runtime.accountId,
             date,
             country: runtime.country,
-            energyKwh: runtime.energyKwhPerDay,
+            basis: runtime.basis,
+            whPerThousandTokens: runtime.whPerThousandTokens,
+            energyKwh,
             gramsPerKwh: resolved.row.gramsPerKwh,
             co2Grams,
             tokensTotal: tokenTotal,
@@ -452,7 +501,7 @@ export class CarbonService {
         }
       }
       const co2Grams = accountDays.reduce((sum, entry) => sum + (entry.co2Grams ?? 0), 0);
-      const energyKwh = accountDays.reduce((sum, entry) => sum + entry.energyKwh, 0);
+      const energyKwh = accountDays.reduce((sum, entry) => sum + (entry.energyKwh ?? 0), 0);
       const tokens = accountDays.reduce((sum, entry) => sum + (entry.tokens ?? 0), 0);
       days.push({
         date,

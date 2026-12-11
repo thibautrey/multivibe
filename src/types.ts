@@ -125,6 +125,12 @@ export type RuntimeCarbonSettings = {
   country?: string;
   /** Energy the runtime is estimated to consume per day, in kWh. */
   energyKwhPerDay?: number;
+  /**
+   * Optional: measured efficiency of the runtime, in Wh per 1k tokens served
+   * (think GPU power × time per token). When set, the daily energy is derived
+   * from the tokens the runtime actually served instead of a flat estimate.
+   */
+  whPerThousandTokens?: number;
 };
 
 export type Account = {
