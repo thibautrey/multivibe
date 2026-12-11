@@ -128,6 +128,12 @@ export function createAdminPaymentsRouter({ store, payments, publicBaseUrl }: Op
       }
       patch.enabled = body.enabled;
     }
+    if ("carryOverUnusedCredits" in body) {
+      if (typeof body.carryOverUnusedCredits !== "boolean") {
+        return res.status(400).json({ error: "invalid_carry_over" });
+      }
+      patch.carryOverUnusedCredits = body.carryOverUnusedCredits;
+    }
     if ("currency" in body) {
       const currency = String(body.currency ?? "").trim().toUpperCase();
       if (!/^[A-Z]{3}$/.test(currency)) {
