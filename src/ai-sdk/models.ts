@@ -2,6 +2,7 @@ import { createReplicateModel } from "./expansion-gateways/index.js";
 import { createAnthropicCodec } from "./anthropic-model.js";
 import { createGoogleModel } from "./transports/google.js";
 import { createOpenAICompatibleModel } from "./transports/openai-compatible.js";
+import { createOpenAIModel } from "./transports/openai-responses.js";
 import type { SdkModel } from "./model.js";
 import type { Account } from "../types.js";
 import { sdkProvider, sdkAccountBaseUrl } from "./providers.js";
@@ -18,7 +19,13 @@ export function createSdkModel(account: Account, model: string, fetchImpl?: type
     return createGoogleModel({ modelId: model, apiKey: account.accessToken, baseURL, fetch: fetchImpl });
   }
   if (provider.adapter !== "compatible") throw new Error("Provider adapter is not installed");
-  return createOpenAICompatibleModel({
+  // OpenAI's own endpoint refuses function tools combined with reasoning over
+  // chat completions for its reasoning families; those turns go over
+  // /v1/responses, every other turn keeps the chat path.
+  const create = provider.id === "openai" || provider.id === "azure-foundry"
+    ? createOpenAIModel
+    : createOpenAICompatibleModel;
+  return create({
     provider: provider.id,
     modelId: model,
     baseURL,
