@@ -1,0 +1,226 @@
+name: multivibe-bg
+
+# Blue-green deployment of the self-hosted instance.
+#
+# Two application colours share the same `./data` and are never both serving at
+# once; `multivibe-proxy` owns the public sockets (1455 http, 1457 the ChatGPT
+# relay) and points at the colour that is live (see
+# deploy/bluegreen/nginx/active.conf). `deploy/bluegreen/deploy.sh` builds,
+# starts the idle colour, waits for its /health build id, reloads the proxy,
+# then freezes the outgoing store and drains the requests it still holds.
+#
+#   deploy/bluegreen/deploy.sh
+#
+# The plain docker-compose.yml single-container service stays available for
+# anyone who does not want the two-colour setup; do not run both on one host.
+
+x-multivibe-app: &multivibe-app
+  build:
+    context: .
+    args:
+      GIT_SHA: ${GIT_SHA:?GIT_SHA must be set to the deployed commit}
+      BUILD_ID: ${BUILD_ID:?BUILD_ID must be set to the deployed commit}
+  init: true
+  environment:
+    - "TRACE_ANALYTICS_DB_PATH=/analytics/stats.sqlite"
+    - MULTIVIBE_CONTROL_PLANE=true
+    - PORT=1456
+    - HOST=127.0.0.1
+    - CONTROL_PLANE_PORT=1456
+    - V1_EDGE_HOST=0.0.0.0
+    - V1_EDGE_PORT=1455
+    - NODE_CONTROL_PLANE_URL=http://127.0.0.1:1456
+    - V1_EDGE_BASE_URL=http://127.0.0.1:1455
+    - V1_EDGE_INTERNAL_JOB_TOKEN=${V1_EDGE_INTERNAL_JOB_TOKEN:-}
+    - PUBLIC_BASE_URL=http://localhost:1455
+    - MULTIVIBE_MARKETPLACE_URL=${MULTIVIBE_MARKETPLACE_URL:-https://marketplace.multivibe.cloud}
+    - MULTIVIBE_MARKETPLACE_SECRET_PATH=${MULTIVIBE_MARKETPLACE_SECRET_PATH:-/data/payments-credentials.json}
+    - MULTIVIBE_MARKETPLACE_POLL_INTERVAL_MS=${MULTIVIBE_MARKETPLACE_POLL_INTERVAL_MS:-60000}
+    # Optional transactional email. Disabled unless MULTIVIBE_SMTP_ENABLED=true.
+    - MULTIVIBE_SMTP_ENABLED=${MULTIVIBE_SMTP_ENABLED:-false}
+    - SMTP_HOST=${SMTP_HOST:-}
+    - SMTP_PORT=${SMTP_PORT:-587}
+    - SMTP_SECURE=${SMTP_SECURE:-false}
+    - SMTP_USER=${SMTP_USER:-}
+    - SMTP_PASSWORD=${SMTP_PASSWORD:-}
+    - "SMTP_FROM=${SMTP_FROM:-MultiVibe <no-reply@multivibe.cloud>}"
+    - SMTP_REPLY_TO=${SMTP_REPLY_TO:-}
+    # Onboarding product-tip journey; enabled unless set to false.
+    - MULTIVIBE_ONBOARDING_EMAILS=${MULTIVIBE_ONBOARDING_EMAILS:-}
+    # Weekly usage recap (Sunday 18:00) and annual review (December 24);
+    # enabled unless set to false.
+    - MULTIVIBE_WEEKLY_DIGEST=${MULTIVIBE_WEEKLY_DIGEST:-}
+    - MULTIVIBE_YEARLY_RECAP=${MULTIVIBE_YEARLY_RECAP:-}
+    # Monthly subscription offer (first Monday, 09:00) for pay-as-you-go
+    # members; off unless set to true and only sent when priced plans exist.
+    - MULTIVIBE_SUBSCRIPTION_NUDGE=${MULTIVIBE_SUBSCRIPTION_NUDGE:-}
+    # Low-balance email alert; enabled unless set to false.
+    - MULTIVIBE_LOW_BALANCE_ALERTS=${MULTIVIBE_LOW_BALANCE_ALERTS:-}
+    # Server timezone, used by the weekly recap schedule.
+    - TZ=${TZ:-UTC}
+    # Dashboard-managed provider (Google Workspace) and its OAuth redirect URI.
+    - MULTIVIBE_PUBLIC_URL=${MULTIVIBE_PUBLIC_URL:-}
+    # Passkeys bind to the origin the browser sees. Behind a proxy set the
+    # public origin; the RP ID only when it differs from that origin's host.
+    - MULTIVIBE_PUBLIC_ORIGIN=${MULTIVIBE_PUBLIC_ORIGIN:-}
+    - MULTIVIBE_WEBAUTHN_RP_ID=${MULTIVIBE_WEBAUTHN_RP_ID:-}
+    - NOTIFICATION_CREDENTIALS_PATH=${NOTIFICATION_CREDENTIALS_PATH:-/data/notification-credentials.json}
+    - STORE_PATH=/data/accounts.json
+    - MODULES_PATH=/data/modules
+    - OAUTH_STATE_PATH=/data/oauth-state.json
+    - TRACE_FILE_PATH=/data/requests-trace.jsonl
+    - V1_EDGE_JOBS_PATH=/data/v1-edge-jobs.json
+    - V1_EDGE_MODELS_CACHE_PATH=/data/v1-edge-models-cache.json
+    - EDGE_SYSTEMONE_ENABLED=${EDGE_SYSTEMONE_ENABLED:-0}
+    - REQUEST_BODY_LIMIT=${REQUEST_BODY_LIMIT:-500mb}
+    - CHATGPT_BASE_URL=https://chatgpt.com
+    # The ChatGPT backend relay is opt-in; it forwards caller credentials and
+    # has no access control of its own.
+    - BACKEND_RELAY_ENABLED=${BACKEND_RELAY_ENABLED:-false}
+    - BACKEND_RELAY_PORT=${BACKEND_RELAY_PORT:-1457}
+    - BACKEND_RELAY_HOST=${BACKEND_RELAY_HOST:-0.0.0.0}
+    - BACKEND_RELAY_CERT=${BACKEND_RELAY_CERT:-/data/tls/server.pem}
+    - BACKEND_RELAY_KEY=${BACKEND_RELAY_KEY:-/data/tls/server.key}
+    - BACKEND_RELAY_CA=${BACKEND_RELAY_CA:-/data/tls/ca.pem}
+    # Captures relayed ChatGPT requests as daily JSONL for format review.
+    # Empty keeps capture off and writes nothing.
+    - RELAY_TRACE_DIR=${RELAY_TRACE_DIR:-}
+    - RELAY_TRACE_MAX_BODY_BYTES=${RELAY_TRACE_MAX_BODY_BYTES:-65536}
+    - BACKEND_RELAY_SAN=${BACKEND_RELAY_SAN:-localhost,127.0.0.1}
+    - BACKEND_RELAY_TIMEOUT_MS=${BACKEND_RELAY_TIMEOUT_MS:-60000}
+    - REALTIME_PROVIDER=${REALTIME_PROVIDER:-openai}
+    - REALTIME_WEBRTC_CALL_URL=${REALTIME_WEBRTC_CALL_URL:-}
+    - REALTIME_REQUEST_TIMEOUT_MS=${REALTIME_REQUEST_TIMEOUT_MS:-30000}
+    # Wins over REALTIME_REQUEST_TIMEOUT_MS for regular (non-realtime) inference.
+    # 30s was too short for long generations such as meeting summaries.
+    - V1_EDGE_UPSTREAM_TIMEOUT_MS=${V1_EDGE_UPSTREAM_TIMEOUT_MS:-600000}
+    - REALTIME_CASCADE_ENABLED=${REALTIME_CASCADE_ENABLED:-}
+    - REALTIME_CASCADE_MODEL=${REALTIME_CASCADE_MODEL:-multivibe/voice}
+    - REALTIME_CASCADE_LLM_MODEL=${REALTIME_CASCADE_LLM_MODEL:-}
+    - REALTIME_STT_URL=${REALTIME_STT_URL:-}
+    - REALTIME_STT_API_KEY=${REALTIME_STT_API_KEY:-}
+    - REALTIME_STT_MODEL=${REALTIME_STT_MODEL:-whisper-1}
+    - REALTIME_TTS_URL=${REALTIME_TTS_URL:-}
+    - REALTIME_TTS_API_KEY=${REALTIME_TTS_API_KEY:-}
+    - REALTIME_TTS_MODEL=${REALTIME_TTS_MODEL:-kokoro}
+    - REALTIME_TTS_VOICE=${REALTIME_TTS_VOICE:-af_heart}
+    - REALTIME_TTS_RESPONSE_FORMAT=${REALTIME_TTS_RESPONSE_FORMAT:-pcm}
+    - REALTIME_MAX_AUDIO_BYTES=${REALTIME_MAX_AUDIO_BYTES:-12582912}
+    - REALTIME_MAX_CONVERSATION_ITEMS=${REALTIME_MAX_CONVERSATION_ITEMS:-128}
+    - REALTIME_MAX_SESSION_SECONDS=${REALTIME_MAX_SESSION_SECONDS:-3600}
+    - REALTIME_ADAPTER_TIMEOUT_MS=${REALTIME_ADAPTER_TIMEOUT_MS:-120000}
+    - REALTIME_CLIENT_SECRET_TTL_SECONDS=${REALTIME_CLIENT_SECRET_TTL_SECONDS:-600}
+    - IMAGE_REQUEST_TIMEOUT_MS=${IMAGE_REQUEST_TIMEOUT_MS:-300000}
+    - UPSTREAM_PATH=/backend-api/codex/responses
+    - "PROXY_MODELS=${PROXY_MODELS:-gpt-5.3-codex,gpt-5.2-codex,gpt-5-codex}"
+    - MODELS_CLIENT_VERSION=1.0.0
+    - MODELS_CACHE_MS=600000
+    - CODEX_SESSION_AFFINITY=${CODEX_SESSION_AFFINITY:-false}
+    - CODEX_SESSION_AFFINITY_TTL_MS=${CODEX_SESSION_AFFINITY_TTL_MS:-3600000}
+    - CODEX_SESSION_AFFINITY_MAX_ENTRIES=${CODEX_SESSION_AFFINITY_MAX_ENTRIES:-10000}
+    - EXCLUDED_PROVIDER_MODELS=openai-compatible:gpt-5.5,mistral:mistral-medium-latest
+    # The edge refuses to bind a public interface with the placeholder token.
+    # Set a strong ADMIN_TOKEN in .env before exposing this instance.
+    - ADMIN_TOKEN=${ADMIN_TOKEN:-change-me}
+    # Required for public inference: with no key, the edge refuses to expose
+    # /v1 unless MULTIVIBE_ALLOW_ANONYMOUS=true is set for an isolated lab.
+    - PROXY_API_KEY=${PROXY_API_KEY:-}
+    - PROXY_API_KEYS=${PROXY_API_KEYS:-}
+    - MULTIVIBE_ALLOW_INSECURE_ADMIN=${MULTIVIBE_ALLOW_INSECURE_ADMIN:-false}
+    - MULTIVIBE_ALLOW_ANONYMOUS=${MULTIVIBE_ALLOW_ANONYMOUS:-false}
+    # Optional: let the admin mint/revoke Cloudflare Access service tokens
+    # with dashboard API keys. Disabled unless explicitly opted in.
+    - CLOUDFLARE_ACCESS_PROVISIONING=${CLOUDFLARE_ACCESS_PROVISIONING:-false}
+    - CLOUDFLARE_ACCOUNT_ID=${CLOUDFLARE_ACCOUNT_ID:-}
+    - CLOUDFLARE_API_TOKEN=${CLOUDFLARE_API_TOKEN:-}
+    - CLOUDFLARE_ACCESS_APPS=${CLOUDFLARE_ACCESS_APPS:-}
+    - CLOUDFLARE_ACCESS_TOKEN_DURATION=${CLOUDFLARE_ACCESS_TOKEN_DURATION:-8760h}
+    - CLAUDE_CODE_MODEL=${CLAUDE_CODE_MODEL:-gpt-5.6-luna}
+    - CLAUDE_CODE_FAST_MODEL=${CLAUDE_CODE_FAST_MODEL:-gpt-5.4-mini}
+    - OAUTH_CLIENT_ID=app_EMoamEEZ73f0CkXaXp7hrann
+    - OAUTH_AUTHORIZATION_URL=https://auth.openai.com/oauth/authorize
+    - OAUTH_TOKEN_URL=https://auth.openai.com/oauth/token
+    - OAUTH_SCOPE=openid profile email offline_access
+    - OAUTH_REDIRECT_URI=http://localhost:1455/auth/callback
+    # Optional Headroom request-half compression (disabled when empty).
+    - HEADROOM_COMPRESS_URL=${HEADROOM_COMPRESS_URL:-}
+    - HEADROOM_PROXY_TOKEN=${HEADROOM_PROXY_TOKEN:-}
+    - HEADROOM_TIMEOUT_MS=${HEADROOM_TIMEOUT_MS:-3000}
+    - HEADROOM_MIN_BYTES=${HEADROOM_MIN_BYTES:-4096}
+    - HEADROOM_COMPRESS_MODE=${HEADROOM_COMPRESS_MODE:-}
+    # The Headroom extension persists the contract it pushes to the edge here;
+    # the saved runtime override wins over the HEADROOM_COMPRESS_* defaults.
+    - HEADROOM_STATE_PATH=/data/headroom-runtime.json
+    # Docker access for the extension provisioner (see the socket mount below).
+    # The sidecar joins MultiVibe's own network; set MULTIVIBE_EXTENSION_NETWORK
+    # only to override that discovery.
+    - MULTIVIBE_DOCKER_SOCKET=${MULTIVIBE_DOCKER_SOCKET:-/var/run/docker.sock}
+    - MULTIVIBE_EXTENSION_NETWORK=${MULTIVIBE_EXTENSION_NETWORK:-}
+    # Sentry (optional - leave SENTRY_DSN empty to disable)
+    - SENTRY_DSN=${SENTRY_DSN:-}
+    - SENTRY_ENVIRONMENT=${SENTRY_ENVIRONMENT:-production}
+    - SENTRY_TRACES_SAMPLE_RATE=${SENTRY_TRACES_SAMPLE_RATE:-0.1}
+  volumes:
+    - ${MULTIVIBE_ANALYTICS_DIR:-./data/analytics}:/analytics
+    - ./data:/data
+    # Lets the bundled Headroom extension create, start, stop and remove its
+    # own sidecar container. Remove this mount to keep the extension manual.
+    - /var/run/docker.sock:/var/run/docker.sock
+  restart: unless-stopped
+  # A colour keeps answering the requests it already accepted while the new
+  # colour serves; the Rust edge drains for up to MULTIVIBE_SHUTDOWN_GRACE_MS
+  # (15 min), so Docker must not kill it before that.
+  stop_grace_period: 960s
+  image: multivibe-app:${BUILD_ID:?BUILD_ID must be set to the deployed commit}
+  networks:
+    - multivibe
+  healthcheck:
+    test:
+      - CMD
+      - node
+      - -e
+      - >-
+        fetch("http://127.0.0.1:1455/health").then(r=>r.json())
+        .then(j=>process.exit(j.ok===true?0:1)).catch(()=>process.exit(1))
+    interval: 5s
+    timeout: 4s
+    retries: 6
+    start_period: 60s
+  logging:
+    driver: json-file
+    options:
+      max-size: "50m"
+      max-file: "3"
+
+services:
+  multivibe-blue:
+    <<: *multivibe-app
+    container_name: multivibe-blue
+    profiles: ["blue"]
+
+  multivibe-green:
+    <<: *multivibe-app
+    container_name: multivibe-green
+    profiles: ["green"]
+
+  multivibe-proxy:
+    image: nginx:1.29-alpine
+    container_name: multivibe-proxy
+    ports:
+      - "1455:1455"
+      - "1457:1457"
+    volumes:
+      - ./deploy/bluegreen/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./deploy/bluegreen/nginx:/etc/nginx/multivibe:ro
+    networks:
+      - multivibe
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "nginx", "-t", "-q"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+networks:
+  multivibe:
+    name: multivibe
