@@ -154,6 +154,7 @@ export type CarbonSummaryDay = {
   co2Grams: number;
   energyKwh: number;
   tokens: number;
+  generatedTokens: number;
   gramsPerMillionTokens: number | null;
   accounts: CarbonSummaryAccountDay[];
 };
@@ -169,6 +170,8 @@ export type CarbonSummary = {
     tokens: number;
     /** Tokens served by every account in the period (coverage denominator). */
     allTokens: number;
+    /** Completion tokens of every priced runtime, the g/M denominator. */
+    generatedTokens: number;
     gramsPerMillionTokens: number | null;
   };
   runtimes: Array<{
@@ -569,18 +572,21 @@ export class CarbonService {
       const co2Grams = accountDays.reduce((sum, entry) => sum + (entry.co2Grams ?? 0), 0);
       const energyKwh = accountDays.reduce((sum, entry) => sum + (entry.energyKwh ?? 0), 0);
       const tokens = accountDays.reduce((sum, entry) => sum + (entry.tokens ?? 0), 0);
+      const generatedTokens = accountDays.reduce((sum, entry) => sum + (entry.generatedTokens ?? 0), 0);
       days.push({
         date,
         co2Grams,
         energyKwh,
         tokens,
-        gramsPerMillionTokens: tokens > 0 ? (co2Grams / tokens) * 1_000_000 : null,
+        generatedTokens,
+        gramsPerMillionTokens: generatedTokens > 0 ? (co2Grams / generatedTokens) * 1_000_000 : null,
         accounts: accountDays,
       });
     }
     const totalCo2 = days.reduce((sum, day) => sum + day.co2Grams, 0);
     const totalEnergy = days.reduce((sum, day) => sum + day.energyKwh, 0);
     const totalTokens = days.reduce((sum, day) => sum + day.tokens, 0);
+    const totalGenerated = days.reduce((sum, day) => sum + day.generatedTokens, 0);
     return {
       from,
       to,
@@ -590,7 +596,8 @@ export class CarbonService {
         energyKwh: totalEnergy,
         tokens: totalTokens,
         allTokens,
-        gramsPerMillionTokens: totalTokens > 0 ? (totalCo2 / totalTokens) * 1_000_000 : null,
+        generatedTokens: totalGenerated,
+        gramsPerMillionTokens: totalGenerated > 0 ? (totalCo2 / totalGenerated) * 1_000_000 : null,
       },
       runtimes,
       unconfigured,
