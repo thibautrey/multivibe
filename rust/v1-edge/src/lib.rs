@@ -2427,6 +2427,42 @@ fn account_ids_for_model(model: &str, catalog: &[Value]) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// The connections a policy may route to: exactly the provider accounts its
+/// owner configured. A host policy (no owner) stays on the shared pool, and a
+/// member policy stays on that member's own accounts. Admins are not exempt:
+/// a host policy never reaches a member's provider, and a member policy never
+/// reaches a peer's or the host's.
+fn policy_account_scope(store: &StoreFile, owner_id: Option<&str>) -> Vec<String> {
+    store
+        .accounts
+        .iter()
+        .filter(|account| account.owner_id.as_deref() == owner_id)
+        .map(|account| account.id.clone())
+        .collect()
+}
+
+/// The connections a direct model call may reach: the shared pool plus the
+/// caller's own accounts, never a peer's.
+fn callable_account_scope(store: &StoreFile, viewer: Option<&str>) -> Vec<String> {
+    store
+        .accounts
+        .iter()
+        .filter(|account| account.owner_id.is_none() || account.owner_id.as_deref() == viewer)
+        .map(|account| account.id.clone())
+        .collect()
+}
+
+/// Keep only the discovered accounts the caller's scope allows. An empty input
+/// means "whatever serves this model", which the scope answers by itself.
+fn scoped_account_ids(ids: Vec<String>, scope: &[String]) -> Vec<String> {
+    if ids.is_empty() {
+        return scope.to_vec();
+    }
+    ids.into_iter()
+        .filter(|id| scope.iter().any(|allowed| allowed == id))
+        .collect()
+}
+
 // Compatibility metadata is retained only to reject accounts created by the retired local engine.
 fn is_retired_local_account(account: &Account) -> bool {
     account.local_runtime.is_some()
@@ -3142,11 +3178,15 @@ fn routes_for_model_as(
                 .as_deref()
                 .map_or(true, |owner| viewer == Some(owner))
     }) {
+        // A policy only routes to the connections its own owner configured, so
+        // a shared policy can never spend a member's provider quota and a
+        // member's policy can never borrow the host's or a peer's.
+        let scope = policy_account_scope(store, alias.owner_id.as_deref());
         let routes = alias
             .rules
             .iter()
             .flat_map(|rule| rule.candidates.iter())
-            .flat_map(|candidate| {
+            .filter_map(|candidate| {
                 let providers = candidate
                     .provider
                     .clone()
@@ -3157,27 +3197,36 @@ fn routes_for_model_as(
                 } else {
                     candidate.account_ids.clone()
                 };
+                let account_ids = scoped_account_ids(account_ids, &scope);
+                if account_ids.is_empty() {
+                    return None;
+                }
                 let routed_model = upstream_model_for(&candidate.model, catalog);
-                providers.into_iter().map(move |provider| RouteCandidate {
+                Some(providers.into_iter().map(move |provider| RouteCandidate {
                     requested_model: requested.to_owned(),
                     model: routed_model.clone(),
                     provider: Some(provider),
                     account_ids: account_ids.clone(),
-                })
+                }))
             })
+            .flatten()
             .collect::<Vec<_>>();
         if !routes.is_empty() {
             return routes;
         }
     }
     let routed_model = upstream_model_for(requested, catalog);
+    // A direct model call reaches the shared pool and the caller's own
+    // connections, never a peer's.
+    let scope = callable_account_scope(store, viewer);
+    let account_ids = scoped_account_ids(account_ids_for_model(requested, catalog), &scope);
     providers_for_model(requested, catalog)
         .into_iter()
         .map(|provider| RouteCandidate {
             requested_model: requested.to_owned(),
             model: routed_model.clone(),
             provider: Some(provider),
-            account_ids: account_ids_for_model(requested, catalog),
+            account_ids: account_ids.clone(),
         })
         .collect()
 }
@@ -21969,6 +22018,13 @@ mod tests {
     #[test]
     fn member_alias_is_private_to_its_owner() {
         let mut store = StoreFile::default();
+        store.accounts = vec![Account {
+            id: "usr_1-connection".to_owned(),
+            owner_id: Some("usr_1".to_owned()),
+            provider: Some("openai".to_owned()),
+            enabled: true,
+            ..Default::default()
+        }];
         store.users = vec![
             json!({"id": "usr_1"}),
             json!({"id": "usr_2"}),
@@ -22003,6 +22059,149 @@ mod tests {
         // model: another member's alias is not a model for them.
         assert!(user_can_see_model(&store, "usr_1", "my-fast"));
         assert!(!user_can_see_model(&store, "usr_2", "my-fast"));
+    }
+
+    #[test]
+    fn host_policy_never_routes_to_a_member_account() {
+        fn account(id: &str, owner: Option<&str>) -> Account {
+            Account {
+                id: id.to_owned(),
+                owner_id: owner.map(str::to_owned),
+                provider: Some("openai".to_owned()),
+                enabled: true,
+                ..Default::default()
+            }
+        }
+        let mut store = StoreFile::default();
+        store.accounts = vec![
+            account("host", None),
+            account("member", Some("usr_1")),
+        ];
+        store.model_aliases.push(ModelAlias {
+            id: "shared".to_owned(),
+            enabled: true,
+            rules: vec![RoutingRule {
+                id: "primary".to_owned(),
+                candidates: vec![RoutingCandidate {
+                    model: "gpt-5.4".to_owned(),
+                    provider: Some("openai".to_owned()),
+                    ..Default::default()
+                }],
+            }],
+            ..Default::default()
+        });
+
+        // The candidate pins no account: the scope answers with the shared
+        // pool only, so a member's provider is never spendable from a host
+        // policy — admins included.
+        let routes = routes_for_model(&store, "shared", "default", &[]);
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].account_ids, vec!["host".to_owned()]);
+    }
+
+    #[test]
+    fn member_policy_stays_on_its_own_accounts() {
+        fn account(id: &str, owner: Option<&str>) -> Account {
+            Account {
+                id: id.to_owned(),
+                owner_id: owner.map(str::to_owned),
+                provider: Some("openai".to_owned()),
+                enabled: true,
+                ..Default::default()
+            }
+        }
+        let mut store = StoreFile::default();
+        store.accounts = vec![
+            account("host", None),
+            account("sam", Some("usr_1")),
+            account("peer", Some("usr_2")),
+        ];
+        store.model_aliases.push(ModelAlias {
+            id: "sam-fast".to_owned(),
+            enabled: true,
+            owner_id: Some("usr_1".to_owned()),
+            rules: vec![RoutingRule {
+                id: "primary".to_owned(),
+                candidates: vec![RoutingCandidate {
+                    model: "gpt-5.4".to_owned(),
+                    provider: Some("openai".to_owned()),
+                    account_ids: vec!["host".to_owned(), "sam".to_owned(), "peer".to_owned()],
+                }],
+            }],
+            ..Default::default()
+        });
+
+        // A pinned foreign account is dropped instead of trusted, and the
+        // member's own connection still carries the policy.
+        let routes = routes_for_model_as(&store, "sam-fast", "default", &[], Some("usr_1"));
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].account_ids, vec!["sam".to_owned()]);
+    }
+
+    #[test]
+    fn member_policy_with_only_foreign_accounts_resolves_nowhere() {
+        let mut store = StoreFile::default();
+        store.accounts = vec![Account {
+            id: "host".to_owned(),
+            provider: Some("openai".to_owned()),
+            enabled: true,
+            ..Default::default()
+        }];
+        store.model_aliases.push(ModelAlias {
+            id: "sam-fast".to_owned(),
+            enabled: true,
+            owner_id: Some("usr_1".to_owned()),
+            rules: vec![RoutingRule {
+                id: "primary".to_owned(),
+                candidates: vec![RoutingCandidate {
+                    model: "gpt-5.4".to_owned(),
+                    provider: Some("openai".to_owned()),
+                    account_ids: vec!["host".to_owned()],
+                }],
+            }],
+            ..Default::default()
+        });
+        assert!(
+            routes_for_model_as(&store, "sam-fast", "default", &[], Some("usr_1")).is_empty()
+        );
+    }
+
+    #[test]
+    fn direct_model_call_reaches_the_shared_pool_and_its_own_accounts() {
+        fn account(id: &str, owner: Option<&str>) -> Account {
+            Account {
+                id: id.to_owned(),
+                owner_id: owner.map(str::to_owned),
+                provider: Some("openai".to_owned()),
+                enabled: true,
+                ..Default::default()
+            }
+        }
+        let mut store = StoreFile::default();
+        store.accounts = vec![
+            account("host", None),
+            account("sam", Some("usr_1")),
+            account("peer", Some("usr_2")),
+        ];
+        let catalog = vec![json!({
+            "id": "gpt-5.4",
+            "metadata": {
+                "provider": "openai",
+                "account_ids": ["host", "sam", "peer"]
+            }
+        })];
+
+        let mine = routes_for_model_as(&store, "gpt-5.4", "default", &catalog, Some("usr_1"));
+        assert_eq!(mine.len(), 1);
+        assert_eq!(
+            mine[0].account_ids,
+            vec!["host".to_owned(), "sam".to_owned()]
+        );
+
+        // The host caller never sees a member's provider.
+        let host = routes_for_model(&store, "gpt-5.4", "default", &catalog);
+        assert_eq!(host.len(), 1);
+        assert_eq!(host[0].account_ids, vec!["host".to_owned()]);
     }
 
     #[test]
