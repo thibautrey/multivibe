@@ -3,6 +3,7 @@ import { useT } from "../../i18n";
 import {
   carbonSourceLabel,
   formatCarbonGrams,
+  formatEfficiency,
   formatEnergyKwh,
   formatIntensity,
   formatTokenCount,
@@ -217,7 +218,7 @@ export function CarbonTab({ api, onNavigate }: CarbonTabProps) {
                 <tr>
                   <th scope="col">{t("Runtime name")}</th>
                   <th scope="col">{t("Grid")}</th>
-                  <th scope="col">{t("Energy per day")}</th>
+                  <th scope="col">{t("Energy basis")}</th>
                   <th scope="col">{t("Intensity")}</th>
                   <th scope="col">{t("CO₂e per day")}</th>
                   <th scope="col">{t("CO₂e per million tokens")}</th>
@@ -227,7 +228,9 @@ export function CarbonTab({ api, onNavigate }: CarbonTabProps) {
               <tbody>
                 {runtimes.map((runtime) => {
                   const total = byRuntime.get(runtime.accountId);
+                  const dayCount = Math.max(1, summary?.days.length ?? 1);
                   const gramsPerMillion = total && total.tokens > 0 ? (total.co2Grams / total.tokens) * 1_000_000 : null;
+                  const averageCo2Grams = total ? total.co2Grams / dayCount : null;
                   const day = summary?.days.at(-1)?.accounts.find((entry) => entry.accountId === runtime.accountId);
                   return (
                     <tr key={runtime.accountId}>
@@ -236,14 +239,17 @@ export function CarbonTab({ api, onNavigate }: CarbonTabProps) {
                         <small>{runtime.provider ?? t("Custom runtime")}</small>
                       </td>
                       <td>{t(runtime.countryName)}</td>
-                      <td>{formatEnergyKwh(runtime.energyKwhPerDay)}</td>
+                      <td>
+                        {runtime.basis === "tokens" ? formatEfficiency(runtime.whPerThousandTokens) : formatEnergyKwh(runtime.energyKwhPerDay)}
+                        <small>{runtime.basis === "tokens" ? t("Measured") : t("Estimate")}</small>
+                      </td>
                       <td>
                         {formatIntensity(day?.gramsPerKwh)}
                         {day?.intensityEstimated && day.intensityDate && (
                           <small>{t("From {date}", { date: day.intensityDate })}</small>
                         )}
                       </td>
-                      <td>{formatCarbonGrams(day?.co2Grams)}</td>
+                      <td>{formatCarbonGrams(averageCo2Grams)}</td>
                       <td>{formatCarbonGrams(gramsPerMillion)}</td>
                       <td>{formatTokenCount(total?.tokens)}</td>
                     </tr>

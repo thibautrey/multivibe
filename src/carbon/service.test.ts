@@ -61,6 +61,114 @@ test("carbon settings accept a European code and a daily energy estimate", () =>
   assert.equal(parseCarbonSettings({ energyKwhPerDay: "abc" }).ok, false);
 });
 
+test("a measured efficiency in Wh per 1k tokens is accepted next to the flat estimate", () => {
+  assert.deepEqual(parseCarbonSettings({ country: "fr", whPerThousandTokens: "1.03" }), {
+    ok: true,
+    value: { country: "fr", whPerThousandTokens: 1.03 },
+  });
+  assert.deepEqual(parseCarbonSettings({ country: "fr", whPerThousandTokens: 0 }), {
+    ok: true,
+    value: { country: "fr" },
+  });
+  assert.equal(parseCarbonSettings({ whPerThousandTokens: -1 }).ok, false);
+  assert.equal(parseCarbonSettings({ whPerThousandTokens: 5000 }).ok, false);
+});
+
+test("the token basis derives the day from the tokens served", async () => {
+  const dir = tempDir();
+  const service = serviceWith(dir);
+  try {
+    service.store.upsertIntensity({
+      country: "fr",
+      date: YESTERDAY,
+      gramsPerKwh: 40,
+      mixMwh: { nuclear: 1 },
+      generationMwh: 1,
+      unclassifiedMwh: 0,
+      intervalMinutes: 60,
+      source: "energy-charts",
+      methodology: "production-mix-lifecycle-factors-v1",
+      fetchedAt: NOW,
+    });
+    const measured: Account = { ...runtime, id: "gpu-measured", carbon: { country: "fr", whPerThousandTokens: 1.03 } };
+    const summary = await service.summarize({
+      accounts: [measured],
+      days: [YESTERDAY],
+      tokens: new Map([["gpu-measured", new Map([[YESTERDAY, 2_000_000]])]]),
+      persist: false,
+    });
+    const day = summary.days[0].accounts[0];
+    assert.equal(summary.runtimes[0].basis, "tokens");
+    assert.equal(day.basis, "tokens");
+    assert.equal(day.energyKwh, 2.06, "2M tokens at 1.03 Wh/1k = 2.06 kWh");
+    assert.equal(day.co2Grams, 2.06 * 40);
+    // 1M tokens = 1.03 kWh here, so the per-token ratio is intensity × efficiency.
+    assert.equal(day.gramsPerMillionTokens, 41.2);
+  } finally {
+    service.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the token basis without token history leaves the day unpriced", async () => {
+  const dir = tempDir();
+  const service = serviceWith(dir);
+  try {
+    service.store.upsertIntensity({
+      country: "fr",
+      date: YESTERDAY,
+      gramsPerKwh: 40,
+      mixMwh: { nuclear: 1 },
+      generationMwh: 1,
+      unclassifiedMwh: 0,
+      intervalMinutes: 60,
+      source: "energy-charts",
+      methodology: "production-mix-lifecycle-factors-v1",
+      fetchedAt: NOW,
+    });
+    const measured: Account = { ...runtime, id: "gpu-measured", carbon: { country: "fr", whPerThousandTokens: 1.03 } };
+    const summary = await service.summarize({ accounts: [measured], days: [YESTERDAY], tokens: new Map() });
+    const day = summary.days[0].accounts[0];
+    assert.equal(day.energyKwh, null);
+    assert.equal(day.co2Grams, null);
+    assert.equal(service.store.listRuntimeEmissions({}).length, 0, "nothing is rolled up without tokens");
+  } finally {
+    service.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a measured efficiency wins over a flat daily estimate", async () => {
+  const dir = tempDir();
+  const service = serviceWith(dir);
+  try {
+    service.store.upsertIntensity({
+      country: "fr",
+      date: YESTERDAY,
+      gramsPerKwh: 40,
+      mixMwh: { nuclear: 1 },
+      generationMwh: 1,
+      unclassifiedMwh: 0,
+      intervalMinutes: 60,
+      source: "energy-charts",
+      methodology: "production-mix-lifecycle-factors-v1",
+      fetchedAt: NOW,
+    });
+    const both: Account = { ...runtime, carbon: { country: "fr", energyKwhPerDay: 99, whPerThousandTokens: 1 } };
+    const summary = await service.summarize({
+      accounts: [both],
+      days: [YESTERDAY],
+      tokens: new Map([["gpu-1", new Map([[YESTERDAY, 1_000_000]])]]),
+      persist: false,
+    });
+    assert.equal(summary.runtimes[0].basis, "tokens");
+    assert.equal(summary.days[0].accounts[0].energyKwh, 1);
+  } finally {
+    service.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("the daily sweep stores every grid of a complete day and skips saved rows", async () => {
   const dir = tempDir();
   let calls = 0;

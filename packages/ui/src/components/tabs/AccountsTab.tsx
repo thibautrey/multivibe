@@ -127,7 +127,9 @@ type EditAccountState = {
   healthUrl: string;
   metricsUrl: string;
   carbonCountry: string;
+  carbonBasis: "daily" | "tokens";
   carbonEnergyKwhPerDay: string;
+  carbonWhPerThousandTokens: string;
 };
 
 type OAuthDialogState = {
@@ -149,6 +151,26 @@ type OAuthDialogState = {
   pendingEnabled?: boolean;
   provider: "openai" | "opencode" | "xai" | "github-copilot";
 };
+
+/**
+ * The account PATCH carries one energy basis at a time: a flat daily estimate,
+ * or the measured Wh per 1k tokens. Anything else (cloud location, no country)
+ * clears the block so a stale estimate cannot linger.
+ */
+function carbonSettingsForSave(account: EditAccountState): Account["carbon"] | null {
+  if (account.location === "cloud") return null;
+  const country = account.carbonCountry.trim();
+  const dailyEnergy = account.carbonEnergyKwhPerDay.trim();
+  const efficiency = account.carbonWhPerThousandTokens.trim();
+  const hasValue = account.carbonBasis === "daily" ? Boolean(dailyEnergy) : Boolean(efficiency);
+  if (!country && !hasValue) return null;
+  return {
+    country: country || undefined,
+    ...(account.carbonBasis === "daily"
+      ? { energyKwhPerDay: dailyEnergy ? Number(dailyEnergy) : undefined }
+      : { whPerThousandTokens: efficiency ? Number(efficiency) : undefined }),
+  };
+}
 
 function isOAuthProvider(provider: AccountProvider) {
   return provider === "openai" || provider === "xai" || provider === "github-copilot";
@@ -1015,7 +1037,9 @@ export function AccountsTab(props: Props) {
       healthUrl: account.capacityProfile?.healthUrl ?? "",
       metricsUrl: account.capacityProfile?.metricsUrl ?? "",
       carbonCountry: account.carbon?.country ?? "",
+      carbonBasis: account.carbon?.whPerThousandTokens ? "tokens" : "daily",
       carbonEnergyKwhPerDay: account.carbon?.energyKwhPerDay === undefined ? "" : String(account.carbon.energyKwhPerDay),
+      carbonWhPerThousandTokens: account.carbon?.whPerThousandTokens === undefined ? "" : String(account.carbon.whPerThousandTokens),
     });
     setEditOAuthMethod("device");
     if (account.provider === "ai-sdk" && capabilities.providerModelDiscovery) void loadAccountProviderModels(account.id);
@@ -1079,12 +1103,7 @@ export function AccountsTab(props: Props) {
         },
         // Cloud providers expose neither a grid nor a power draw, so the
         // accounting fields only apply to runtimes the admin hosts.
-        carbon: editingAccount.location === "cloud" || (!editingAccount.carbonCountry.trim() && !editingAccount.carbonEnergyKwhPerDay.trim())
-          ? null
-          : {
-              country: editingAccount.carbonCountry || undefined,
-              energyKwhPerDay: editingAccount.carbonEnergyKwhPerDay ? Number(editingAccount.carbonEnergyKwhPerDay) : undefined,
-            },
+        carbon: carbonSettingsForSave(editingAccount),
       }, capabilities, "update"));
       closeEditModal();
     } finally {
@@ -1477,9 +1496,11 @@ export function AccountsTab(props: Props) {
                     </span>
                     {!isCloud && a.carbon?.country && (
                       <span className="provider-card-carbon badge" title={t("Carbon accounting: grid country and daily energy estimate")}>
-                        {a.carbon.energyKwhPerDay
-                          ? t("{country} · {energy} kWh/day", { country: t(carbonCountryName(a.carbon.country)), energy: a.carbon.energyKwhPerDay })
-                          : t(carbonCountryName(a.carbon.country))}
+                        {a.carbon.whPerThousandTokens
+                          ? t("{country} · {energy} Wh/1k tok", { country: t(carbonCountryName(a.carbon.country)), energy: a.carbon.whPerThousandTokens })
+                          : a.carbon.energyKwhPerDay
+                            ? t("{country} · {energy} kWh/day", { country: t(carbonCountryName(a.carbon.country)), energy: a.carbon.energyKwhPerDay })
+                            : t(carbonCountryName(a.carbon.country))}
                       </span>
                     )}
                     {!isCloud && tracksSubscriptionQuota(a) && (
@@ -2220,14 +2241,36 @@ export function AccountsTab(props: Props) {
                       ))}
                     </select>
                   </label>
-                  <label>{t("Energy per day (kWh)")}
-                    <input
-                      type="number" min="0" step="0.1"
-                      value={editingAccount.carbonEnergyKwhPerDay}
-                      onChange={(e) => setEditingAccount((current) => current ? { ...current, carbonEnergyKwhPerDay: e.target.value } : current)}
-                      placeholder={t("For example 9")}
-                    />
+                  <label>{t("Energy input")}
+                    <select
+                      value={editingAccount.carbonBasis}
+                      onChange={(e) => setEditingAccount((current) => current ? { ...current, carbonBasis: e.target.value as "daily" | "tokens" } : current)}
+                    >
+                      <option value="daily">{t("Fixed daily estimate")}</option>
+                      <option value="tokens">{t("Measured per 1k tokens")}</option>
+                    </select>
                   </label>
+                  {editingAccount.carbonBasis === "daily" ? (
+                    <label>{t("Energy per day (kWh)")}
+                      <input
+                        type="number" min="0" step="0.1"
+                        value={editingAccount.carbonEnergyKwhPerDay}
+                        onChange={(e) => setEditingAccount((current) => current ? { ...current, carbonEnergyKwhPerDay: e.target.value } : current)}
+                        placeholder={t("For example 9")}
+                      />
+                      <small>{t("Energy the runtime draws in a day, whether or not it is busy.")}</small>
+                    </label>
+                  ) : (
+                    <label>{t("Wh per 1k tokens")}
+                      <input
+                        type="number" min="0" step="0.01"
+                        value={editingAccount.carbonWhPerThousandTokens}
+                        onChange={(e) => setEditingAccount((current) => current ? { ...current, carbonWhPerThousandTokens: e.target.value } : current)}
+                        placeholder={t("For example 1.03")}
+                      />
+                      <small>{t("Measured energy per 1k tokens served; the day is then computed from real usage.")}</small>
+                    </label>
+                  )}
                 </fieldset>
               )}
               {capabilities.providerCredentialEditing && (isManualTokenProvider(editingAccount.provider) ? (

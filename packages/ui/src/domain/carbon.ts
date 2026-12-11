@@ -54,11 +54,15 @@ export function carbonCountryName(code: string | undefined): string {
   return COUNTRY_NAMES.get(code) ?? code.toUpperCase();
 }
 
+export type CarbonEnergyBasis = "daily-energy" | "tokens";
+
 export type CarbonAccountDay = {
   accountId: string;
   country: string;
   countryName: string;
-  energyKwh: number;
+  basis: CarbonEnergyBasis;
+  energyKwh: number | null;
+  whPerThousandTokens: number | null;
   gramsPerKwh: number | null;
   intensityDate: string | null;
   intensityEstimated: boolean;
@@ -93,7 +97,9 @@ export type CarbonSummary = {
     email?: string;
     country: string;
     countryName: string;
-    energyKwhPerDay: number;
+    basis: CarbonEnergyBasis;
+    energyKwhPerDay: number | null;
+    whPerThousandTokens: number | null;
   }>;
   unconfigured: Array<{ accountId: string; provider: string | null; email?: string; reason: string }>;
   snapshots: { latestDate?: string; missingIntensity: Array<{ accountId: string; date: string }> };
@@ -134,6 +140,12 @@ export function formatEnergyKwh(value: number | null | undefined): string {
 export function formatIntensity(value: number | null | undefined): string {
   if (value === null || value === undefined || !Number.isFinite(value)) return "—";
   return `${numberFormat({ maximumFractionDigits: 0 }).format(value)} g/kWh`;
+}
+
+/** Measured efficiency of a runtime: Wh per thousand tokens served. */
+export function formatEfficiency(whPerThousandTokens: number | null | undefined): string {
+  if (whPerThousandTokens === null || whPerThousandTokens === undefined || !Number.isFinite(whPerThousandTokens)) return "—";
+  return `${numberFormat({ maximumFractionDigits: 3 }).format(whPerThousandTokens)} Wh/1k tok`;
 }
 
 export function formatTokenCount(value: number | null | undefined): string {

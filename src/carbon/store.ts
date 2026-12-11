@@ -31,6 +31,9 @@ export type RuntimeEmissionRow = {
   accountId: string;
   date: string;
   country: string;
+  /** `daily-energy` for a flat day, `tokens` when energy came from the efficiency. */
+  basis: "daily-energy" | "tokens";
+  whPerThousandTokens: number | null;
   energyKwh: number;
   gramsPerKwh: number;
   co2Grams: number;
@@ -83,6 +86,8 @@ export class CarbonStore {
         account_id TEXT NOT NULL,
         date TEXT NOT NULL,
         country TEXT NOT NULL,
+        basis TEXT NOT NULL DEFAULT 'daily-energy',
+        wh_per_thousand_tokens REAL,
         energy_kwh REAL NOT NULL,
         grams_per_kwh REAL NOT NULL,
         co2_grams REAL NOT NULL,
@@ -93,12 +98,31 @@ export class CarbonStore {
       );
       CREATE INDEX IF NOT EXISTS runtime_emissions_by_date ON runtime_emissions_daily (date);
     `);
+    this.migrateRuntimeEmissions();
     try {
       fs.chmodSync(this.dbPath, 0o600);
     } catch {
       // Windows and tmpfs may refuse the mode change; the file stays private.
     }
     return this;
+  }
+
+  /**
+   * A database written before the efficiency mode existed has no `basis`
+   * column; add it in place so a running instance keeps its history.
+   */
+  private migrateRuntimeEmissions() {
+    const columns = new Set(
+      (this.database.prepare("PRAGMA table_info(runtime_emissions_daily)").all() as Array<{ name: string }>).map(
+        (column) => column.name,
+      ),
+    );
+    if (!columns.has("basis")) {
+      this.database.exec("ALTER TABLE runtime_emissions_daily ADD COLUMN basis TEXT NOT NULL DEFAULT 'daily-energy'");
+    }
+    if (!columns.has("wh_per_thousand_tokens")) {
+      this.database.exec("ALTER TABLE runtime_emissions_daily ADD COLUMN wh_per_thousand_tokens REAL");
+    }
   }
 
   close() {
@@ -204,11 +228,13 @@ export class CarbonStore {
     this.database
       .prepare(
         `INSERT INTO runtime_emissions_daily
-           (account_id, date, country, energy_kwh, grams_per_kwh, co2_grams, tokens_total,
-            grams_per_million_tokens, computed_at)
-         VALUES (?,?,?,?,?,?,?,?,?)
+           (account_id, date, country, basis, wh_per_thousand_tokens, energy_kwh, grams_per_kwh,
+            co2_grams, tokens_total, grams_per_million_tokens, computed_at)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?)
          ON CONFLICT(account_id, date) DO UPDATE SET
            country=excluded.country,
+           basis=excluded.basis,
+           wh_per_thousand_tokens=excluded.wh_per_thousand_tokens,
            energy_kwh=excluded.energy_kwh,
            grams_per_kwh=excluded.grams_per_kwh,
            co2_grams=excluded.co2_grams,
@@ -220,6 +246,8 @@ export class CarbonStore {
         row.accountId,
         row.date,
         row.country,
+        row.basis,
+        row.whPerThousandTokens === null ? null : round(row.whPerThousandTokens, 4),
         round(row.energyKwh, 4),
         round(row.gramsPerKwh, 2),
         round(row.co2Grams, 2),
@@ -252,6 +280,8 @@ export class CarbonStore {
       accountId: row.account_id,
       date: row.date,
       country: row.country,
+      basis: row.basis === "tokens" ? "tokens" : "daily-energy",
+      whPerThousandTokens: row.wh_per_thousand_tokens ?? null,
       energyKwh: row.energy_kwh,
       gramsPerKwh: row.grams_per_kwh,
       co2Grams: row.co2_grams,
