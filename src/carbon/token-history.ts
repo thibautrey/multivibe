@@ -20,6 +20,13 @@ export type TokenHistoryTraceManager = {
   >;
 };
 
+/**
+ * One scan per day and per process. The background warm-up and a dashboard
+ * request that arrive together share the work instead of reading the journal
+ * twice.
+ */
+const inFlightDays = new Map<string, Promise<Array<{ accountId: string; total: number; generated: number }>>>();
+
 function dayStart(date: string): number | null {
   const value = Date.parse(`${date}T00:00:00.000Z`);
   return Number.isFinite(value) ? value : null;
@@ -63,10 +70,9 @@ export async function tokensByAccountDay(input: {
     remember(row.accountId, row.date, { total: row.total, generated: row.generated });
   }
 
-  for (const date of [...wanted].sort()) {
-    if (scanned.has(date)) continue;
+  const scanDay = async (date: string): Promise<Array<{ accountId: string; total: number; generated: number }>> => {
     const start = dayStart(date);
-    if (start === null) continue;
+    if (start === null) return [];
     const traces = await traceManager.readStatsHistoryRange(start, start + DAY_MS - 1);
     const dayRows = new Map<string, AccountDayTokens>();
     for (const trace of traces) {
@@ -79,15 +85,27 @@ export async function tokensByAccountDay(input: {
       row.total += prompt + generated;
       row.generated += generated;
       dayRows.set(trace.accountId, row);
-      remember(trace.accountId, date, { total: prompt + generated, generated });
     }
+    const rows = [...dayRows.entries()].map(([accountId, row]) => ({ accountId, ...row }));
     // Today is still moving: never freeze it.
     if (date < today) {
-      store.saveDayTokens({
-        date,
-        rows: [...dayRows.entries()].map(([accountId, row]) => ({ accountId, ...row })),
-        capturedAt: now(),
-      });
+      store.saveDayTokens({ date, rows, capturedAt: now() });
+    }
+    return rows;
+  };
+
+  for (const date of [...wanted].sort()) {
+    if (scanned.has(date)) continue;
+    // Another caller is already reading that day: share its answer instead of
+    // scanning the journal twice. Today is shared the same way, which matters
+    // because it is never stored.
+    let pending = inFlightDays.get(date);
+    if (!pending) {
+      pending = scanDay(date).finally(() => inFlightDays.delete(date));
+      inFlightDays.set(date, pending);
+    }
+    for (const row of await pending) {
+      remember(row.accountId, date, { total: row.total, generated: row.generated });
     }
   }
   return byAccount;
