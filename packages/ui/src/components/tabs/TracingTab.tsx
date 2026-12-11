@@ -69,6 +69,8 @@ type Props = {
   sanitized: boolean;
   activeView?: ActivityView;
   onActiveViewChange?: (view: ActivityView) => void;
+  /** The carbon accounting page, hosted as one of the activity views. */
+  carbonPane?: React.ReactNode;
 };
 
 function formatTtftDuration(value: number): string {
@@ -255,6 +257,7 @@ function TracingTabContent(props: Props) {
     expandedTraceLoading,
     toggleExpandedTrace,
     sanitized,
+    carbonPane,
   } = props;
   const t = useT();
   const accountRuntimeById = React.useMemo(
@@ -297,12 +300,15 @@ function TracingTabContent(props: Props) {
     { id: "performance" as const, label: t("Performance"), description: t("Latency and TTFT") },
     { id: "sessions" as const, label: t("Sessions"), description: t("Contexts and cache") },
     { id: "usage" as const, label: t("Usage & cost"), description: t("Tokens and projects") },
+    ...(carbonPane
+      ? [{ id: "carbon" as const, label: t("Carbon footprint"), description: t("Grid intensity and runtime emissions") }]
+      : []),
     { id: "requests" as const, label: t("Requests"), description: tracePagination.total === 1 ? t("1 trace") : t("{count} traces", { count: tracePagination.total ?? 0 }) },
   ];
 
   return (
     <>
-      <section className="panel trace-workspace-header">
+      <section className={`panel trace-workspace-header${activeView === "carbon" ? " trace-workspace-header-solo" : ""}`}>
         <div className="trace-workspace-toolbar">
         <nav className="trace-view-tabs" role="tablist" aria-label={t("Tracing views")}>
           {viewOptions.map((view) => (
@@ -692,6 +698,12 @@ function TracingTabContent(props: Props) {
               </table>
             </div>
           </section>
+        </div>
+      )}
+
+      {activeView === "carbon" && carbonPane && (
+        <div id="trace-view-carbon" role="tabpanel" aria-labelledby="trace-tab-carbon" className="trace-view-content">
+          {carbonPane}
         </div>
       )}
 
