@@ -56,6 +56,37 @@ export function createBillingRouter({ store, payments }: Options) {
     }
   });
 
+  router.post("/subscribe", async (req, res) => {
+    const user = await currentUser(req);
+    if (!user) return res.status(403).json({ error: "forbidden" });
+    const planId = typeof req.body?.planId === "string" ? req.body.planId.trim() : "";
+    if (!planId) return res.status(400).json({ error: "invalid_plan" });
+    const origin = `${req.protocol}://${req.get("host") ?? "localhost"}`;
+    try {
+      res.status(201).json(await payments.subscribe(user, planId, origin));
+    } catch (error) {
+      return sendPaymentsError(res, error);
+    }
+  });
+
+  router.get("/subscription", async (req, res) => {
+    const user = await currentUser(req);
+    if (!user) return res.status(403).json({ error: "forbidden" });
+    const subscription = await payments.subscription(user).catch(() => null);
+    res.setHeader("cache-control", "no-store");
+    res.json({ subscription });
+  });
+
+  router.post("/subscription/cancel", async (req, res) => {
+    const user = await currentUser(req);
+    if (!user) return res.status(403).json({ error: "forbidden" });
+    try {
+      res.json({ subscription: await payments.cancelSubscription(user) });
+    } catch (error) {
+      return sendPaymentsError(res, error);
+    }
+  });
+
   router.get("/return", async (req, res) => {
     const user = await currentUser(req);
     if (!user) return res.status(403).json({ error: "forbidden" });

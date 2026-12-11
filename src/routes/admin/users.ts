@@ -376,6 +376,11 @@ export function createAdminUsersRouter({
       // `null` or `{ mode: "usage" }` removes the subscription windows.
       patch.plan = normalizePlan(body.plan) ?? { mode: "usage" };
       if (!patch.plan.windows?.length) patch.plan = { mode: patch.plan.mode };
+      // A manual edit never erases the Stripe link: an administrator lowering a
+      // quota must not hide a subscription that keeps charging the member.
+      if (before.plan?.subscription) {
+        patch.plan = { ...patch.plan, subscription: before.plan.subscription };
+      }
     }
     if ("allowedModels" in body) {
       const allowedModels = cleanAllowedModels(body.allowedModels);

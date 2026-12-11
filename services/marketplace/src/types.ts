@@ -155,6 +155,58 @@ export type RefundRecord = {
   createdAt: number;
 };
 
+/**
+ * A recurring Stripe subscription the broker created for one member of one
+ * instance. The broker owns the Stripe ids; the instance owns the plan and
+ * decides what the subscription unlocks.
+ */
+export type SubscriptionStatus =
+  | "active"
+  | "past_due"
+  | "unpaid"
+  | "incomplete"
+  | "canceled";
+
+export type Subscription = {
+  id: string;
+  instanceId: string;
+  userRef: string;
+  planRef: string;
+  stripeSubscriptionId: string;
+  stripeCustomerId?: string;
+  amountCents: number;
+  currency: string;
+  interval: "month" | "year";
+  status: SubscriptionStatus;
+  /** True once the member asked to stop at the end of the paid period. */
+  cancelAtPeriodEnd: boolean;
+  /** Epoch ms of the end of the period Stripe has already been paid for. */
+  currentPeriodEnd?: number;
+  canceledAt?: number;
+  /** Paid invoices observed for this subscription; 1 is the checkout itself. */
+  paidPeriods: number;
+  livemode: boolean;
+  createdAt: number;
+  updatedAt: number;
+};
+
+/** Instance-facing view: no Stripe account ids, no card data. */
+export type SubscriptionView = {
+  id: string;
+  userRef: string;
+  planRef: string;
+  status: SubscriptionStatus;
+  cancelAtPeriodEnd: boolean;
+  currentPeriodEnd?: number;
+  interval: "month" | "year";
+  amountCents: number;
+  currency: string;
+  paidPeriods: number;
+  createdAt: number;
+  updatedAt: number;
+  canceledAt?: number;
+};
+
 export type OutboxEvent = {
   /** Monotonic cursor per instance. */
   seq: number;
@@ -190,6 +242,7 @@ export type MarketplaceData = {
   payments: Payment[];
   mandates: Mandate[];
   refunds: RefundRecord[];
+  subscriptions: Subscription[];
   outbox: OutboxEvent[];
   stripeEvents: StripeEventRecord[];
   idempotency: IdempotencyRecord[];
@@ -206,6 +259,7 @@ export function emptyData(): MarketplaceData {
     payments: [],
     mandates: [],
     refunds: [],
+    subscriptions: [],
     outbox: [],
     stripeEvents: [],
     idempotency: [],

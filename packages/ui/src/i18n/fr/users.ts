@@ -190,6 +190,13 @@ const catalog: Record<string, string> = {
   "Approve this instance in the marketplace, then check the enrollment.": "Approuvez cette instance sur la place de marché, puis vérifiez l’enrôlement.",
   "Before Stripe fees": "Avant les frais Stripe",
   "Billing enabled": "Facturation activée",
+  "Carry over unused credit": "Reporter le crédit non consommé",
+  "A subscriber keeps the monthly credit they did not spend: it is added to the next month's quota, and while it lasts the 5-hour and weekly limits do not apply. It is lost if the subscription ends.":
+    "Un abonné conserve le crédit mensuel qu’il n’a pas dépensé : il est ajouté au quota du mois suivant et, tant qu’il reste disponible, les limites de 5 heures et hebdomadaire ne s’appliquent pas. Il est perdu si l’abonnement prend fin.",
+  "Unused subscription credit now carries over.": "Le crédit d’abonnement non consommé est désormais reporté.",
+  "Unused subscription credit expires at the end of the month again.": "Le crédit d’abonnement non consommé expire de nouveau à la fin du mois.",
+  "{amount} carried over from last month: the 5-hour and weekly limits resume once it is spent.":
+    "{amount} reportés du mois dernier : les limites de 5 heures et hebdomadaire reprennent une fois ce montant consommé.",
   "Bonus (USD)": "Bonus (USD)",
   "Charges & payouts": "Encaissements et versements",
   "Check enrollment": "Vérifier l’enrôlement",

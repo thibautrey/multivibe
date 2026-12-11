@@ -138,8 +138,15 @@ export function createDemoApi(now = Date.now(), workspace: "personal" | "owner" 
           { id: "pack_5", label: "5 € — 5 USD", amountCents: 500, currency: "EUR", creditUsd: 5 },
           { id: "pack_20", label: "20 € — 22 USD", amountCents: 2000, currency: "EUR", creditUsd: 20, bonusUsd: 2 },
         ],
+        plans: [
+          { id: "plus", name: "Plus", priceUsd: 9, amountCents: 900, imageUrl: "/model-publishers/nousresearch.png", fiveHour: { creditUsd: 3 }, week: { creditUsd: 15 } },
+          { id: "pro", name: "Pro", priceUsd: 19, amountCents: 1900, fiveHour: { creditUsd: 6 }, week: { creditUsd: 30 } },
+          { id: "max", name: "Max", priceUsd: 39, amountCents: 3900, fiveHour: { creditUsd: 12 }, week: { creditUsd: 60 } },
+        ],
+        subscription: null,
         payments: demoMemberPayments,
         connect: { status: "active", chargesEnabled: true, payoutsEnabled: true, requirementsDue: [] },
+        paymentMethod: { saved: false },
       });
     }
     if (path === "/admin/billing/history") {
@@ -264,7 +271,7 @@ export function createDemoApi(now = Date.now(), workspace: "personal" | "owner" 
           "mistral-small-latest": { inputPer1M: 0.2, outputPer1M: 0.6 },
         },
       },
-      "/admin/settings": { settings: { anonymousUsageSharingEnabled: false, defaultPassthroughAccountId: fixtures.accounts[0].id } },
+      "/admin/settings": { settings: { anonymousUsageSharingEnabled: false, locale: "fr", defaultPassthroughAccountId: fixtures.accounts[0].id } },
       // Email delivery is read-only in the demo: the read-only guard rejects the
       // PUT and the Google consent flow before they reach a transport.
       "/admin/notifications": {
@@ -275,6 +282,7 @@ export function createDemoApi(now = Date.now(), workspace: "personal" | "owner" 
           from: "MultiVibe <no-reply@multivibe.cloud>",
           gmail: { clientId: "demo.apps.googleusercontent.com", hasClientSecret: true, hasRefreshToken: false },
           pendingGoogle: false,
+          language: { current: "fr", available: ["en", "fr"] },
           redirectUri: "http://localhost:4173/admin/notifications/google/callback",
           effective: { kind: "smtp", ready: false },
           smtp: {

@@ -99,3 +99,58 @@ test("an invalid plan list is refused and leaves the saved list untouched", asyn
     );
   });
 });
+
+
+test("a plan keeps an optional illustration and refuses unsafe ones", async () => {
+  await withPlansServer(async (baseUrl, store) => {
+    const saved = await json(
+      await fetch(`${baseUrl}/admin/subscription-plans`, {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          plans: [
+            {
+              id: "pro",
+              name: "Pro",
+              priceUsd: 19,
+              imageUrl: "https://cdn.example.test/plans/pro.png",
+            },
+            { id: "plus", name: "Plus", priceUsd: 9, imageUrl: "/assets/plans/plus.svg" },
+            { id: "max", name: "Max", priceUsd: 39 },
+          ],
+        }),
+      }),
+    );
+    assert.equal(saved.status, 200);
+    assert.deepEqual(
+      saved.body.plans.map((plan: { id: string; imageUrl?: string }) => [plan.id, plan.imageUrl]),
+      [
+        ["pro", "https://cdn.example.test/plans/pro.png"],
+        ["plus", "/assets/plans/plus.svg"],
+        ["max", undefined],
+      ],
+    );
+
+    for (const imageUrl of [
+      "javascript:alert(1)",
+      "data:image/svg+xml,<svg/>",
+      "//evil.example.test/x.png",
+      "https://user:pass@example.test/x.png",
+      `https://example.test/${"a".repeat(500)}.png`,
+      42,
+    ]) {
+      const refused = await json(
+        await fetch(`${baseUrl}/admin/subscription-plans`, {
+          method: "PUT",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ plans: [{ id: "pro", name: "Pro", imageUrl }] }),
+        }),
+      );
+      assert.equal(refused.status, 400, String(imageUrl));
+    }
+    assert.deepEqual(
+      store.getCachedSettings().subscriptionPlans?.map((plan) => plan.imageUrl),
+      ["https://cdn.example.test/plans/pro.png", "/assets/plans/plus.svg", undefined],
+    );
+  });
+});

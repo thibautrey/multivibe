@@ -348,6 +348,11 @@ export type SystemOneSettings = {
 export type StoreSettings = {
   /** Legacy admin-token sign-in policy; absent means `auto`. */
   adminTokenLogin?: AdminTokenLoginMode;
+  /**
+   * Instance language, set by an administrator: every account email is rendered
+   * in it. English, the source language, applies when absent.
+   */
+  locale?: "en" | "fr";
   /** Billed model rates override the upstream estimate for usage and dashboards. */
   modelBilling?: Record<string, ModelBillingRate>;
   /** System One profiles, read by the Rust edge. */
@@ -505,6 +510,24 @@ export type UserQuotaWindow = {
 export type UserPlanMode = "usage" | "subscription";
 
 /**
+ * Stripe subscription behind a member plan. Written only by the payments
+ * service from broker events; an administrator assigning a plan by hand leaves
+ * it absent, so the two sources stay distinguishable.
+ */
+export type UserSubscriptionState = {
+  /** Broker subscription id; the instance never stores Stripe ids. */
+  id: string;
+  planId: string;
+  status: "active" | "past_due" | "unpaid" | "incomplete" | "canceled";
+  cancelAtPeriodEnd: boolean;
+  /** Epoch ms of the last period Stripe has been paid for. */
+  currentPeriodEnd?: number;
+  interval?: "month" | "year";
+  amountCents?: number;
+  currency?: string;
+};
+
+/**
  * Billing shape for one user. `usage` keeps the pay-as-you-go `quota` above;
  * `subscription` adds rolling windows that are enforced in addition to it.
  */
@@ -514,6 +537,8 @@ export type UserPlan = {
   /** Display-only monthly price of the plan, in USD. */
   priceUsd?: number;
   windows?: UserQuotaWindow[];
+  /** Present when the plan is paid through Stripe rather than assigned. */
+  subscription?: UserSubscriptionState;
 };
 
 /** Counters for one subscription window, anchored at `startedAt`. */
@@ -630,6 +655,16 @@ export type SubscriptionPlan = {
   name: string;
   /** Display-only monthly price, in USD. */
   priceUsd?: number;
+  /**
+   * Amount the payment broker charges for one period, in the instance sale
+   * currency. Absent means `priceUsd` is also the charged amount.
+   */
+  amountCents?: number;
+  /**
+   * Optional illustration shown on the plan card: an http(s) URL or a path on
+   * this instance. Never inline data, so a plan cannot smuggle a document.
+   */
+  imageUrl?: string;
   enabled?: boolean;
   fiveHour?: SubscriptionPlanLimits;
   week?: SubscriptionPlanLimits;
@@ -647,6 +682,16 @@ export type PaymentsSettings = {
   chargeMode?: "direct" | "destination";
   currency: string;
   packs: PaymentPack[];
+  /**
+   * Subscription add-on: the unspent monthly allowance of a member is added to
+   * the next month's quota instead of expiring. Absent means disabled.
+   */
+  carryOverUnusedCredits?: boolean;
+  /**
+   * When the rollover was announced to members, epoch ms. Written when the
+   * administrator turns the option on, so the campaign is sent once.
+   */
+  carryOverAnnouncedAt?: number;
   /** Last broker outbox sequence applied to the local ledger. */
   lastEventCursor?: number;
   /** Last successful event sync. */
@@ -794,6 +839,13 @@ export type User = {
   allowedModels?: string[];
   windowUsage?: Record<string, UserWindowUsage>;
   /**
+   * Unspent monthly allowance carried into the current period by the
+   * administrator's carry-over setting. Consumed before the period allowance,
+   * and while it lasts the plan windows are not enforced. Forfeited when the
+   * subscription ends.
+   */
+  carryUsd?: number;
+  /**
    * Recently accounted trace ids. The Rust edge writes the journal the control
    * plane reads, so usage is reconciled from the analytics index instead of
    * the in-process trace observer; this bounded ring keeps a replay idempotent.
@@ -838,6 +890,8 @@ export type PublicUser = {
   usage: Omit<UserUsage, "grantedCostUsd"> & { remainingCreditUsd?: number };
   /** Prepaid balance, when the member has one. */
   walletUsd?: number;
+  /** Unspent allowance carried into this period, when the setting granted one. */
+  carryUsd?: number;
   plan?: UserPlan;
   allowedModels?: string[];
   quotaWindows?: PublicUserQuotaWindow[];
