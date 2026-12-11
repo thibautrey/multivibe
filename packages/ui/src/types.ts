@@ -784,6 +784,8 @@ export type DashboardUser = {
   usage: DashboardUserUsage;
   /** Prepaid balance, when the member has one. Never reset by the quota period. */
   walletUsd?: number;
+  /** Unspent allowance carried into this period, when the setting granted one. */
+  carryUsd?: number;
   plan?: DashboardUserPlan;
   allowedModels?: string[];
   quotaWindows?: DashboardUserQuotaWindowState[];
@@ -933,6 +935,8 @@ export type DashboardPaymentsSettings = {
   chargeMode?: "direct" | "destination";
   currency: string;
   packs: DashboardPaymentPack[];
+  /** Subscription credit rollover, configured by the administrator. */
+  carryOverUnusedCredits?: boolean;
   lastEventCursor?: number;
   lastSyncAt?: number;
   connect?: DashboardConnectStatus;

@@ -67,6 +67,7 @@ import { createAdminPaymentsRouter } from "./routes/admin/payments.js";
 import { createAdminNotificationsRouter } from "./routes/admin/notifications.js";
 import { createBillingRouter } from "./routes/billing.js";
 import { PaymentsService, startPaymentsPoller } from "./payments/service.js";
+import { announceCarryOver } from "./payments/carry-over-announcement.js";
 import { HostHarnessIntegrationManager } from "./host/harness-integrations.js";
 import { HostConversationHarnessManager } from "./host/conversation-harnesses.js";
 import { HostHarnessRuntime } from "./host/harness-runtime/runtime.js";
@@ -1471,6 +1472,22 @@ app.use(
     store,
     payments: paymentsService,
     ...(PUBLIC_DASHBOARD_URL ? { publicBaseUrl: PUBLIC_DASHBOARD_URL } : {}),
+    // Turning the credit rollover on mails the members once. The mail config is
+    // resolved per send, like the balance alerts, so an admin can enable email
+    // later without a restart and a missing mailbox only skips the campaign.
+    announceCarryOver: () =>
+      announceCarryOver({
+        store,
+        notifications: createNotificationService({
+          deliveryLog: notificationDeliveryLog,
+          loadConfig: () =>
+            resolveMailConfig({
+              credentialsPath: NOTIFICATION_CREDENTIALS_PATH,
+              appUrl: PUBLIC_DASHBOARD_URL,
+            }),
+        }),
+        ...(PUBLIC_DASHBOARD_URL ? { appUrl: PUBLIC_DASHBOARD_URL } : {}),
+      }),
   }),
 );
 // Google's OAuth redirect cannot carry the Strict dashboard cookie, so the

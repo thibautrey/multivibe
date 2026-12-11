@@ -364,6 +364,7 @@ export function PaymentsPanel({ api }: Props) {
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [enabled, setEnabled] = useState(false);
+  const [carryOver, setCarryOver] = useState(false);
   const [currency, setCurrency] = useState("EUR");
   const [packs, setPacks] = useState<PackDraft[]>([]);
   const [plans, setPlans] = useState<SubscriptionPlanDraft[]>([]);
@@ -389,6 +390,7 @@ export function PaymentsPanel({ api }: Props) {
       const data = paymentResult.value;
       setOverview(data);
       setEnabled(data.settings.enabled === true);
+      setCarryOver(data.settings.carryOverUnusedCredits === true);
       setCurrency(data.settings.currency || "EUR");
       setPacks((data.settings.packs ?? []).map(packDraft));
       // A reload must not lose a ticket that is still waiting for approval.
@@ -667,6 +669,18 @@ export function PaymentsPanel({ api }: Props) {
     void run("enabled", async () => {
       await saveSettings({ enabled: next });
       setNotice(next ? tr("Marketplace billing is on.") : tr("Marketplace billing is off."));
+    });
+  };
+
+  const toggleCarryOver = (next: boolean) => {
+    setCarryOver(next);
+    void run("carry", async () => {
+      await saveSettings({ carryOverUnusedCredits: next });
+      setNotice(
+        next
+          ? tr("Unused subscription credit now carries over.")
+          : tr("Unused subscription credit expires at the end of the month again."),
+      );
     });
   };
 
@@ -1070,6 +1084,22 @@ export function PaymentsPanel({ api }: Props) {
             </p>
           </div>
         </div>
+        <label className="inline payment-settings-switch">
+          <input
+            type="checkbox"
+            checked={carryOver}
+            disabled={Boolean(busy)}
+            onChange={(event) => toggleCarryOver(event.target.checked)}
+          />
+          <span>
+            <strong>{tr("Carry over unused credit")}</strong>
+            <small className="muted">
+              {tr(
+                "A subscriber keeps the monthly credit they did not spend: it is added to the next month's quota, and while it lasts the 5-hour and weekly limits do not apply. It is lost if the subscription ends.",
+              )}
+            </small>
+          </span>
+        </label>
         {plans.length === 0 ? (
           <div className="compact-empty-state">
             <strong>{tr("No plans yet")}</strong>
