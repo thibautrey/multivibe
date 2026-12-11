@@ -118,15 +118,23 @@ docker exec "$PROXY" nginx -s reload
 
 deadline=$(( $(date +%s) + 30 ))
 switched=0
-body=""
+served_colour=""
 while [ "$(date +%s)" -lt "$deadline" ]; do
-  body=$(curl -fsS --max-time 3 "http://127.0.0.1:$PUBLIC_PORT/health" 2>/dev/null || true)
-  case "$body" in
-    *"\"buildId\":\"$full\""*|*"\"buildId\": \"$full\""*) switched=1; break ;;
+  response=$(curl -sS -D - --max-time 3 "http://127.0.0.1:$PUBLIC_PORT/health" 2>/dev/null || true)
+  served_colour=$(printf '%s' "$response" | tr -d '\r' | awk -F': ' 'tolower($1)=="x-multivibe-colour"{print $2}')
+  case "$response" in
+    *"\"buildId\":\"$full\""*|*"\"buildId\": \"$full\""*)
+      # The build id alone is not proof when the idle colour was rebuilt from
+      # the same commit; the colour header is what says which socket answered.
+      if [ "$served_colour" = "multivibe-$next" ]; then
+        switched=1
+        break
+      fi
+      ;;
   esac
   sleep 1
 done
-[ "$switched" = 1 ] || die "the proxy still serves the previous build — the old colour was left in place"
+[ "$switched" = 1 ] || die "the proxy still serves $(printf '%s' "$response" | tr -d '\n' | cut -c1-120) (colour=${served_colour:-unknown}) — the old colour was left in place"
 log "traffic is on multivibe-$next ($full)"
 
 # --- freeze and drain the outgoing colour ----------------------------------
