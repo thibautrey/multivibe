@@ -11,7 +11,7 @@ import { createAuthRateLimiter } from "../../auth-rate-limit.js";
 import { rateLimit } from "express-rate-limit";
 import { ADMIN_RATE_LIMIT_OPTIONS } from "../../http-rate-limit.js";
 import { normalizeAdminTokenLoginMode } from "../../admin-token-login.js";
-import { getAuth, ownsResource, scopedUserId } from "../../auth-context.js";
+import { getAuth, ownsResource, scopedUserId, ownsAccount, accountOwnerScope, accountScopeKey } from "../../auth-context.js";
 import { trimTrailingSlashes } from "../../string-utils.js";
 import { sdkProviderCatalog } from "../../ai-sdk/catalog.js";
 import { sdkAccountModels } from "../../ai-sdk/catalog.js";
@@ -743,9 +743,10 @@ export function createAdminRouter(options: AdminRoutesOptions) {
     next();
   });
 
-  /** True when the caller may touch this account (admin, or its owner). */
+  /** True when the caller may touch this account: its owner, or an admin for
+   * the instance pool. A peer's connection is private, admins included. */
   const accountVisible = (req: express.Request, account: { ownerId?: string }) =>
-    ownsResource(req, account.ownerId);
+    ownsAccount(req, account.ownerId);
 
   const findOwnedAccount = async (req: express.Request, id: string) => {
     const account = (await store.listAccounts()).find((candidate) => candidate.id === id);
@@ -1322,11 +1323,11 @@ export function createAdminRouter(options: AdminRoutesOptions) {
 
   const refreshAccountsUsage = async (
     force: boolean,
-    onlyOwnerId?: string,
+    inScope: (account: Account) => boolean = () => true,
   ): Promise<Account[]> => {
     const refreshed = await Promise.all(
       (await store.listAccounts())
-        .filter((account) => !onlyOwnerId || account.ownerId === onlyOwnerId)
+        .filter(inScope)
         .map(async (account) => {
         const tokenRefreshNeeded = isTokenRefreshNeeded(account);
         const usageRefreshNeeded =
@@ -1369,9 +1370,7 @@ export function createAdminRouter(options: AdminRoutesOptions) {
         ),
     );
     const current = store.getCachedAccounts();
-    return onlyOwnerId
-      ? current.filter((account) => account.ownerId === onlyOwnerId)
-      : current;
+    return current.filter(inScope);
   };
 
   // Each dashboard polls this every 50-60 s and the fan-out is one provider
@@ -1379,28 +1378,26 @@ export function createAdminRouter(options: AdminRoutesOptions) {
   const STALE_USAGE_REFRESH_TTL_MS = 30_000;
   const staleUsageRefreshedAt = new Map<string, number>();
   const staleUsageInFlight = new Map<string, Promise<Account[]>>();
-  const accountsForOwner = (onlyOwnerId?: string): Account[] => {
-    const current = store.getCachedAccounts();
-    return onlyOwnerId
-      ? current.filter((account) => account.ownerId === onlyOwnerId)
-      : current;
-  };
+  const accountsInScope = (inScope: (account: Account) => boolean): Account[] =>
+    store.getCachedAccounts().filter(inScope);
 
-  const refreshStaleAccountsUsage = (onlyOwnerId?: string): Promise<Account[]> => {
-    // The admin-wide refresh and each member refresh get their own budget: a
-    // member never receives another member's accounts, and a member poll never
-    // cancels or waits on the admin-wide fan-out.
-    const key = onlyOwnerId ?? "*";
+  const refreshStaleAccountsUsage = (
+    inScope: (account: Account) => boolean,
+    scopeKey: string,
+  ): Promise<Account[]> => {
+    // The instance-wide refresh and each user refresh get their own budget, so
+    // a poll never receives (or waits on) another user's accounts.
+    const key = scopeKey;
     const last = staleUsageRefreshedAt.get(key);
     const running = staleUsageInFlight.get(key);
     if (running || (last !== undefined && Date.now() - last < STALE_USAGE_REFRESH_TTL_MS)) {
       // Answer from the store instead of waiting on, or duplicating, a refresh.
-      return Promise.resolve(accountsForOwner(onlyOwnerId));
+      return Promise.resolve(accountsInScope(inScope));
     }
     const entry: { promise: Promise<Account[]> } = {
       promise: Promise.resolve([] as Account[]),
     };
-    entry.promise = refreshAccountsUsage(false, onlyOwnerId)
+    entry.promise = refreshAccountsUsage(false, inScope)
       .then((accounts) => {
         staleUsageRefreshedAt.set(key, Date.now());
         return accounts;
@@ -1840,16 +1837,19 @@ export function createAdminRouter(options: AdminRoutesOptions) {
     catch { res.status(500).json({ error: "Could not refresh provider models" }); }
   });
 
-  router.get("/invoices", async (_req, res) => {
+  router.get("/invoices", async (req, res) => {
     res.setHeader("Cache-Control", "no-store");
     // A local admin session alone must not expose a Team's financial documents to members.
-    const [settings, workspace, accounts] = await Promise.all([
+    const [settings, workspace, allAccounts] = await Promise.all([
       store.getSettings(),
       options.multivibeCloud
         ? (cloudTeamWorkspace ? cloudTeamWorkspace() : options.multivibeCloud.teamWorkspace())
         : undefined,
       store.listAccounts(),
     ]);
+    // Provider invoices carry the account email, so they follow the same
+    // per-user scope as the provider list itself.
+    const accounts = allAccounts.filter((account) => accountVisible(req, account));
     const context = workspace ??
       { state: settings.multivibeTeam?.enabled ? "team" as const : "personal" as const, role: null };
     if (context.state !== "personal" && !(context.state === "team" && ["owner", "admin", "billing"].includes(context.role ?? ""))) {
@@ -1859,11 +1859,12 @@ export function createAdminRouter(options: AdminRoutesOptions) {
   });
 
   router.get("/accounts", async (req, res) => {
-    const scope = scopedUserId(req);
+    // Provider connections are personal: an admin session sees its own and the
+    // instance pool, never another user's accounts.
     const accounts = await store.listAccounts();
     res.json({
       accounts: accounts
-        .filter((account) => !scope || account.ownerId === scope)
+        .filter((account) => accountVisible(req, account))
         .map(redact),
     });
   });
@@ -3102,7 +3103,10 @@ export function createAdminRouter(options: AdminRoutesOptions) {
   });
 
   router.post("/usage/refresh", async (req, res) => {
-    const accounts = await refreshAccountsUsage(true, scopedUserId(req));
+    const accounts = await refreshAccountsUsage(
+      true,
+      (account) => accountVisible(req, account),
+    );
     res.json({
       ok: true,
       accounts: accounts.map(redact),
@@ -3113,7 +3117,10 @@ export function createAdminRouter(options: AdminRoutesOptions) {
   // snapshots are left untouched; snapshots whose cache TTL or quota reset
   // has elapsed are refreshed before the current account state is returned.
   router.post("/usage/refresh-stale", async (req, res) => {
-    const accounts = await refreshStaleAccountsUsage(scopedUserId(req));
+    const accounts = await refreshStaleAccountsUsage(
+      (account) => accountVisible(req, account),
+      accountScopeKey(req),
+    );
     res.json({
       ok: true,
       accounts: accounts.map(redact),
