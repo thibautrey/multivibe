@@ -21,6 +21,7 @@ import {
 import { tracksSubscriptionQuota } from "../../lib/accountQuota";
 import { providerAccess } from "../../lib/providerAccess";
 import { providerAccountTarget, type OpenAIConnectionMode } from "../../lib/providerConnection";
+import { CARBON_COUNTRY_OPTIONS, carbonCountryName } from "../../domain/carbon";
 import { completedSetupAccountId, isActiveSetupFlow } from "../../lib/providerSetupCompletion";
 
 import { modelsExposedByAccount } from "../../lib/modelCatalog";
@@ -125,6 +126,8 @@ type EditAccountState = {
   contextWindow: string;
   healthUrl: string;
   metricsUrl: string;
+  carbonCountry: string;
+  carbonEnergyKwhPerDay: string;
 };
 
 type OAuthDialogState = {
@@ -1011,6 +1014,8 @@ export function AccountsTab(props: Props) {
       contextWindow: String(account.capacityProfile?.contextWindow ?? ""),
       healthUrl: account.capacityProfile?.healthUrl ?? "",
       metricsUrl: account.capacityProfile?.metricsUrl ?? "",
+      carbonCountry: account.carbon?.country ?? "",
+      carbonEnergyKwhPerDay: account.carbon?.energyKwhPerDay === undefined ? "" : String(account.carbon.energyKwhPerDay),
     });
     setEditOAuthMethod("device");
     if (account.provider === "ai-sdk" && capabilities.providerModelDiscovery) void loadAccountProviderModels(account.id);
@@ -1072,6 +1077,14 @@ export function AccountsTab(props: Props) {
           healthUrl: editingAccount.healthUrl.trim() || undefined,
           metricsUrl: editingAccount.metricsUrl.trim() || undefined,
         },
+        // Cloud providers expose neither a grid nor a power draw, so the
+        // accounting fields only apply to runtimes the admin hosts.
+        carbon: editingAccount.location === "cloud" || (!editingAccount.carbonCountry.trim() && !editingAccount.carbonEnergyKwhPerDay.trim())
+          ? null
+          : {
+              country: editingAccount.carbonCountry || undefined,
+              energyKwhPerDay: editingAccount.carbonEnergyKwhPerDay ? Number(editingAccount.carbonEnergyKwhPerDay) : undefined,
+            },
       }, capabilities, "update"));
       closeEditModal();
     } finally {
@@ -1460,8 +1473,15 @@ export function AccountsTab(props: Props) {
                       {a.enabled ? t("Enabled") : t("Disabled")}
                     </span>
                     <span className={`provider-card-location badge${a.location === "local" ? " badge-live" : ""}`}>
-                      {a.location === "local" ? t("Local") : a.location === "cloud" ? t("Cloud") : (a.location ?? t("Cloud"))}
+                      {a.location === "local" ? t("Local") : a.location === "personal-cluster" ? t("Personal cluster") : t("Cloud")}
                     </span>
+                    {!isCloud && a.carbon?.country && (
+                      <span className="provider-card-carbon badge" title={t("Carbon accounting: grid country and daily energy estimate")}>
+                        {a.carbon.energyKwhPerDay
+                          ? t("{country} · {energy} kWh/day", { country: t(carbonCountryName(a.carbon.country)), energy: a.carbon.energyKwhPerDay })
+                          : t(carbonCountryName(a.carbon.country))}
+                      </span>
+                    )}
                     {!isCloud && tracksSubscriptionQuota(a) && (
                       <span className="provider-card-usage mono muted">
                         {usageSummaryLabel(a, usageCacheTtlMs)}
@@ -2188,6 +2208,28 @@ export function AccountsTab(props: Props) {
               <label>{t("Health URL")}<input type="url" value={editingAccount.healthUrl} onChange={(e) => setEditingAccount((current) => current ? { ...current, healthUrl: e.target.value } : current)} /></label>
               <label>{t("Metrics URL")}<input type="url" value={editingAccount.metricsUrl} onChange={(e) => setEditingAccount((current) => current ? { ...current, metricsUrl: e.target.value } : current)} /></label>
               </>}
+              {capabilities.providerCapacity && editingAccount.location !== "cloud" && (
+                <fieldset className="provider-carbon">
+                  <legend>{t("Carbon accounting")}</legend>
+                  <p>{t("Cloud providers have no grid data. For a runtime you host, MultiVibe multiplies the grid intensity of its country by the energy it draws per day.")}</p>
+                  <label>{t("Grid country")}
+                    <select value={editingAccount.carbonCountry} onChange={(e) => setEditingAccount((current) => current ? { ...current, carbonCountry: e.target.value } : current)}>
+                      <option value="">{t("Not set")}</option>
+                      {CARBON_COUNTRY_OPTIONS.map((country) => (
+                        <option key={country.code} value={country.code}>{t(country.name)}</option>
+                      ))}
+                    </select>
+                  </label>
+                  <label>{t("Energy per day (kWh)")}
+                    <input
+                      type="number" min="0" step="0.1"
+                      value={editingAccount.carbonEnergyKwhPerDay}
+                      onChange={(e) => setEditingAccount((current) => current ? { ...current, carbonEnergyKwhPerDay: e.target.value } : current)}
+                      placeholder={t("For example 9")}
+                    />
+                  </label>
+                </fieldset>
+              )}
               {capabilities.providerCredentialEditing && (isManualTokenProvider(editingAccount.provider) ? (
                 <>
                   <label>

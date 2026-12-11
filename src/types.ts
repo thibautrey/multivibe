@@ -120,6 +120,13 @@ export type LocalRuntimeMetadata = {
   authentication: "none";
 };
 
+export type RuntimeCarbonSettings = {
+  /** European grid the runtime draws from, e.g. `fr` (Energy-Charts country code). */
+  country?: string;
+  /** Energy the runtime is estimated to consume per day, in kWh. */
+  energyKwhPerDay?: number;
+};
+
 export type Account = {
   id: string;
   /** Owning dashboard user. Absent means the admin-managed shared pool. */
@@ -151,6 +158,8 @@ export type Account = {
   location?: ExecutionLocation;
   capacityProfile?: CapacityProfile;
   localRuntime?: LocalRuntimeMetadata;
+  /** Carbon accounting for self-hosted runtimes: grid country and daily energy. */
+  carbon?: RuntimeCarbonSettings;
   /** Internal account created by the automatic MultiVibe Cloud connection flow. */
   multivibeCloud?: boolean;
   /** Cloud-authoritative Team provider metadata. Synced accounts are immutable locally. */
