@@ -224,6 +224,17 @@ const FR_CATALOG: Record<string, string> = {
   "Choose a new password": "Choisir un nouveau mot de passe",
   "This link is single-use and expires after one hour.":
     "Ce lien est à usage unique et expire au bout d'une heure.",
+  // billing_carry_over_enabled
+  "Your unused subscription credit now carries over":
+    "Votre crédit d'abonnement non consommé est désormais reporté",
+  "Credit you do not spend this month is added to the next one, at no extra cost.":
+    "Le crédit que vous ne dépensez pas ce mois-ci est ajouté au mois suivant, sans frais supplémentaires.",
+  "Keep what you do not spend": "Gardez ce que vous ne dépensez pas",
+  "{greeting} your subscription now carries over the credit you leave unused. Whatever remains of this month's credit is added to the next month, and the price of your subscription does not change. While you spend that carried balance, your usual 5-hour and weekly limits do not apply; they resume once it is gone.":
+    "{greeting} votre abonnement reporte désormais le crédit que vous n'utilisez pas. Ce qu'il reste du crédit de ce mois-ci est ajouté au mois suivant, et le prix de votre abonnement ne change pas. Pendant que vous dépensez ce report, vos limites habituelles de 5 heures et hebdomadaire ne s'appliquent pas ; elles reprennent une fois qu'il est épuisé.",
+  "Your plan": "Votre offre",
+  "Monthly credit": "Crédit mensuel",
+  "See my credit": "Voir mon crédit",
 };
 
 /** Every French entry, for the placeholder-coverage test. */
