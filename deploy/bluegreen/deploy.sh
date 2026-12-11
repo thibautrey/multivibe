@@ -24,6 +24,7 @@ cd "$ROOT"
 COMPOSE_FILE="$ROOT/docker-compose.bluegreen.yml"
 NGINX_DIR="$ROOT/deploy/bluegreen/nginx"
 STATE_DIR="$ROOT/.deploy"
+RUNTIME_DIR="$STATE_DIR/nginx"
 ACTIVE_FILE="$STATE_DIR/active-colour"
 PROXY=multivibe-proxy
 PUBLIC_PORT=1455
@@ -48,8 +49,17 @@ docker inspect "$PROXY" >/dev/null 2>&1 \
 sha=$(git rev-parse --short HEAD)
 full=$(git rev-parse HEAD)
 
-mkdir -p "$STATE_DIR"
+mkdir -p "$STATE_DIR" "$RUNTIME_DIR"
 active="$(cat "$ACTIVE_FILE" 2>/dev/null || echo "")"
+
+# The proxy reads its configuration from .deploy/nginx, which survives a branch
+# switch in the checkout. Seed every rollout so a configuration change committed
+# with the code takes effect on the reload, and keep the colour that serves
+# traffic right now: the seeding itself must never flip it.
+for file in nginx.conf http.conf stream.conf; do
+  cp "$NGINX_DIR/$file" "$RUNTIME_DIR/$file"
+done
+printf '# Seeded by deploy/bluegreen/deploy.sh.\nset $mv_app multivibe-%s;\n' "${active:-blue}" > "$RUNTIME_DIR/active.conf"
 case "$active" in
   blue)  next=green ;;
   green) next=blue  ;;
@@ -112,7 +122,7 @@ mkdir -p "$ROOT/data/handover"
 cp "$ROOT/data/accounts.json" \
    "$ROOT/data/handover/accounts-before-$(date -u +%Y%m%dT%H%M%SZ)-${active:-none}.json" 2>/dev/null || true
 
-printf '# Written by deploy/bluegreen/deploy.sh — the colour serving port 1455.\nset $mv_app multivibe-%s;\n' "$next" > "$NGINX_DIR/active.conf"
+printf '# Written by deploy/bluegreen/deploy.sh — the colour serving port 1455.\nset $mv_app multivibe-%s;\n' "$next" > "$RUNTIME_DIR/active.conf"
 docker exec "$PROXY" nginx -t -q
 docker exec "$PROXY" nginx -s reload
 

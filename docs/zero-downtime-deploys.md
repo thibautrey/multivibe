@@ -92,19 +92,23 @@ the old file: it lives in its own compose project (`multivibe-bg`).
   service in `docker-compose.yml` stays stopped on a migrated host: it wants the
   same 1455 socket as the proxy, and if it ever started it would be a second
   writer of `accounts.json`.
-- The proxy bind-mounts `docker-compose.bluegreen.yml` and `deploy/bluegreen/`
-  straight from the checkout, so the checkout has to stay on a branch that
-  carries them. Removing or replacing that directory while the proxy runs leaves
-  it holding a stale file handle (`open() "/etc/nginx/nginx.conf" failed (116:
-  Stale file handle)`); recreate the proxy instead of reloading it:
+- The proxy mounts its configuration from `.deploy/nginx` (ignored by git, so it
+  survives a branch switch in the checkout). Every rollout seeds it from
+  `deploy/bluegreen/nginx` and rewrites `active.conf` from the colour currently
+  serving, so a rollout that dies before the switch leaves traffic where it was.
+  Never delete or replace `.deploy/nginx` under a running proxy: the container
+  keeps a stale file handle (`open() "/etc/nginx/nginx.conf" failed (116: Stale
+  file handle)`) and every reload fails; recreate the proxy instead:
 
   ```bash
   docker compose -f docker-compose.bluegreen.yml up -d --no-deps \
     --force-recreate multivibe-proxy
   ```
 
-  A checkout to a branch without the deploy files is what took this instance
-  down for 12 minutes on 2026-12-11.
+  The checkout still has to carry `deploy/bluegreen/` and the compose file for
+  the next rollout. On 2026-12-11 a branch switch removed them during the first
+  migration — mount them from the checkout and the same switch takes the live
+  proxy configuration with it, which is exactly what happened.
 - One rollout at a time: the alternate colour has to have exited before the next
   one starts (`docker ps --filter name=multivibe`), otherwise the script stops on
   "still running (the previous drain has not finished)".
