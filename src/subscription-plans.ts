@@ -6,6 +6,7 @@ import type {
 } from "./types.js";
 
 export const MAX_SUBSCRIPTION_PLANS = 20;
+const MAX_PLAN_IMAGE_URL = 500;
 
 function object(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value)
@@ -47,6 +48,28 @@ function normalizeLimits(
 }
 
 /**
+ * Plan illustration: an absolute http(s) URL or a path on this instance.
+ * `null` marks a value the caller must reject; empty means "no illustration".
+ * Protocol-relative and inline URLs are refused so a plan card can never load
+ * a `data:` document or a `javascript:` target.
+ */
+function normalizePlanImage(input: unknown): string | undefined | null {
+  if (!present(input)) return undefined;
+  if (typeof input !== "string") return null;
+  const value = input.trim();
+  if (!value || value.length > MAX_PLAN_IMAGE_URL) return null;
+  if (value.startsWith("/") && !value.startsWith("//")) return value;
+  try {
+    const url = new URL(value);
+    if (url.protocol !== "https:" && url.protocol !== "http:") return null;
+    if (url.username || url.password) return null;
+    return url.toString();
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Validate the complete plan list from the dashboard. Unknown or malformed
  * entries reject the whole request instead of silently dropping a plan the
  * administrator believes is saved.
@@ -72,6 +95,14 @@ export function parseSubscriptionPlans(input: unknown): SubscriptionPlan[] | nul
       if (!Number.isFinite(price) || price < 0 || price > 100_000) return null;
       plan.priceUsd = Math.round(price * 100) / 100;
     }
+    if (present(raw.amountCents)) {
+      const amount = Number(raw.amountCents);
+      if (!Number.isInteger(amount) || amount < 50 || amount > 1_000_000) return null;
+      plan.amountCents = amount;
+    }
+    const imageUrl = normalizePlanImage(raw.imageUrl);
+    if (imageUrl === null) return null;
+    if (imageUrl) plan.imageUrl = imageUrl;
     const fiveHour = normalizeLimits(raw.fiveHour);
     const week = normalizeLimits(raw.week);
     if (fiveHour === null || week === null) return null;

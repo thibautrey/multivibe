@@ -1125,3 +1125,82 @@ test("a new quota period re-arms the low-balance alert and the auto top-up", asy
   assert.deepEqual(alerts, ["usr_rollover"]);
   assert.deepEqual(charges, ["usr_rollover"]);
 });
+
+test("a carried balance is spent first and suspends the plan windows", async (t) => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "multivibe-store-"));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const store = new AccountStore(path.join(directory, "accounts.json"));
+  await store.init();
+  await store.patchSettings({
+    payments: { enabled: true, currency: "EUR", packs: [], carryOverUnusedCredits: true },
+  });
+  const periodStart = periodStartFor("month");
+  await store.addUser({
+    id: "usr_carry",
+    email: "carry@example.com",
+    role: "member",
+    status: "active",
+    quota: { period: "month", creditUsd: 2 },
+    usage: { periodStart, requests: 0, tokens: 0, costUsd: 0 },
+    plan: {
+      mode: "subscription",
+      windows: [{ id: "week", period: "week", creditUsd: 1 }],
+    },
+    carryUsd: 1,
+    createdAt: 1,
+    updatedAt: 1,
+  });
+
+  // Paid by the carry: the allowance counter and the weekly window stay at 0.
+  store.recordUserUsage("usr_carry", { requests: 1, tokens: 100, costUsd: 0.5 });
+  let user = await store.findUser("usr_carry");
+  assert.equal(user?.carryUsd, 0.5);
+  assert.equal(user?.usage.grantedCostUsd, 0);
+  assert.equal(user?.windowUsage?.week?.costUsd, 0);
+  assert.equal(user?.usage.costUsd, 0.5);
+
+  // The carry runs out inside this request: it still does not feed a window.
+  store.recordUserUsage("usr_carry", { requests: 1, tokens: 100, costUsd: 0.6 });
+  user = await store.findUser("usr_carry");
+  assert.equal(user?.carryUsd, undefined);
+  assert.equal(user?.usage.grantedCostUsd, 0.1);
+  assert.equal(user?.windowUsage?.week?.costUsd, 0);
+
+  // Once it is gone the normal weekly accounting resumes.
+  store.recordUserUsage("usr_carry", { requests: 1, tokens: 10, costUsd: 0.25 });
+  user = await store.findUser("usr_carry");
+  assert.equal(user?.windowUsage?.week?.costUsd, 0.25);
+  assert.equal(user?.usage.grantedCostUsd, 0.35);
+});
+
+test("a period rollover grants the carry-over the setting enables", async (t) => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "multivibe-store-"));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const store = new AccountStore(path.join(directory, "accounts.json"));
+  await store.init();
+  await store.patchSettings({
+    payments: { enabled: true, currency: "EUR", packs: [], carryOverUnusedCredits: true },
+  });
+  await store.addUser({
+    id: "usr_roll",
+    email: "roll@example.com",
+    role: "member",
+    status: "active",
+    quota: { period: "month", creditUsd: 4 },
+    usage: {
+      periodStart: "2026-10-01T00:00:00.000Z",
+      requests: 3,
+      tokens: 300,
+      costUsd: 1,
+      grantedCostUsd: 1,
+    },
+    plan: { mode: "subscription", windows: [{ id: "week", period: "week", creditUsd: 1 }] },
+    createdAt: 1,
+    updatedAt: 1,
+  });
+
+  store.recordUserUsage("usr_roll", { requests: 0, tokens: 0, costUsd: 0 });
+  const user = await store.findUser("usr_roll");
+  assert.equal(user?.carryUsd, 3);
+  assert.equal(user?.usage.costUsd, 0);
+});

@@ -67,6 +67,7 @@ import { createAdminPaymentsRouter } from "./routes/admin/payments.js";
 import { createAdminNotificationsRouter } from "./routes/admin/notifications.js";
 import { createBillingRouter } from "./routes/billing.js";
 import { PaymentsService, startPaymentsPoller } from "./payments/service.js";
+import { announceCarryOver } from "./payments/carry-over-announcement.js";
 import { HostHarnessIntegrationManager } from "./host/harness-integrations.js";
 import { HostConversationHarnessManager } from "./host/conversation-harnesses.js";
 import { HostHarnessRuntime } from "./host/harness-runtime/runtime.js";
@@ -151,7 +152,9 @@ import { NotificationDeliveryLog } from "./notifications/deliveries.js";
 import {
   createNotificationService,
   setDefaultNotificationDeliveryLog,
+  setDefaultNotificationLocaleLoader,
 } from "./notifications/service.js";
+import { normalizeEmailLocale } from "./notifications/i18n.js";
 import {
   hasCompleteMailConfig,
   resolveMailConfig,
@@ -1488,12 +1491,36 @@ app.use(
     store,
     payments: paymentsService,
     ...(PUBLIC_DASHBOARD_URL ? { publicBaseUrl: PUBLIC_DASHBOARD_URL } : {}),
+    // Turning the credit rollover on mails the members once. The mail config is
+    // resolved per send, like the balance alerts, so an admin can enable email
+    // later without a restart and a missing mailbox only skips the campaign.
+    announceCarryOver: () =>
+      announceCarryOver({
+        store,
+        notifications: createNotificationService({
+          deliveryLog: notificationDeliveryLog,
+          loadConfig: () =>
+            resolveMailConfig({
+              credentialsPath: NOTIFICATION_CREDENTIALS_PATH,
+              appUrl: PUBLIC_DASHBOARD_URL,
+            }),
+        }),
+        ...(PUBLIC_DASHBOARD_URL ? { appUrl: PUBLIC_DASHBOARD_URL } : {}),
+      }),
   }),
 );
 // Google's OAuth redirect cannot carry the Strict dashboard cookie, so the
 // callback alone is unauthenticated and relies on its stored single-use state.
 const notificationDeliveryLog = new NotificationDeliveryLog(NOTIFICATION_DELIVERY_LOG_PATH);
 setDefaultNotificationDeliveryLog(notificationDeliveryLog);
+
+/**
+ * Instance language for account email. Read per send from the admin setting, so
+ * switching the instance to French applies to the next email without a restart;
+ * an unknown or unreadable value falls back to English inside the resolver.
+ */
+const loadEmailLocale = async () => normalizeEmailLocale((await store.getSettings()).locale);
+setDefaultNotificationLocaleLoader(loadEmailLocale);
 
 /**
  * Low-balance alert. The store detects the downward crossing while recording
@@ -1504,10 +1531,12 @@ setDefaultNotificationDeliveryLog(notificationDeliveryLog);
  */
 const lowBalanceNotifications = createNotificationService({
   deliveryLog: notificationDeliveryLog,
+  loadLocale: loadEmailLocale,
   loadConfig: () =>
     resolveMailConfig({
       credentialsPath: NOTIFICATION_CREDENTIALS_PATH,
       appUrl: PUBLIC_DASHBOARD_URL,
+      loadLocale: loadEmailLocale,
     }),
 });
 // The notifier is always installed: the in-app channel is independent of
@@ -1550,6 +1579,7 @@ if (MULTIVIBE_ONBOARDING_EMAILS) {
     resolveMailConfig({
       credentialsPath: NOTIFICATION_CREDENTIALS_PATH,
       appUrl: PUBLIC_DASHBOARD_URL,
+      loadLocale: loadEmailLocale,
     });
   const onboardingNotifications = createNotificationService({
     deliveryLog: notificationDeliveryLog,
@@ -1614,6 +1644,7 @@ if (MULTIVIBE_WEEKLY_DIGEST || MULTIVIBE_YEARLY_RECAP || MULTIVIBE_SUBSCRIPTION_
     resolveMailConfig({
       credentialsPath: NOTIFICATION_CREDENTIALS_PATH,
       appUrl: PUBLIC_DASHBOARD_URL,
+      loadLocale: loadEmailLocale,
     });
   const recapNotifications = createNotificationService({
     deliveryLog: notificationDeliveryLog,
@@ -1874,6 +1905,7 @@ app.use(
     store,
     credentialsPath: NOTIFICATION_CREDENTIALS_PATH,
     deliveryLog: notificationDeliveryLog,
+    loadLocale: loadEmailLocale,
     ...(PUBLIC_DASHBOARD_URL ? { publicBaseUrl: PUBLIC_DASHBOARD_URL } : {}),
   }),
 );

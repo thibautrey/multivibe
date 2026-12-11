@@ -13,6 +13,7 @@ import type {
   StripeInvoice,
   StripePaymentIntent,
   StripeRefund,
+  StripeSubscription,
 } from "./stripe.js";
 
 export function signature(secret: string, method: string, path: string, body = ""): {
@@ -36,6 +37,8 @@ export class FakeStripe implements StripeGateway {
   paymentIntents = new Map<string, StripePaymentIntent>();
   invoices = new Map<string, StripeInvoice>();
   refunds = new Map<string, StripeRefund>();
+  subscriptions = new Map<string, StripeSubscription>();
+  subscriptionUpdates: { subscriptionId: string; cancelAtPeriodEnd: boolean }[] = [];
   checkoutCalls: { input: CreateCheckoutInput; account?: string }[] = [];
   customerCalls: { input: CreateCustomerInput; account?: string }[] = [];
   paymentIntentCalls: { input: CreatePaymentIntentInput; account?: string }[] = [];
@@ -153,10 +156,51 @@ export class FakeStripe implements StripeGateway {
       payment_intent: intentId,
       customer: customerId,
       invoice: invoiceId,
+      ...(input.kind === "subscription" ? { subscription: this.openSubscription(input).id } : {}),
       livemode: false,
     };
     this.sessions.set(id, session);
     return structuredClone(session);
+  }
+
+  /** Create the recurring side of a subscription Checkout, as Stripe does. */
+  private openSubscription(input: CreateCheckoutInput): StripeSubscription {
+    const id = `sub_test_${++this.counter}`;
+    const subscription: StripeSubscription = {
+      id,
+      status: "active",
+      customer: input.customerId,
+      current_period_end: Math.floor(Date.now() / 1000) + 30 * 24 * 60 * 60,
+      cancel_at_period_end: false,
+    };
+    this.subscriptions.set(id, subscription);
+    return subscription;
+  }
+
+  async retrieveSubscription(subscriptionId: string): Promise<StripeSubscription> {
+    const subscription = this.subscriptions.get(subscriptionId);
+    if (!subscription) throw new Error("no such subscription");
+    return structuredClone(subscription);
+  }
+
+  async updateSubscription(
+    subscriptionId: string,
+    input: { cancelAtPeriodEnd: boolean },
+  ): Promise<StripeSubscription> {
+    const subscription = this.subscriptions.get(subscriptionId);
+    if (!subscription) throw new Error("no such subscription");
+    subscription.cancel_at_period_end = input.cancelAtPeriodEnd;
+    this.subscriptionUpdates.push({ subscriptionId, ...input });
+    return structuredClone(subscription);
+  }
+
+  /** Simulate a renewal: Stripe advances the paid period and invoices. */
+  renewSubscription(subscriptionId: string): StripeSubscription {
+    const subscription = this.subscriptions.get(subscriptionId);
+    if (!subscription) throw new Error("no such subscription");
+    subscription.current_period_end = (subscription.current_period_end ?? 0) + 30 * 24 * 60 * 60;
+    subscription.status = "active";
+    return structuredClone(subscription);
   }
 
   async retrieveCheckoutSession(sessionId: string): Promise<StripeCheckoutSession> {
