@@ -1,6 +1,5 @@
 const catalog: Record<string, string> = {
   // Tab and hero
-  "Carbon": "Empreinte carbone",
   "Grid intensity and runtime emissions": "Intensité du réseau et émissions des runtimes",
   "Estimated footprint": "Empreinte estimée",
   "Every day MultiVibe saves the production mix and the CO₂e intensity of each European grid. A self-hosted runtime then turns its daily energy estimate into grams of CO₂e per million tokens it serves.":

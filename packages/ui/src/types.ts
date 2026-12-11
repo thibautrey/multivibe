@@ -320,7 +320,7 @@ export type TraceRange = TraceRangePreset | { startDate: string; endDate: string
 
 export type TraceRangePreset = "24h" | "7d" | "30d" | "all";
 
-export type ActivityView = "overview" | "performance" | "sessions" | "usage" | "requests";
+export type ActivityView = "overview" | "performance" | "sessions" | "usage" | "carbon" | "requests";
 
 export type SessionTurn = {
   at: number;
@@ -425,7 +425,6 @@ export type Tab =
   | "pricing"
   | "overview"
   | "accounts"
-  | "carbon"
   | "aliases"
   | "api-keys"
   | "plugins"
