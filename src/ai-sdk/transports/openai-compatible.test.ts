@@ -236,3 +236,59 @@ test("compatible chat does not retry an unrelated provider rejection", async () 
   );
   assert.equal(bodies.length, 1);
 });
+
+test("compatible chat drops reasoning effort when function tools go to an OpenAI reasoning model", async () => {
+  const tool = { type: "function" as const, name: "lookup", inputSchema: { type: "object" } };
+  const cases = [
+    { provider: "openai", modelId: "gpt-6.2-astra", tools: [tool], reasoning: "high", expected: undefined },
+    { provider: "openrouter", modelId: "openai/o3-mini", tools: [tool], reasoning: "high", expected: undefined },
+    { provider: "openai", modelId: "gpt-6.2-astra", tools: undefined, reasoning: "high", expected: "high" },
+    { provider: "openai", modelId: "gpt-4o", tools: [tool], reasoning: "high", expected: "high" },
+    { provider: "deepseek", modelId: "deepseek-chat", tools: [tool], reasoning: "high", expected: "high" },
+  ] as const;
+  for (const { provider, modelId, tools, reasoning, expected } of cases) {
+    let body: any;
+    const model = createOpenAICompatibleModel({
+      provider, modelId, baseURL: "https://fixture.invalid/v1", apiKey: "fixture",
+      fetch: async (_input, init) => {
+        body = JSON.parse(String(init?.body));
+        return Response.json({ choices: [{ message: { content: "ok" }, finish_reason: "stop" }] });
+      },
+    });
+    await model.doGenerate({
+      prompt: [{ role: "user", content: [{ type: "text", text: "Hi" }] }],
+      ...(tools ? { tools: [...tools] } : {}),
+      reasoning,
+    });
+    assert.equal(body.reasoning_effort, expected, `${provider}/${modelId} reasoning_effort`);
+    assert.equal(body.tools?.length ?? 0, tools?.length ?? 0);
+  }
+});
+
+test("compatible chat retries with reasoning_effort none when the upstream refuses tools plus effort", async () => {
+  const bodies: any[] = [];
+  const model = createOpenAICompatibleModel({
+    provider: "fixture", modelId: "routed-reasoning-model", baseURL: "https://fixture.invalid/v1", apiKey: "fixture",
+    fetch: async (_input, init) => {
+      const body = JSON.parse(String(init?.body));
+      bodies.push(body);
+      if (body.tools && body.reasoning_effort !== "none") {
+        return Response.json({ error: {
+          message: "Function tools with reasoning_effort are not supported for routed-reasoning-model in /v1/chat/completions. To use function tools, use /v1/responses or set reasoning_effort to 'none'.",
+          type: "invalid_request_error", param: "reasoning_effort", code: "upstream_error",
+        } }, { status: 400 });
+      }
+      return Response.json({ choices: [{ message: { content: "ok" }, finish_reason: "stop" }] });
+    },
+  });
+  const result = await model.doGenerate({
+    prompt: [{ role: "user", content: [{ type: "text", text: "Hi" }] }],
+    tools: [{ type: "function", name: "lookup", inputSchema: { type: "object" } }],
+    reasoning: "medium",
+  });
+  assert.equal(bodies.length, 2);
+  assert.equal(bodies[0].reasoning_effort, "medium");
+  assert.equal(bodies[1].reasoning_effort, "none");
+  assert.equal(bodies[1].tools.length, 1);
+  assert.equal((result.content[0] as any).text, "ok");
+});
