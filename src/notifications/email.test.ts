@@ -62,7 +62,7 @@ function makeUser(
 }
 
 function storeWith(users: User[]): {
-  store: Pick<AccountStore, "findUser">;
+  store: Pick<AccountStore, "findUser" | "patchUser">;
   lookups: string[];
 } {
   const lookups: string[] = [];
@@ -72,6 +72,14 @@ function storeWith(users: User[]): {
       async findUser(id: string) {
         lookups.push(id);
         return users.find((user) => user.id === id);
+      },
+      // Master-unsubscribe tokens are minted through the same store, so a test
+      // double has to accept the write the service performs before a send.
+      async patchUser(id: string, patch: Partial<User>) {
+        const index = users.findIndex((user) => user.id === id);
+        if (index === -1) return null;
+        users[index] = { ...users[index], ...patch };
+        return users[index];
       },
     },
   };

@@ -473,6 +473,9 @@ export function isSubscriptionNudgeCandidate(user: User): boolean {
     Boolean(user.email) &&
     user.plan?.mode !== "subscription" &&
     isPrepaidUsageMember(user) &&
+    // The master switch mutes every optional list at once; the service refuses
+    // the send too, but a muted member should not be scored.
+    !user.emailPreferences?.optedOutAt &&
     !stateFor(user).optedOutAt
   );
 }

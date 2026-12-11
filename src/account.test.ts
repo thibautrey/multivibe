@@ -135,6 +135,36 @@ test("product tips reject a value that is not a boolean", async (t) => {
   );
 });
 
+test("the master switch mutes optional email without touching the per-list choices", async (t) => {
+  const { store, user } = await makeStore(t);
+  await store.patchUser(user.id, {
+    weeklyEmails: { token: "weekly-token-value-123456" },
+    emailPreferences: { token: "master-token-value-123456" },
+  });
+
+  const off = await updateOwnAccount(store, user.id, { allEmails: false });
+  assert.equal(off.ok, true);
+  if (!off.ok) return;
+  assert.ok(off.user.emailPreferences?.optedOutAt);
+  assert.equal(off.user.emailPreferences?.token, "master-token-value-123456");
+  // The list preference itself is untouched: only the master flag moved.
+  assert.equal(off.user.weeklyEmails?.optedOutAt, undefined);
+
+  const on = await updateOwnAccount(store, user.id, { allEmails: true });
+  assert.equal(on.ok, true);
+  if (!on.ok) return;
+  assert.equal(on.user.emailPreferences?.optedOutAt, undefined);
+  assert.equal(on.user.emailPreferences?.token, "master-token-value-123456");
+});
+
+test("the master switch rejects a value that is not a boolean", async (t) => {
+  const { store, user } = await makeStore(t);
+  assert.deepEqual(
+    await updateOwnAccount(store, user.id, { allEmails: "yes" }),
+    { ok: false, status: 400, error: "invalid_all_emails" },
+  );
+});
+
 test("the weekly recap can be turned off and on without losing its token", async (t) => {
   const { store, user } = await makeStore(t);
   await store.patchUser(user.id, {
