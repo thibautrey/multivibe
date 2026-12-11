@@ -152,7 +152,9 @@ import { NotificationDeliveryLog } from "./notifications/deliveries.js";
 import {
   createNotificationService,
   setDefaultNotificationDeliveryLog,
+  setDefaultNotificationLocaleLoader,
 } from "./notifications/service.js";
+import { normalizeEmailLocale } from "./notifications/i18n.js";
 import {
   hasCompleteMailConfig,
   resolveMailConfig,
@@ -1496,6 +1498,14 @@ const notificationDeliveryLog = new NotificationDeliveryLog(NOTIFICATION_DELIVER
 setDefaultNotificationDeliveryLog(notificationDeliveryLog);
 
 /**
+ * Instance language for account email. Read per send from the admin setting, so
+ * switching the instance to French applies to the next email without a restart;
+ * an unknown or unreadable value falls back to English inside the resolver.
+ */
+const loadEmailLocale = async () => normalizeEmailLocale((await store.getSettings()).locale);
+setDefaultNotificationLocaleLoader(loadEmailLocale);
+
+/**
  * Low-balance alert. The store detects the downward crossing while recording
  * usage, so the email follows the balance without a second scan of every
  * member. Configuration is resolved per send, which lets an admin enable email
@@ -1504,10 +1514,12 @@ setDefaultNotificationDeliveryLog(notificationDeliveryLog);
  */
 const lowBalanceNotifications = createNotificationService({
   deliveryLog: notificationDeliveryLog,
+  loadLocale: loadEmailLocale,
   loadConfig: () =>
     resolveMailConfig({
       credentialsPath: NOTIFICATION_CREDENTIALS_PATH,
       appUrl: PUBLIC_DASHBOARD_URL,
+      loadLocale: loadEmailLocale,
     }),
 });
 // The notifier is always installed: the in-app channel is independent of
@@ -1550,6 +1562,7 @@ if (MULTIVIBE_ONBOARDING_EMAILS) {
     resolveMailConfig({
       credentialsPath: NOTIFICATION_CREDENTIALS_PATH,
       appUrl: PUBLIC_DASHBOARD_URL,
+      loadLocale: loadEmailLocale,
     });
   const onboardingNotifications = createNotificationService({
     deliveryLog: notificationDeliveryLog,
@@ -1614,6 +1627,7 @@ if (MULTIVIBE_WEEKLY_DIGEST || MULTIVIBE_YEARLY_RECAP || MULTIVIBE_SUBSCRIPTION_
     resolveMailConfig({
       credentialsPath: NOTIFICATION_CREDENTIALS_PATH,
       appUrl: PUBLIC_DASHBOARD_URL,
+      loadLocale: loadEmailLocale,
     });
   const recapNotifications = createNotificationService({
     deliveryLog: notificationDeliveryLog,
@@ -1874,6 +1888,7 @@ app.use(
     store,
     credentialsPath: NOTIFICATION_CREDENTIALS_PATH,
     deliveryLog: notificationDeliveryLog,
+    loadLocale: loadEmailLocale,
     ...(PUBLIC_DASHBOARD_URL ? { publicBaseUrl: PUBLIC_DASHBOARD_URL } : {}),
   }),
 );

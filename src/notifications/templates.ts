@@ -1,4 +1,16 @@
 import { MULTIVIBE_CLOUD_API_BASE_URL } from "../config.js";
+import {
+  emailCompact,
+  emailCount,
+  emailCounted,
+  emailDate,
+  emailGreeting,
+  emailLatency,
+  emailPercent,
+  emailText,
+  emailYear,
+  type EmailLocale,
+} from "./i18n.js";
 import type {
   NotificationEvent,
   NotificationPayloads,
@@ -9,11 +21,6 @@ import type {
 const USD_FORMATTER = new Intl.NumberFormat("en-US", {
   style: "currency",
   currency: "USD",
-});
-
-const DATE_FORMATTER = new Intl.DateTimeFormat("en-US", {
-  dateStyle: "medium",
-  timeZone: "UTC",
 });
 
 const HTML_ESCAPES: Record<string, string> = {
@@ -32,40 +39,6 @@ export function escapeHtml(value: unknown): string {
 /** Amounts are always USD, formatted the same way in every locale. */
 export function formatUsd(value: number): string {
   return USD_FORMATTER.format(Number.isFinite(value) ? value : 0);
-}
-
-const INTEGER_FORMATTER = new Intl.NumberFormat("en-US", {
-  maximumFractionDigits: 0,
-});
-
-const COMPACT_FORMATTER = new Intl.NumberFormat("en-US", {
-  notation: "compact",
-  maximumFractionDigits: 1,
-});
-
-const PERCENT_FORMATTER = new Intl.NumberFormat("en-US", {
-  maximumFractionDigits: 1,
-});
-
-function formatCount(value: number): string {
-  return INTEGER_FORMATTER.format(Number.isFinite(value) ? Math.round(value) : 0);
-}
-
-/** Token volumes read better as `2.4M` than as a long exact number. */
-function formatCompact(value: number): string {
-  return COMPACT_FORMATTER.format(Number.isFinite(value) ? value : 0);
-}
-
-function formatPercent(value: number): string {
-  const bounded = Number.isFinite(value) ? Math.max(0, Math.min(100, value)) : 0;
-  return `${PERCENT_FORMATTER.format(bounded)}%`;
-}
-
-function formatLatency(value: number): string {
-  if (!Number.isFinite(value) || value <= 0) return "—";
-  return value >= 1_000
-    ? `${(value / 1_000).toFixed(value >= 10_000 ? 0 : 1)} s`
-    : `${Math.round(value)} ms`;
 }
 
 /** Keep a provider model id readable inside a narrow email column. */
@@ -100,9 +73,8 @@ function appBaseUrl(value: string): string {
   return safe.replace(/\/+$/, "");
 }
 
-function greeting(recipientName: string | undefined): string {
-  const name = plainText(recipientName);
-  return name ? `Hi ${name},` : "Hi,";
+function greeting(locale: EmailLocale, recipientName: string | undefined): string {
+  return emailGreeting(locale, plainText(recipientName));
 }
 
 function billingUrl(context: TemplateContext, override: unknown): string {
@@ -122,7 +94,9 @@ type OnboardingCopy = {
 
 /**
  * Product-tip emails share one shell: no amounts or account data, a dashboard
- * CTA and, when the journey provides it, a one-click unsubscribe link.
+ * CTA and, when the journey provides it, a one-click unsubscribe link. The copy
+ * stays in English and is translated at render time, so one template serves
+ * every instance language.
  */
 function onboardingTemplate(
   data: { ctaUrl?: string; unsubscribeUrl?: string },
@@ -130,16 +104,17 @@ function onboardingTemplate(
   copy: OnboardingCopy,
 ): TemplateOutput {
   const unsubscribeUrl = safeHttpUrl(data.unsubscribeUrl);
+  const t = (source: string) => emailText(context.locale, source);
   return {
-    subject: copy.subject,
-    preheader: copy.preheader,
-    heading: copy.heading,
-    intro: `${greeting(context.recipientName)} ${copy.intro}`,
+    subject: t(copy.subject),
+    preheader: t(copy.preheader),
+    heading: t(copy.heading),
+    intro: `${greeting(context.locale, context.recipientName)} ${t(copy.intro)}`,
     details: [],
-    ctaLabel: copy.ctaLabel,
+    ctaLabel: t(copy.ctaLabel),
     ctaUrl: safeHttpUrl(data.ctaUrl) ?? `${appBaseUrl(context.appUrl)}${copy.fallbackPath}`,
     ...(unsubscribeUrl
-      ? { footerLink: { label: "Unsubscribe from product tips", url: unsubscribeUrl } }
+      ? { footerLink: { label: t("Unsubscribe from product tips"), url: unsubscribeUrl } }
       : {}),
   };
 }
@@ -147,6 +122,8 @@ function onboardingTemplate(
 type TemplateContext = {
   recipientName?: string;
   appUrl: string;
+  /** Instance language: the administrator sets it, every email follows it. */
+  locale: EmailLocale;
 };
 
 type DetailRow = { label: string; value: string };
@@ -164,6 +141,7 @@ type MetricTile = { label: string; value: string; hint?: string };
 function rankTile(
   rank: TokenRankSummary | undefined,
   label: string,
+  locale: EmailLocale,
 ): MetricTile | undefined {
   if (!rank) return undefined;
   const participants = Math.round(Number(rank.participants));
@@ -182,9 +160,14 @@ function rankTile(
     Math.min(100, Math.round(Number(rank.aheadPercent) || 0)),
   );
   return {
-    label,
-    value: `#${formatCount(position)} of ${formatCount(participants)}`,
-    hint: `ahead of ${formatCount(ahead)}% of members`,
+    label: emailText(locale, label),
+    value: emailText(locale, "#{rank} of {total}", {
+      rank: emailCount(locale, position),
+      total: emailCount(locale, participants),
+    }),
+    hint: emailText(locale, "ahead of {percent}% of members", {
+      percent: emailCount(locale, ahead),
+    }),
   };
 }
 
@@ -212,21 +195,29 @@ const TEMPLATES: {
   ) => TemplateOutput;
 } = {
   balance_low: (data, context) => {
+    const { locale } = context;
+    const t = (source: string, vars?: Record<string, string | number>) =>
+      emailText(locale, source, vars);
     const balance = formatUsd(data.remainingCreditUsd);
-    const details: DetailRow[] = [{ label: "Available credit", value: balance }];
+    const details: DetailRow[] = [{ label: t("Available credit"), value: balance }];
     if (Number.isFinite(data.thresholdUsd)) {
       details.push({
-        label: "Low-balance threshold",
+        label: t("Low-balance threshold"),
         value: formatUsd(data.thresholdUsd ?? 0),
       });
     }
     return {
-      subject: "Your MultiVibe credit is low",
-      preheader: `Your available credit is ${balance}. Add credit to keep requests running.`,
-      heading: "Your credit is running low",
-      intro: `${greeting(context.recipientName)} your available MultiVibe credit is ${balance}. Add credit to keep your requests running without interruption.`,
+      subject: t("Your MultiVibe credit is low"),
+      preheader: t("Your available credit is {balance}. Add credit to keep requests running.", {
+        balance,
+      }),
+      heading: t("Your credit is running low"),
+      intro: t(
+        "{greeting} your available MultiVibe credit is {balance}. Add credit to keep your requests running without interruption.",
+        { greeting: greeting(locale, context.recipientName), balance },
+      ),
       details,
-      ctaLabel: "Add credit",
+      ctaLabel: t("Add credit"),
       ctaUrl: billingUrl(context, data.ctaUrl),
     };
   },
@@ -251,72 +242,108 @@ const TEMPLATES: {
     };
   },
   topup_succeeded: (data, context) => {
+    const { locale } = context;
+    const t = (source: string, vars?: Record<string, string | number>) =>
+      emailText(locale, source, vars);
     const amount = formatUsd(data.amountUsd);
-    const details: DetailRow[] = [{ label: "Amount added", value: amount }];
+    const details: DetailRow[] = [{ label: t("Amount added"), value: amount }];
     if (Number.isFinite(data.balanceUsd)) {
       details.push({
-        label: "New balance",
+        label: t("New balance"),
         value: formatUsd(data.balanceUsd ?? 0),
       });
     }
     return {
-      subject: "Your MultiVibe top-up succeeded",
-      preheader: `${amount} was added to your MultiVibe balance.`,
-      heading: "Top-up confirmed",
-      intro: `${greeting(context.recipientName)} ${amount} was added to your MultiVibe balance. You can keep using MultiVibe right away.`,
+      subject: t("Your MultiVibe top-up succeeded"),
+      preheader: t("{amount} was added to your MultiVibe balance.", { amount }),
+      heading: t("Top-up confirmed"),
+      intro: t(
+        "{greeting} {amount} was added to your MultiVibe balance. You can keep using MultiVibe right away.",
+        { greeting: greeting(locale, context.recipientName), amount },
+      ),
       details,
-      ctaLabel: "View billing",
+      ctaLabel: t("View billing"),
       ctaUrl: billingUrl(context, data.ctaUrl),
     };
   },
   credit_added: (data, context) => {
+    const { locale } = context;
+    const t = (source: string, vars?: Record<string, string | number>) =>
+      emailText(locale, source, vars);
     const amount = formatUsd(data.amountUsd);
-    const details: DetailRow[] = [{ label: "Amount added", value: amount }];
+    const details: DetailRow[] = [{ label: t("Amount added"), value: amount }];
     if (Number.isFinite(data.balanceUsd)) {
       details.push({
-        label: "New prepaid balance",
+        label: t("New prepaid balance"),
         value: formatUsd(data.balanceUsd ?? 0),
       });
     }
     const note = plainText(data.note);
-    if (note) details.push({ label: "Note", value: note });
+    if (note) details.push({ label: t("Note"), value: note });
     return {
-      subject: "Credit added to your MultiVibe account",
-      preheader: `${amount} was added to your MultiVibe account by an administrator.`,
-      heading: "Credit added",
-      intro: `${greeting(context.recipientName)} an administrator added ${amount} to your MultiVibe account. You can keep using MultiVibe right away.`,
+      subject: t("Credit added to your MultiVibe account"),
+      preheader: t("{amount} was added to your MultiVibe account by an administrator.", {
+        amount,
+      }),
+      heading: t("Credit added"),
+      intro: t(
+        "{greeting} an administrator added {amount} to your MultiVibe account. You can keep using MultiVibe right away.",
+        { greeting: greeting(locale, context.recipientName), amount },
+      ),
       details,
-      ctaLabel: "View credit",
+      ctaLabel: t("View credit"),
       ctaUrl: billingUrl(context, data.ctaUrl),
     };
   },
-  test_email: (data, context) => ({
-    subject: "Your MultiVibe email notifications are working",
-    preheader: "This is a delivery check from your MultiVibe dashboard.",
-    heading: "Email delivery works",
-    intro: `${greeting(context.recipientName)} this message was sent by your MultiVibe dashboard to confirm that account emails reach this inbox. No action is needed.`,
-    details: [],
-    ctaLabel: "Open MultiVibe",
-    ctaUrl: billingUrl(context, data.ctaUrl),
-  }),
+  test_email: (data, context) => {
+    const { locale } = context;
+    const t = (source: string) => emailText(locale, source);
+    return {
+      subject: t("Your MultiVibe email notifications are working"),
+      preheader: t("This is a delivery check from your MultiVibe dashboard."),
+      heading: t("Email delivery works"),
+      intro: emailText(
+        locale,
+        "{greeting} this message was sent by your MultiVibe dashboard to confirm that account emails reach this inbox. No action is needed.",
+        { greeting: greeting(locale, context.recipientName) },
+      ),
+      details: [],
+      ctaLabel: t("Open MultiVibe"),
+      ctaUrl: billingUrl(context, data.ctaUrl),
+    };
+  },
   spend_limit_reached: (data, context) => {
+    const { locale } = context;
+    const t = (source: string, vars?: Record<string, string | number>) =>
+      emailText(locale, source, vars);
     const limit = formatUsd(data.limitUsd);
     const period = plainText(data.periodLabel);
-    const details: DetailRow[] = [{ label: "Spend limit", value: limit }];
+    const details: DetailRow[] = [{ label: t("Spend limit"), value: limit }];
     if (Number.isFinite(data.spentUsd)) {
       details.push({
-        label: "Amount spent",
+        label: t("Amount spent"),
         value: formatUsd(data.spentUsd ?? 0),
       });
     }
-    if (period) details.push({ label: "Period", value: period });
+    if (period) details.push({ label: t("Period"), value: period });
+    const vars = { greeting: greeting(locale, context.recipientName), limit, period };
     return {
-      subject: "You reached your MultiVibe spend limit",
-      preheader: `Your MultiVibe spending reached the ${limit} limit${period ? ` for ${period}` : ""}.`,
-      heading: "Spend limit reached",
-      intro: `${greeting(context.recipientName)} your MultiVibe spending reached the ${limit} limit${period ? ` for ${period}` : ""}. Add credit or review your billing settings to keep using MultiVibe.`,
+      subject: t("You reached your MultiVibe spend limit"),
+      preheader: period
+        ? t("Your MultiVibe spending reached the {limit} limit for {period}.", vars)
+        : t("Your MultiVibe spending reached the {limit} limit.", vars),
+      heading: t("Spend limit reached"),
+      intro: period
+        ? t(
+            "{greeting} your MultiVibe spending reached the {limit} limit for {period}. Add credit or review your billing settings to keep using MultiVibe.",
+            vars,
+          )
+        : t(
+            "{greeting} your MultiVibe spending reached the {limit} limit. Add credit or review your billing settings to keep using MultiVibe.",
+            vars,
+          ),
       details,
-      ctaLabel: "Review billing",
+      ctaLabel: t("Review billing"),
       ctaUrl: billingUrl(context, data.ctaUrl),
     };
   },
@@ -361,6 +388,9 @@ const TEMPLATES: {
       fallbackPath: "/?tab=tracing",
     }),
   weekly_digest: (data, context) => {
+    const { locale } = context;
+    const t = (source: string, vars?: Record<string, string | number>) =>
+      emailText(locale, source, vars);
     const requests = Math.max(
       0,
       Math.round(Number.isFinite(data.requests) ? data.requests : 0),
@@ -374,34 +404,43 @@ const TEMPLATES: {
     const tokensOutput = Number.isFinite(data.tokensOutput) ? data.tokensOutput : 0;
     const successRate = Number.isFinite(data.successRate) ? data.successRate : 100;
     const metrics: MetricTile[] = [
-      { label: "Requests", value: formatCount(requests) },
-      { label: "Success rate", value: formatPercent(successRate) },
-      { label: "Active days", value: `${activeDays} of 7` },
+      { label: t("Requests"), value: emailCount(locale, requests) },
+      { label: t("Success rate"), value: emailPercent(locale, successRate) },
       {
-        label: "Tokens",
-        value: formatCompact(tokensTotal),
-        hint: `${formatCompact(tokensInput)} in · ${formatCompact(tokensOutput)} out`,
+        label: t("Active days"),
+        value: t("{count} of 7", { count: emailCount(locale, activeDays) }),
       },
-      { label: "Estimated cost", value: formatUsd(data.costUsd) },
-      { label: "Average response", value: formatLatency(data.avgLatencyMs) },
+      {
+        label: t("Tokens"),
+        value: emailCompact(locale, tokensTotal),
+        hint: t("{in} in · {out} out", {
+          in: emailCompact(locale, tokensInput),
+          out: emailCompact(locale, tokensOutput),
+        }),
+      },
+      { label: t("Estimated cost"), value: formatUsd(data.costUsd) },
+      { label: t("Average response"), value: emailLatency(locale, data.avgLatencyMs) },
     ];
-    const weekRank = rankTile(data.tokensRankWeek, "Rank this week");
+    const weekRank = rankTile(data.tokensRankWeek, "Rank this week", locale);
     if (weekRank) metrics.push(weekRank);
-    const monthRank = rankTile(data.tokensRankMonth, "Rank this month");
+    const monthRank = rankTile(data.tokensRankMonth, "Rank this month", locale);
     if (monthRank) metrics.push(monthRank);
     const details: DetailRow[] = [
       {
-        label: "Period",
-        value: plainText(data.periodLabel) || "Last 7 days",
+        label: t("Period"),
+        value: plainText(data.periodLabel) || t("Last 7 days"),
       },
     ];
     const topModel = typeof data.topModel === "string" ? shortLabel(data.topModel) : "";
     if (topModel) {
       const modelRequests = Math.max(0, Math.round(Number(data.topModelRequests ?? 0)));
       details.push({
-        label: "Top model",
+        label: t("Top model"),
         value: modelRequests
-          ? `${topModel} · ${formatCount(modelRequests)} requests`
+          ? t("{model} · {requests}", {
+              model: topModel,
+              requests: emailCounted(locale, modelRequests, "request", "requests"),
+            })
           : topModel,
       });
     }
@@ -409,24 +448,41 @@ const TEMPLATES: {
     if (busiestDay) {
       const dayRequests = Math.max(0, Math.round(Number(data.busiestDayRequests ?? 0)));
       details.push({
-        label: "Busiest day",
-        value: dayRequests ? `${busiestDay} · ${formatCount(dayRequests)} requests` : busiestDay,
+        label: t("Busiest day"),
+        value: dayRequests
+          ? t("{day} · {requests}", {
+              day: busiestDay,
+              requests: emailCounted(locale, dayRequests, "request", "requests"),
+            })
+          : busiestDay,
       });
     }
     const unsubscribeUrl = safeHttpUrl(data.unsubscribeUrl);
     return {
-      subject: "Your MultiVibe week in numbers",
-      preheader: `${formatCount(requests)} requests, ${formatCompact(tokensTotal)} tokens and ${activeDays} active days.`,
-      heading: "Your week on MultiVibe",
-      intro: `${greeting(context.recipientName)} here is your week in numbers: ${formatCount(requests)} ${requests === 1 ? "request" : "requests"} across ${activeDays} ${activeDays === 1 ? "day" : "days"}, with a ${formatPercent(successRate)} success rate.`,
+      subject: t("Your MultiVibe week in numbers"),
+      preheader: t("{requests} requests, {tokens} tokens and {days} active days.", {
+        requests: emailCount(locale, requests),
+        tokens: emailCompact(locale, tokensTotal),
+        days: emailCount(locale, activeDays),
+      }),
+      heading: t("Your week on MultiVibe"),
+      intro: t(
+        "{greeting} here is your week in numbers: {requests} across {days}, with a {rate} success rate.",
+        {
+          greeting: greeting(locale, context.recipientName),
+          requests: emailCounted(locale, requests, "request", "requests"),
+          days: emailCounted(locale, activeDays, "day", "days"),
+          rate: emailPercent(locale, successRate),
+        },
+      ),
       details,
       metrics,
-      ctaLabel: "Open Activity",
+      ctaLabel: t("Open Activity"),
       ctaUrl: safeHttpUrl(data.ctaUrl) ?? `${appBaseUrl(context.appUrl)}/?tab=tracing`,
       ...(unsubscribeUrl
         ? {
             footerLink: {
-              label: "Unsubscribe from usage recaps",
+              label: t("Unsubscribe from usage recaps"),
               url: unsubscribeUrl,
             },
             // Native unsubscribe affordance in clients that honor RFC 2369.
@@ -436,6 +492,9 @@ const TEMPLATES: {
     };
   },
   subscription_offer: (data, context) => {
+    const { locale } = context;
+    const t = (source: string, vars?: Record<string, string | number>) =>
+      emailText(locale, source, vars);
     const windowDays = Math.max(
       1,
       Math.round(Number(data.windowDays) || 28),
@@ -454,38 +513,67 @@ const TEMPLATES: {
       0,
       Number.isFinite(data.savingsUsd) ? data.savingsUsd : 0,
     );
-    const planName = shortLabel(data.planName, 48) || "the subscription plan";
-    const periodLabel = plainText(data.periodLabel) || `Last ${windowDays} days`;
+    const planName = shortLabel(data.planName, 48) || t("the subscription plan");
+    const periodLabel =
+      plainText(data.periodLabel) ||
+      t("Last {days} days", { days: emailCount(locale, windowDays) });
     const metrics: MetricTile[] = [
       {
-        label: `Prepaid usage (${windowDays} days)`,
+        label: t("Prepaid usage ({days} days)", { days: emailCount(locale, windowDays) }),
         value: formatUsd(costUsd),
-        hint: `${formatCount(requests)} ${requests === 1 ? "request" : "requests"} · ${formatCompact(tokensTotal)} tokens`,
+        hint: t("{requests} · {tokens} tokens", {
+          requests: emailCounted(locale, requests, "request", "requests"),
+          tokens: emailCompact(locale, tokensTotal),
+        }),
       },
-      { label: planName, value: `${formatUsd(planPriceUsd)}/month` },
-      { label: "Estimated saving", value: formatUsd(savingsUsd) },
+      {
+        label: planName,
+        value: t("{price}/month", { price: formatUsd(planPriceUsd) }),
+      },
+      { label: t("Estimated saving"), value: formatUsd(savingsUsd) },
     ];
     const details: DetailRow[] = [
-      { label: "Period", value: periodLabel },
-      { label: "Plan", value: planName },
-      { label: "Plan price", value: `${formatUsd(planPriceUsd)} per month` },
+      { label: t("Period"), value: periodLabel },
+      { label: t("Plan"), value: planName },
+      {
+        label: t("Plan price"),
+        value: t("{price} per month", { price: formatUsd(planPriceUsd) }),
+      },
     ];
     const unsubscribeUrl = safeHttpUrl(data.unsubscribeUrl);
+    const days = emailCount(locale, windowDays);
+    const cost = formatUsd(costUsd);
+    const price = formatUsd(planPriceUsd);
+    const savings = formatUsd(savingsUsd);
     return {
-      subject: `Start your week saving ${formatUsd(savingsUsd)} on MultiVibe`,
-      preheader: `Your last ${windowDays} days cost ${formatUsd(costUsd)}; the ${planName} plan is ${formatUsd(planPriceUsd)}/month.`,
-      heading: "Start your week with lower usage costs",
-      intro: `${greeting(context.recipientName)} over the last ${windowDays} days your pay-as-you-go usage used ${formatUsd(costUsd)} of prepaid credit. Switching to the ${planName} plan at ${formatUsd(planPriceUsd)}/month would have cost ${formatUsd(planPriceUsd)} for the same period — about ${formatUsd(savingsUsd)} less. Start the week with your usage costs under control.`,
+      subject: t("Start your week saving {amount} on MultiVibe", { amount: savings }),
+      preheader: t(
+        "Your last {days} days cost {cost}; the {plan} plan is {price}/month.",
+        { days, cost, plan: planName, price },
+      ),
+      heading: t("Start your week with lower usage costs"),
+      intro: t(
+        "{greeting} over the last {days} days your pay-as-you-go usage used {cost} of prepaid credit. Switching to the {plan} plan at {price}/month would have cost {price} for the same period — about {savings} less. Start the week with your usage costs under control.",
+        {
+          greeting: greeting(locale, context.recipientName),
+          days,
+          cost,
+          plan: planName,
+          price,
+          savings,
+        },
+      ),
       details,
       metrics,
-      ctaLabel: "See the plans",
+      ctaLabel: t("See the plans"),
       ctaUrl: safeHttpUrl(data.ctaUrl) ?? `${appBaseUrl(context.appUrl)}/?tab=billing`,
-      footerNote:
+      footerNote: t(
         "Estimate based on your recorded prepaid pay-as-you-go usage and the plan's published monthly price; plan usage limits may apply. Ask your workspace administrator to switch you to a plan.",
+      ),
       ...(unsubscribeUrl
         ? {
             footerLink: {
-              label: "Unsubscribe from subscription offers",
+              label: t("Unsubscribe from subscription offers"),
               url: unsubscribeUrl,
             },
             headers: { "List-Unsubscribe": `<${unsubscribeUrl}>` },
@@ -494,6 +582,9 @@ const TEMPLATES: {
     };
   },
   yearly_recap: (data, context) => {
+    const { locale } = context;
+    const t = (source: string, vars?: Record<string, string | number>) =>
+      emailText(locale, source, vars);
     const year =
       Math.round(Number(data.year)) || new Date().getFullYear();
     const requests = Math.max(
@@ -514,38 +605,46 @@ const TEMPLATES: {
     );
 
     const metrics: MetricTile[] = [
-      { label: "Requests", value: formatCount(requests) },
+      { label: t("Requests"), value: emailCount(locale, requests) },
       {
-        label: "Tokens",
-        value: formatCompact(tokensTotal),
-        hint: `${formatCompact(tokensInput)} in · ${formatCompact(tokensOutput)} out`,
+        label: t("Tokens"),
+        value: emailCompact(locale, tokensTotal),
+        hint: t("{in} in · {out} out", {
+          in: emailCompact(locale, tokensInput),
+          out: emailCompact(locale, tokensOutput),
+        }),
       },
-      { label: "Estimated cost", value: formatUsd(data.costUsd) },
-      { label: "Active days", value: formatCount(activeDays) },
-      { label: "Average response", value: formatLatency(data.avgLatencyMs) },
+      { label: t("Estimated cost"), value: formatUsd(data.costUsd) },
+      { label: t("Active days"), value: emailCount(locale, activeDays) },
+      { label: t("Average response"), value: emailLatency(locale, data.avgLatencyMs) },
     ];
     if (streak > 0) {
       metrics.push({
-        label: "Longest streak",
-        value: `${formatCount(streak)} ${streak === 1 ? "day" : "days"}`,
+        label: t("Longest streak"),
+        value: emailCounted(locale, streak, "day", "days"),
       });
     }
-    const yearRank = rankTile(data.tokensRank, "Rank this year");
+    const yearRank = rankTile(data.tokensRank, "Rank this year", locale);
     if (yearRank) metrics.push(yearRank);
 
     const details: DetailRow[] = [
       {
-        label: "Period",
-        value: plainText(data.periodLabel) || `Jan 1 – Dec 24, ${year}`,
+        label: t("Period"),
+        value:
+          plainText(data.periodLabel) ||
+          t("Jan 1 – Dec 24, {year}", { year: emailYear(locale, year) }),
       },
     ];
     const topModel = typeof data.topModel === "string" ? shortLabel(data.topModel) : "";
     if (topModel) {
       const modelRequests = Math.max(0, Math.round(Number(data.topModelRequests ?? 0)));
       details.push({
-        label: "Top model",
+        label: t("Top model"),
         value: modelRequests
-          ? `${topModel} · ${formatCount(modelRequests)} requests`
+          ? t("{model} · {requests}", {
+              model: topModel,
+              requests: emailCounted(locale, modelRequests, "request", "requests"),
+            })
           : topModel,
       });
     }
@@ -557,9 +656,12 @@ const TEMPLATES: {
         Math.round(Number(data.busiestMonthRequests ?? 0)),
       );
       details.push({
-        label: "Busiest month",
+        label: t("Busiest month"),
         value: monthRequests
-          ? `${busiestMonth} · ${formatCount(monthRequests)} requests`
+          ? t("{day} · {requests}", {
+              day: busiestMonth,
+              requests: emailCounted(locale, monthRequests, "request", "requests"),
+            })
           : busiestMonth,
       });
     }
@@ -573,34 +675,64 @@ const TEMPLATES: {
         Math.round(Number(data.favoriteWeekdayRequests ?? 0)),
       );
       details.push({
-        label: "Favorite day",
+        label: t("Favorite day"),
         value: weekdayRequests
-          ? `${favoriteWeekday} · ${formatCount(weekdayRequests)} requests`
+          ? t("{day} · {requests}", {
+              day: favoriteWeekday,
+              requests: emailCounted(locale, weekdayRequests, "request", "requests"),
+            })
           : favoriteWeekday,
       });
     }
     const modelsUsed = Math.max(0, Math.round(Number(data.modelsUsed ?? 0)));
     if (modelsUsed > 0) {
       details.push({
-        label: "Models explored",
-        value: `${formatCount(modelsUsed)} ${modelsUsed === 1 ? "model" : "models"}`,
+        label: t("Models explored"),
+        value: emailCounted(locale, modelsUsed, "model", "models"),
       });
     }
 
     const unsubscribeUrl = safeHttpUrl(data.unsubscribeUrl);
+    const introVars = {
+      greeting: greeting(locale, context.recipientName),
+      year: emailYear(locale, year),
+      requests: emailCounted(locale, requests, "request", "requests"),
+      tokens: emailCompact(locale, tokensTotal),
+      days: emailCounted(locale, activeDays, "day", "days"),
+      rate: emailPercent(locale, successRate),
+    };
     return {
-      subject: "Your MultiVibe year in review",
-      preheader: `${formatCount(requests)} requests, ${formatCompact(tokensTotal)} tokens and ${activeDays} active days in ${year}.`,
-      heading: `Your ${year} on MultiVibe`,
-      intro: `${greeting(context.recipientName)} here is your ${year} on MultiVibe: ${formatCount(requests)} ${requests === 1 ? "request" : "requests"}, ${formatCompact(tokensTotal)} tokens across ${formatCount(activeDays)} ${activeDays === 1 ? "day" : "days"}, a ${formatPercent(successRate)} success rate${streak > 0 ? `, and a ${formatCount(streak)}-day streak` : ""}.`,
+      subject: t("Your MultiVibe year in review"),
+      preheader: t("{requests} requests, {tokens} tokens and {days} active days in {year}.", {
+        requests: emailCount(locale, requests),
+        tokens: emailCompact(locale, tokensTotal),
+        days: emailCount(locale, activeDays),
+        year: emailYear(locale, year),
+      }),
+      heading: t("Your {year} on MultiVibe", { year: emailYear(locale, year) }),
+      intro:
+        streak > 0
+          ? t(
+              "{greeting} here is your {year} on MultiVibe: {requests}, {tokens} tokens across {days}, a {rate} success rate{suffix}.",
+              {
+                ...introVars,
+                suffix: t(", and a {count}-day streak", {
+                  count: emailCount(locale, streak),
+                }),
+              },
+            )
+          : t(
+              "{greeting} here is your {year} on MultiVibe: {requests}, {tokens} tokens across {days}, a {rate} success rate.",
+              introVars,
+            ),
       details,
       metrics,
-      ctaLabel: "Open Activity",
+      ctaLabel: t("Open Activity"),
       ctaUrl: safeHttpUrl(data.ctaUrl) ?? `${appBaseUrl(context.appUrl)}/?tab=tracing`,
       ...(unsubscribeUrl
         ? {
             footerLink: {
-              label: "Unsubscribe from usage recaps",
+              label: t("Unsubscribe from usage recaps"),
               url: unsubscribeUrl,
             },
             headers: { "List-Unsubscribe": `<${unsubscribeUrl}>` },
@@ -609,63 +741,75 @@ const TEMPLATES: {
     };
   },
   member_invite: (data, context) => {
+    const { locale } = context;
+    const t = (source: string, vars?: Record<string, string | number>) =>
+      emailText(locale, source, vars);
     const inviteUrl =
       safeHttpUrl(data.inviteUrl) ?? `${appBaseUrl(context.appUrl)}/`;
     const details: DetailRow[] = [];
     if (Number.isFinite(data.expiresAt)) {
       details.push({
-        label: "Invitation expires",
-        value: DATE_FORMATTER.format(new Date(data.expiresAt ?? 0)),
+        label: t("Invitation expires"),
+        value: emailDate(locale, data.expiresAt ?? 0),
       });
     }
     const instance = plainText(data.instanceName);
     if (!instance) {
       try {
-        details.push({ label: "Instance", value: new URL(inviteUrl).host });
+        details.push({ label: t("Instance"), value: new URL(inviteUrl).host });
       } catch {
         // The invite URL was validated above; this only guards odd host forms.
       }
     } else {
-      details.push({ label: "Instance", value: instance });
+      details.push({ label: t("Instance"), value: instance });
     }
     return {
-      subject: "You're invited to MultiVibe",
-      preheader: "Set a password to activate your MultiVibe account.",
-      heading: "Your MultiVibe account is ready",
-      intro: `${greeting(context.recipientName)} an administrator invited you to this MultiVibe instance. Set a password to activate your account, then connect a provider or create an API key to get started.`,
+      subject: t("You're invited to MultiVibe"),
+      preheader: t("Set a password to activate your MultiVibe account."),
+      heading: t("Your MultiVibe account is ready"),
+      intro: t(
+        "{greeting} an administrator invited you to this MultiVibe instance. Set a password to activate your account, then connect a provider or create an API key to get started.",
+        { greeting: greeting(locale, context.recipientName) },
+      ),
       details,
-      ctaLabel: "Accept invitation",
+      ctaLabel: t("Accept invitation"),
       ctaUrl: inviteUrl,
     };
   },
   password_reset: (data, context) => {
+    const { locale } = context;
+    const t = (source: string, vars?: Record<string, string | number>) =>
+      emailText(locale, source, vars);
     const resetUrl = safeHttpUrl(data.resetUrl) ?? `${appBaseUrl(context.appUrl)}/`;
     const details: DetailRow[] = [];
     if (Number.isFinite(data.expiresAt)) {
       details.push({
-        label: "Reset link expires",
-        value: DATE_FORMATTER.format(new Date(data.expiresAt ?? 0)),
+        label: t("Reset link expires"),
+        value: emailDate(locale, data.expiresAt ?? 0),
       });
     }
     const instance = plainText(data.instanceName);
     if (!instance) {
       try {
-        details.push({ label: "Instance", value: new URL(resetUrl).host });
+        details.push({ label: t("Instance"), value: new URL(resetUrl).host });
       } catch {
         // The reset URL was validated above; this only guards odd host forms.
       }
     } else {
-      details.push({ label: "Instance", value: instance });
+      details.push({ label: t("Instance"), value: instance });
     }
     return {
-      subject: "Reset your MultiVibe password",
-      preheader: "Choose a new password for your MultiVibe account.",
-      heading: "Reset your password",
-      intro: `${greeting(context.recipientName)} a password reset was requested for your MultiVibe account. Choose a new password with the button below. If you did not ask for this, you can ignore this email: your password has not changed.`,
+      subject: t("Reset your MultiVibe password"),
+      preheader: t("Choose a new password for your MultiVibe account."),
+      heading: t("Reset your password"),
+      intro: t(
+        "{greeting} a password reset was requested for your MultiVibe account. Choose a new password with the button below. If you did not ask for this, you can ignore this email: your password has not changed.",
+        { greeting: greeting(locale, context.recipientName) },
+      ),
       details,
-      ctaLabel: "Choose a new password",
+      ctaLabel: t("Choose a new password"),
       ctaUrl: resetUrl,
-      footerNote: "This link is single-use and expires after one hour.",
+      footerNote: t("This link is single-use and expires after one hour."),
     };
   },
 };
@@ -736,7 +880,7 @@ function renderMetrics(metrics: MetricTile[]): string {
   return `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:22px 0 0;">${rows.join("")}</table>`;
 }
 
-function renderHtml(output: TemplateOutput): string {
+function renderHtml(output: TemplateOutput, locale: EmailLocale): string {
   const metricsBlock = renderMetrics(output.metrics ?? []);
   const details = output.details
     .map(
@@ -757,7 +901,7 @@ function renderHtml(output: TemplateOutput): string {
     : "";
 
   return `<!doctype html>
-<html lang="en">
+<html lang="${locale}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -793,7 +937,7 @@ ${detailsBlock}
 <td style="padding:24px 32px 28px;border-top:1px solid #2c3930;">
 ${footerNote}
 ${footerLink}
-<p style="margin:0 0 8px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;font-size:12px;line-height:18px;color:#91a59f;">You are receiving this email because you have a MultiVibe account.</p>
+<p style="margin:0 0 8px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;font-size:12px;line-height:18px;color:#91a59f;">${escapeHtml(emailText(locale, "You are receiving this email because you have a MultiVibe account."))}</p>
 <p style="margin:0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;font-size:12px;line-height:18px;color:#91a59f;">MultiVibe</p>
 </td>
 </tr>
@@ -805,7 +949,7 @@ ${footerLink}
 </html>`;
 }
 
-function renderText(output: TemplateOutput): string {
+function renderText(output: TemplateOutput, locale: EmailLocale): string {
   const lines = ["MultiVibe", "", output.heading, "", output.intro];
   if (output.metrics?.length) {
     lines.push("");
@@ -830,7 +974,7 @@ function renderText(output: TemplateOutput): string {
   }
   lines.push(
     "",
-    "You are receiving this email because you have a MultiVibe account.",
+    emailText(locale, "You are receiving this email because you have a MultiVibe account."),
     "MultiVibe",
   );
   return lines.join("\n");
@@ -840,6 +984,12 @@ export type RenderNotificationOptions = {
   recipientName?: string;
   /** Dashboard base URL used for the CTA; defaults to MULTIVIBE_CLOUD_API_BASE_URL. */
   appUrl?: string;
+  /**
+   * Instance language. The administrator sets it once for the whole instance,
+   * so a French instance sends French email to every member; absent means
+   * English.
+   */
+  locale?: EmailLocale;
 };
 
 /** Render both alternatives for an event. Pure, synchronous and testable. */
@@ -847,14 +997,16 @@ export function renderNotification(
   event: NotificationEvent,
   options: RenderNotificationOptions = {},
 ): RenderedEmail {
+  const locale = options.locale ?? "en";
   const output = buildTemplate(event, {
     recipientName: options.recipientName,
     appUrl: options.appUrl ?? MULTIVIBE_CLOUD_API_BASE_URL,
+    locale,
   });
   return {
     subject: output.subject,
-    html: renderHtml(output),
-    text: renderText(output),
+    html: renderHtml(output, locale),
+    text: renderText(output, locale),
     ...(output.headers ? { headers: output.headers } : {}),
   };
 }
