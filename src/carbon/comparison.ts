@@ -4,6 +4,7 @@ import { normalizeCarbonCountry } from "./countries.js";
 export const MAX_COMPARISON_PROFILES = 20;
 export const MAX_COMPARISON_MODELS = 200;
 const MAX_WH_PER_THOUSAND_TOKENS = 1_000;
+const MAX_GRAMS_PER_THOUSAND_TOKENS = 10_000;
 
 export type ParseComparisonsResult =
   | { ok: true; value: CarbonComparisonSettings | undefined }
@@ -39,6 +40,9 @@ export function parseCarbonComparisons(value: unknown): ParseComparisonsResult {
   }
   const profiles: CarbonComparisonProfile[] = [];
   const seen = new Set<string>();
+  // Mixing the two carbon accountings inside one comparison would compare a
+  // grid draw with a contractual one: refuse it outright.
+  let publishedBasis: "location" | "market" | null = null;
   for (const raw of rawProfiles) {
     if (!raw || typeof raw !== "object") return { ok: false, error: "each profile must be an object" };
     const entry = raw as Record<string, unknown>;
@@ -48,22 +52,56 @@ export function parseCarbonComparisons(value: unknown): ParseComparisonsResult {
     const label = String(entry.label ?? "").replace(/\s+/g, " ").trim();
     if (!label) return { ok: false, error: `profile ${id} needs a label` };
     if (label.length > 80) return { ok: false, error: `profile ${id} label is too long` };
+    // Two shapes: a self-hosted reference priced on a grid we snapshot, or a
+    // published provider estimate that carries its own grams per 1k tokens.
+    const rawGrams = entry.gramsPerThousandTokens;
+    const published = rawGrams !== undefined && rawGrams !== null && rawGrams !== "";
+    const grams = Number(rawGrams);
+    if (published && (!Number.isFinite(grams) || grams <= 0 || grams > MAX_GRAMS_PER_THOUSAND_TOKENS)) {
+      return {
+        ok: false,
+        error: `profile ${id} needs gCO2e per 1k tokens between 0 and ${MAX_GRAMS_PER_THOUSAND_TOKENS}`,
+      };
+    }
     const country = normalizeCarbonCountry(entry.country);
-    if (!country) return { ok: false, error: `profile ${id} needs a supported country` };
-    const whPerThousandTokens = Number(entry.whPerThousandTokens);
-    if (
-      !Number.isFinite(whPerThousandTokens) ||
-      whPerThousandTokens <= 0 ||
-      whPerThousandTokens > MAX_WH_PER_THOUSAND_TOKENS
-    ) {
+    if (!published && !country) return { ok: false, error: `profile ${id} needs a supported country` };
+    // Wh is mandatory for a grid profile, optional (informative) for a published one.
+    const rawWh = entry.whPerThousandTokens;
+    const hasWh = rawWh !== undefined && rawWh !== null && rawWh !== "";
+    const wh = Number(rawWh);
+    if (hasWh && (!Number.isFinite(wh) || wh < 0 || wh > MAX_WH_PER_THOUSAND_TOKENS)) {
       return { ok: false, error: `profile ${id} needs Wh per 1k tokens between 0 and ${MAX_WH_PER_THOUSAND_TOKENS}` };
+    }
+    if (!published && (!hasWh || wh <= 0)) {
+      return { ok: false, error: `profile ${id} needs Wh per 1k tokens between 0 and ${MAX_WH_PER_THOUSAND_TOKENS}` };
+    }
+    const gramsBasis =
+      typeof entry.gramsBasis === "string" && entry.gramsBasis.trim().toLowerCase() === "market" ? "market" : "location";
+    if (published) {
+      const previousBasis: "location" | "market" | null = publishedBasis;
+      if (previousBasis && previousBasis !== gramsBasis) {
+        return {
+          ok: false,
+          error: "location-based and market-based estimates cannot be compared in the same instance",
+        };
+      }
+      publishedBasis = gramsBasis;
     }
     seen.add(id);
     profiles.push({
       id,
       label,
-      country,
-      whPerThousandTokens: Math.round(whPerThousandTokens * 10_000) / 10_000,
+      ...(country ? { country } : {}),
+      ...(hasWh && wh > 0 ? { whPerThousandTokens: Math.round(wh * 10_000) / 10_000 } : {}),
+      ...(published
+        ? { gramsPerThousandTokens: Math.round(grams * 10_000) / 10_000, gramsBasis }
+        : {}),
+      ...(typeof entry.benchmarkId === "string" && slug(entry.benchmarkId)
+        ? { benchmarkId: slug(entry.benchmarkId) }
+        : {}),
+      ...(typeof entry.confidence === "string" && entry.confidence.trim()
+        ? { confidence: entry.confidence.trim().slice(0, 20) }
+        : {}),
     });
   }
 

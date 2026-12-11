@@ -1,5 +1,6 @@
 import express from "express";
 import { CARBON_COUNTRIES } from "../../carbon/countries.js";
+import { CARBON_BENCHMARKS_SOURCE, CARBON_PROVIDER_BENCHMARKS } from "../../carbon/provider-benchmarks.js";
 import { parseCarbonComparisons } from "../../carbon/comparison.js";
 import { CARBON_METHODOLOGY } from "../../carbon/emission-factors.js";
 import type { CarbonService } from "../../carbon/service.js";
@@ -168,6 +169,10 @@ export function carbonRoutes(options: CarbonRoutesOptions) {
       comparisons: settings.carbonComparisons ?? { profiles: [], models: {} },
       availableModels,
       countries: CARBON_COUNTRIES,
+      // Known providers with their published estimates, so the dashboard can
+      // offer a prefilled reference instead of an empty form.
+      benchmarks: CARBON_PROVIDER_BENCHMARKS,
+      benchmarksSource: CARBON_BENCHMARKS_SOURCE,
     });
   });
 

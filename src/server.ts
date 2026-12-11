@@ -1721,6 +1721,9 @@ if (MULTIVIBE_WEEKLY_DIGEST || MULTIVIBE_YEARLY_RECAP || MULTIVIBE_SUBSCRIPTION_
     const intensityByCountry = new Map<string, number>();
     for (const entry of week.accounts) intensityByCountry.set(entry.country, entry.gramsPerKwh);
     for (const profile of settings.carbonComparisons?.profiles ?? []) {
+      // A published provider estimate already carries its grams.
+      if (profile.gramsPerThousandTokens !== undefined) continue;
+      if (!profile.country) continue;
       if (intensityByCountry.has(profile.country)) continue;
       const average = carbonService.averageIntensity(profile.country, from, to);
       if (average) intensityByCountry.set(profile.country, average.gramsPerKwh);

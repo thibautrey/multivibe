@@ -53,3 +53,48 @@ test("duplicate profile ids are refused", () => {
   });
   assert.equal(parsed.ok, false);
 });
+
+test("a published provider estimate needs no grid of ours", () => {
+  const parsed = parseCarbonComparisons({
+    profiles: [
+      { id: "openai", label: "OpenAI central", gramsPerThousandTokens: 0.46, whPerThousandTokens: 1, benchmarkId: "openai" },
+    ],
+    models: { "gpt-6.1-terra": "openai" },
+  });
+  assert.equal(parsed.ok, true);
+  if (!parsed.ok) return;
+  const profile = parsed.value?.profiles[0];
+  assert.equal(profile?.country, undefined);
+  assert.equal(profile?.gramsPerThousandTokens, 0.46);
+  assert.equal(profile?.gramsBasis, "location", "location-based is the default");
+  assert.equal(profile?.benchmarkId, "openai");
+});
+
+test("location-based and market-based estimates cannot be mixed", () => {
+  const parsed = parseCarbonComparisons({
+    profiles: [
+      { id: "openai", label: "OpenAI", gramsPerThousandTokens: 0.46, gramsBasis: "location" },
+      { id: "google", label: "Google", gramsPerThousandTokens: 0.09, gramsBasis: "market" },
+    ],
+    models: {},
+  });
+  assert.equal(parsed.ok, false);
+  if (!parsed.ok) assert.match(parsed.error, /location-based and market-based/);
+});
+
+test("a published profile still validates its grams", () => {
+  const parsed = parseCarbonComparisons({
+    profiles: [{ id: "openai", label: "OpenAI", gramsPerThousandTokens: 0 }],
+    models: {},
+  });
+  assert.equal(parsed.ok, false);
+});
+
+test("a grid profile without Wh is still refused", () => {
+  const parsed = parseCarbonComparisons({
+    profiles: [{ id: "rig", label: "Rig", country: "fr" }],
+    models: {},
+  });
+  assert.equal(parsed.ok, false);
+  if (!parsed.ok) assert.match(parsed.error, /Wh per 1k tokens/);
+});

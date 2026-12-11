@@ -352,9 +352,20 @@ export type SystemOneSettings = {
 export type CarbonComparisonProfile = {
   id: string;
   label: string;
-  /** European grid code, resolved to the saved daily intensity. */
-  country: string;
-  whPerThousandTokens: number;
+  /**
+   * European grid code, resolved to the saved daily intensity. Required for a
+   * self-hosted reference; a published provider estimate carries its own grams
+   * instead and needs no grid of ours.
+   */
+  country?: string;
+  whPerThousandTokens?: number;
+  /** Published estimate: gCO2e per 1,000 output tokens. */
+  gramsPerThousandTokens?: number;
+  /** Whether those grams are location-based or market-based. Never mixed. */
+  gramsBasis?: "location" | "market";
+  /** Known provider this profile came from, for model suggestions. */
+  benchmarkId?: string;
+  confidence?: string;
 };
 
 export type CarbonComparisonSettings = {
