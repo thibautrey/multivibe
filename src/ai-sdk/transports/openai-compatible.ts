@@ -107,7 +107,38 @@ function toChatMessages(prompt: SdkPrompt): any[] {
   return messages;
 }
 
-function requestBody(config: OpenAICompatibleConfig, options: SdkCallOptions, stream: boolean): Record<string, unknown> {
+/**
+ * OpenAI replaced `max_tokens` with `max_completion_tokens`; its reasoning
+ * families (gpt-5/gpt-6/o-series) reject the legacy name with
+ * `unsupported_parameter`. Providers that only certify `max_tokens` keep it.
+ */
+export function outputTokenParameter(
+  provider: string,
+  modelId: string,
+): "max_tokens" | "max_completion_tokens" {
+  // Azure serves the same OpenAI models behind the same parameter rules.
+  if (provider === "openai" || provider === "azure-foundry") return "max_completion_tokens";
+  // A gateway may route a bare OpenAI id; the parameter stays OpenAI's.
+  const bare = modelId.slice(modelId.lastIndexOf("/") + 1);
+  return /^(?:o[1-9]|gpt-[5-9])/i.test(bare) ? "max_completion_tokens" : "max_tokens";
+}
+
+/**
+ * A compatible gateway can reject the legacy name only at inference time,
+ * naming the accepted one in its error. Matching the envelope is cheap; the
+ * caller then retries once instead of failing the turn.
+ */
+export function rejectsMaxTokens(status: number, responseBody: string | undefined): boolean {
+  if (status !== 400 || !responseBody) return false;
+  return /max_tokens/i.test(responseBody) && /max_completion_tokens/i.test(responseBody);
+}
+
+function requestBody(
+  config: OpenAICompatibleConfig,
+  options: SdkCallOptions,
+  stream: boolean,
+  tokenParameter: "max_tokens" | "max_completion_tokens",
+): Record<string, unknown> {
   const body: Record<string, unknown> = {
     model: config.modelId,
     messages: toChatMessages(options.prompt),
@@ -116,7 +147,7 @@ function requestBody(config: OpenAICompatibleConfig, options: SdkCallOptions, st
     body.stream = true;
     if (config.includeUsage !== false) body.stream_options = { include_usage: true };
   }
-  if (options.maxOutputTokens !== undefined) body.max_tokens = options.maxOutputTokens;
+  if (options.maxOutputTokens !== undefined) body[tokenParameter] = options.maxOutputTokens;
   if (options.temperature !== undefined) body.temperature = options.temperature;
   if (options.topP !== undefined) body.top_p = options.topP;
   if (options.frequencyPenalty !== undefined) body.frequency_penalty = options.frequencyPenalty;
@@ -161,14 +192,31 @@ export function createOpenAICompatibleModel(config: OpenAICompatibleConfig): Sdk
     ...config.headers,
   };
 
-  const doGenerate = async (options: SdkCallOptions): Promise<SdkGenerateResult> => {
-    const response = await fetchImpl(url, {
+  /**
+   * Send one attempt with the parameter the provider certifies, and rename the
+   * bound once if the upstream rejects it: an OpenAI model behind a gateway
+   * fails only at inference time, and the error names the accepted parameter.
+   */
+  const send = async (options: SdkCallOptions, stream: boolean): Promise<Response> => {
+    const tokenParameter = outputTokenParameter(config.provider, config.modelId);
+    const post = (parameter: "max_tokens" | "max_completion_tokens") => fetchImpl(url, {
       method: "POST",
       redirect: "error",
       signal: options.abortSignal,
       headers,
-      body: JSON.stringify(requestBody(config, options, false)),
+      body: JSON.stringify(requestBody(config, options, stream, parameter)),
     });
+    const response = await post(tokenParameter);
+    if (response.ok || tokenParameter === "max_completion_tokens" || options.maxOutputTokens === undefined) return response;
+    const envelope = await response.text().catch(() => undefined);
+    if (!rejectsMaxTokens(response.status, envelope)) {
+      return new Response(envelope, { status: response.status, statusText: response.statusText, headers: response.headers });
+    }
+    return post("max_completion_tokens");
+  };
+
+  const doGenerate = async (options: SdkCallOptions): Promise<SdkGenerateResult> => {
+    const response = await send(options, false);
     if (!response.ok) await throwResponseError(response);
     const payload: any = await response.json();
     const choice = payload?.choices?.[0] ?? {};
@@ -201,13 +249,7 @@ export function createOpenAICompatibleModel(config: OpenAICompatibleConfig): Sdk
   };
 
   const doStream = async (options: SdkCallOptions): Promise<{ stream: ReadableStream<SdkStreamPart> }> => {
-    const response = await fetchImpl(url, {
-      method: "POST",
-      redirect: "error",
-      signal: options.abortSignal,
-      headers,
-      body: JSON.stringify(requestBody(config, options, true)),
-    });
+    const response = await send(options, true);
     if (!response.ok) await throwResponseError(response);
     if (!response.body) throw new SdkProviderError("Provider returned an empty stream", { statusCode: response.status });
 
