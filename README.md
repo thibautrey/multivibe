@@ -295,7 +295,10 @@ price, members still billed from their prepaid pay-as-you-go balance also
 receive at most one promotional offer
 per month, on the first Monday at 09:00 in the server timezone. It compares their
 own four-week usage cost with the cheapest plan that covers it and only sends
-when the email states a real saving; it is opt-out, separate from recaps and
+when the email states a real saving; when an off-peak calendar and off-peak
+rates are configured it also offers a cheaper plan unlocked by moving part of
+the member's peak work into those hours, next to the plan that covers everything
+run on-peak. It is opt-out, separate from recaps and
 product tips; members can opt out from any message, and the sender itself is
 opt-in for operators with `MULTIVIBE_SUBSCRIPTION_NUDGE=true`.
 
