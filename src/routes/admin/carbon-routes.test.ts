@@ -29,6 +29,7 @@ async function withServer(
   run: (base: string, service: CarbonService, dir: string) => Promise<void>,
   fetchImpl?: typeof fetch,
   accounts: Account[] = [runtime, cloud],
+  traceManagerOverride?: any,
 ) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "multivibe-carbon-routes-"));
   const service = new CarbonService({
@@ -58,7 +59,7 @@ async function withServer(
     carbonRoutes({
       service,
       store: { listAccounts: async () => accounts } as any,
-      traceManager: {
+      traceManager: traceManagerOverride ?? {
         readStatsHistoryRange: async (sinceMs: number, untilMs: number) =>
           sinceMs <= NOW && untilMs >= NOW
             ? [
@@ -164,4 +165,28 @@ test("a runtime measured in Wh per 1k tokens is priced from the tokens it served
     assert.equal(body.runtimes[0].whPerThousandTokens, 1.03);
     assert.equal(body.runtimes[0].energyKwhPerDay, null);
   }, undefined, [measured]);
+});
+
+test("a second dashboard load does not scan the journal again", async () => {
+  let scans = 0;
+  const counting = {
+    readStatsHistoryRange: async (sinceMs: number, untilMs: number) => {
+      scans += 1;
+      return sinceMs <= NOW && untilMs >= NOW
+        ? [
+            { at: NOW - 1000, accountId: "gpu-1", traceKind: "upstream-attempt", tokensInput: 900_000, tokensOutput: 100_000, status: 200, isError: false },
+          ]
+        : [];
+    },
+  } as any;
+  await withServer(async (base) => {
+    await fetch(`${base}/carbon/summary?days=1`);
+    assert.equal(scans, 1);
+    await fetch(`${base}/carbon/summary?days=1`);
+    assert.equal(scans, 1, "the memo answers without touching the traces");
+
+    // A different window is a different report and does scan.
+    await fetch(`${base}/carbon/summary?days=2`);
+    assert.equal(scans, 3, "yesterday and today for the 2-day window");
+  }, undefined, [runtime, cloud], counting);
 });
