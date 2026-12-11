@@ -173,3 +173,122 @@ test("compatible chat never sends the unsupported minimal effort to GPT models",
   }
   assert.deepEqual(sent, ["low", "minimal"]);
 });
+
+test("compatible chat sends completion bounds under the parameter the model certifies", async () => {
+  const cases = [
+    { provider: "openai", modelId: "gpt-6.2-astra", expected: "max_completion_tokens" },
+    { provider: "azure-foundry", modelId: "gpt-4.1", expected: "max_completion_tokens" },
+    { provider: "openrouter", modelId: "openai/gpt-6.2-astra", expected: "max_completion_tokens" },
+    { provider: "deepseek", modelId: "deepseek-chat", expected: "max_tokens" },
+    { provider: "groq", modelId: "llama-3.3-70b", expected: "max_tokens" },
+  ] as const;
+  for (const { provider, modelId, expected } of cases) {
+    let body: any;
+    const model = createOpenAICompatibleModel({
+      provider, modelId, baseURL: "https://fixture.invalid/v1", apiKey: "fixture",
+      fetch: async (_input, init) => {
+        body = JSON.parse(String(init?.body));
+        return Response.json({ choices: [{ message: { content: "ok" }, finish_reason: "stop" }] });
+      },
+    });
+    await model.doGenerate({ prompt: [{ role: "user", content: [{ type: "text", text: "Hi" }] }], maxOutputTokens: 32 });
+    assert.equal(body[expected], 32, `${provider}/${modelId} sends ${expected}`);
+    assert.equal(body[expected === "max_tokens" ? "max_completion_tokens" : "max_tokens"], undefined);
+  }
+});
+
+test("compatible chat retries once with max_completion_tokens when the upstream rejects max_tokens", async () => {
+  const bodies: any[] = [];
+  const model = createOpenAICompatibleModel({
+    provider: "fixture", modelId: "routed-openai-model", baseURL: "https://fixture.invalid/v1", apiKey: "fixture",
+    fetch: async (_input, init) => {
+      const body = JSON.parse(String(init?.body));
+      bodies.push(body);
+      if (body.max_tokens !== undefined) {
+        return Response.json({ error: {
+          message: "Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.",
+          type: "invalid_request_error", param: "max_tokens", code: "unsupported_parameter",
+        } }, { status: 400 });
+      }
+      return Response.json({ choices: [{ message: { content: "ok" }, finish_reason: "stop" }] });
+    },
+  });
+  const result = await model.doGenerate({ prompt: [{ role: "user", content: [{ type: "text", text: "Hi" }] }], maxOutputTokens: 16 });
+  assert.equal(bodies.length, 2);
+  assert.equal(bodies[0].max_tokens, 16);
+  assert.equal(bodies[1].max_tokens, undefined);
+  assert.equal(bodies[1].max_completion_tokens, 16);
+  assert.equal((result.content[0] as any).text, "ok");
+});
+
+test("compatible chat does not retry an unrelated provider rejection", async () => {
+  const bodies: any[] = [];
+  const model = createOpenAICompatibleModel({
+    provider: "fixture", modelId: "routed-openai-model", baseURL: "https://fixture.invalid/v1", apiKey: "fixture",
+    fetch: async (_input, init) => {
+      bodies.push(JSON.parse(String(init?.body)));
+      return Response.json({ error: { message: "Invalid request: unknown field 'n'" } }, { status: 400 });
+    },
+  });
+  await assert.rejects(
+    () => model.doGenerate({ prompt: [{ role: "user", content: [{ type: "text", text: "Hi" }] }], maxOutputTokens: 16 }),
+    /unknown field 'n'/,
+  );
+  assert.equal(bodies.length, 1);
+});
+
+test("compatible chat drops reasoning effort when function tools go to an OpenAI reasoning model", async () => {
+  const tool = { type: "function" as const, name: "lookup", inputSchema: { type: "object" } };
+  const cases = [
+    { provider: "openai", modelId: "gpt-6.2-astra", tools: [tool], reasoning: "high", expected: undefined },
+    { provider: "openrouter", modelId: "openai/o3-mini", tools: [tool], reasoning: "high", expected: undefined },
+    { provider: "openai", modelId: "gpt-6.2-astra", tools: undefined, reasoning: "high", expected: "high" },
+    { provider: "openai", modelId: "gpt-4o", tools: [tool], reasoning: "high", expected: "high" },
+    { provider: "deepseek", modelId: "deepseek-chat", tools: [tool], reasoning: "high", expected: "high" },
+  ] as const;
+  for (const { provider, modelId, tools, reasoning, expected } of cases) {
+    let body: any;
+    const model = createOpenAICompatibleModel({
+      provider, modelId, baseURL: "https://fixture.invalid/v1", apiKey: "fixture",
+      fetch: async (_input, init) => {
+        body = JSON.parse(String(init?.body));
+        return Response.json({ choices: [{ message: { content: "ok" }, finish_reason: "stop" }] });
+      },
+    });
+    await model.doGenerate({
+      prompt: [{ role: "user", content: [{ type: "text", text: "Hi" }] }],
+      ...(tools ? { tools: [...tools] } : {}),
+      reasoning,
+    });
+    assert.equal(body.reasoning_effort, expected, `${provider}/${modelId} reasoning_effort`);
+    assert.equal(body.tools?.length ?? 0, tools?.length ?? 0);
+  }
+});
+
+test("compatible chat retries with reasoning_effort none when the upstream refuses tools plus effort", async () => {
+  const bodies: any[] = [];
+  const model = createOpenAICompatibleModel({
+    provider: "fixture", modelId: "routed-reasoning-model", baseURL: "https://fixture.invalid/v1", apiKey: "fixture",
+    fetch: async (_input, init) => {
+      const body = JSON.parse(String(init?.body));
+      bodies.push(body);
+      if (body.tools && body.reasoning_effort !== "none") {
+        return Response.json({ error: {
+          message: "Function tools with reasoning_effort are not supported for routed-reasoning-model in /v1/chat/completions. To use function tools, use /v1/responses or set reasoning_effort to 'none'.",
+          type: "invalid_request_error", param: "reasoning_effort", code: "upstream_error",
+        } }, { status: 400 });
+      }
+      return Response.json({ choices: [{ message: { content: "ok" }, finish_reason: "stop" }] });
+    },
+  });
+  const result = await model.doGenerate({
+    prompt: [{ role: "user", content: [{ type: "text", text: "Hi" }] }],
+    tools: [{ type: "function", name: "lookup", inputSchema: { type: "object" } }],
+    reasoning: "medium",
+  });
+  assert.equal(bodies.length, 2);
+  assert.equal(bodies[0].reasoning_effort, "medium");
+  assert.equal(bodies[1].reasoning_effort, "none");
+  assert.equal(bodies[1].tools.length, 1);
+  assert.equal((result.content[0] as any).text, "ok");
+});

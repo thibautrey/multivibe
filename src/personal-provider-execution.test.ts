@@ -10,7 +10,9 @@ test('isolated personal execution preserves API billing identity and chat respon
     assert.equal(String(url),'https://api.openai.com/v1/chat/completions');
     assert.equal(new Headers(init?.headers).get('authorization'),'Bearer private-fixture-key');
     assert.equal(init?.redirect,'error');
-    assert.equal(JSON.parse(String(init?.body)).max_tokens,8);
+    const payload=JSON.parse(String(init?.body));
+    assert.equal(payload.max_completion_tokens,8);
+    assert.equal(payload.max_tokens,undefined);
     return Response.json({id:'fixture',choices:[{message:{role:'assistant',content:'Hello'},finish_reason:'stop'}],usage:{prompt_tokens:2,completion_tokens:1}});
   },new AbortController().signal);
   const body=await response.json();assert.equal(body.choices[0].message.content,'Hello');
