@@ -1,4 +1,5 @@
 import { NOTIFICATION_CREDENTIALS_PATH } from "../config.js";
+import type { User } from "../types.js";
 import { normalizeEmail, isValidEmail } from "../users.js";
 import { NotificationDeliveryLog } from "./deliveries.js";
 import {
@@ -10,6 +11,11 @@ import {
   type MailLocaleLoader,
 } from "./settings.js";
 import { renderNotification } from "./templates.js";
+import {
+  ensureEmailPreferencesToken,
+  optedOutOfOptionalEmails,
+} from "./email-preferences.js";
+import { isOptionalEmail } from "./optional-emails.js";
 import { createSmtpTransport } from "./transport.js";
 import { sendGmailMessage } from "./google.js";
 import { publishInApp } from "./in-app.js";
@@ -53,6 +59,12 @@ export type NotificationServiceOptions = {
 const CONSOLE_LOGGER: NotificationLogger = {
   warn: (message) => console.warn(message),
 };
+
+/** Base URL without a trailing slash; absent config means no footer link. */
+function baseUrl(value: unknown): string | undefined {
+  const text = String(value ?? "").trim();
+  return text ? text.replace(/\/+$/, "") : undefined;
+}
 
 function singleLine(value: string): string {
   return value.replace(/[\r\n]+/g, " ").trim();
@@ -165,7 +177,50 @@ export class NotificationService {
       });
       return { status: "skipped", type: event.type, reason: "user_not_found" };
     }
-    return this.deliver(config, user.email, event, user.name, user.id);
+    // The master switch comes before the send so an opted-out member gets
+    // nothing optional, whatever the engine that queued it decided. Billing and
+    // security email is not optional and passes through.
+    if (isOptionalEmail(event.type) && optedOutOfOptionalEmails(user)) {
+      await this.recordDelivery({
+        type: event.type,
+        status: "skipped",
+        reason: "opted_out",
+        userId,
+      });
+      return { status: "skipped", type: event.type, reason: "opted_out" };
+    }
+    const unsubscribeAllUrl = isOptionalEmail(event.type)
+      ? await this.unsubscribeAllUrl(config, store, user)
+      : undefined;
+    return this.deliver(
+      config,
+      user.email,
+      event,
+      user.name,
+      user.id,
+      unsubscribeAllUrl,
+    );
+  }
+
+  /**
+   * Footer link that mutes every optional email with one click. The token is
+   * minted on the first optional send and persisted, so a link in an old
+   * message keeps working; a failure only costs the link, never the email.
+   */
+  private async unsubscribeAllUrl(
+    config: MailConfig,
+    store: NotificationUserLookup,
+    user: User,
+  ): Promise<string | undefined> {
+    const base = baseUrl(config.appUrl);
+    const patchUser = store.patchUser;
+    if (!base || !patchUser) return undefined;
+    // Bound to the store: its implementation reads `this.inMemoryUsers`.
+    const token = await ensureEmailPreferencesToken(
+      { patchUser: patchUser.bind(store) },
+      user,
+    );
+    return token ? `${base}/unsubscribe/all?token=${encodeURIComponent(token)}` : undefined;
   }
 
   /**
@@ -215,6 +270,7 @@ export class NotificationService {
     event: NotificationEvent,
     recipientName?: string,
     userId?: string,
+    unsubscribeAllUrl?: string,
   ): Promise<NotificationResult> {
     const to = normalizeEmail(recipient);
     if (!to || !isValidEmail(to)) {
@@ -235,6 +291,7 @@ export class NotificationService {
         // The instance language travels with the mail config: it is resolved
         // per send, so an admin switch applies to the very next email.
         ...(config.locale ? { locale: config.locale } : {}),
+        ...(unsubscribeAllUrl ? { unsubscribeAllUrl } : {}),
       });
       const message: EmailMessage = {
         to,

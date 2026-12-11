@@ -280,7 +280,9 @@ export type NotificationSkipReason =
   | "disabled"
   | "incomplete_config"
   | "user_not_found"
-  | "missing_email";
+  | "missing_email"
+  /** The member muted every optional email; billing and security still send. */
+  | "opted_out";
 
 export type NotificationResult =
   | {
@@ -301,5 +303,13 @@ export type NotificationResult =
       error: string;
     };
 
-/** The subset of the account store the notifier needs. */
-export type NotificationUserLookup = Pick<AccountStore, "findUser">;
+/**
+ * The subset of the account store the notifier needs.
+ *
+ * `patchUser` is optional so the narrow doubles used by password recovery and
+ * the admin notifier still satisfy it; without it the service simply skips
+ * minting the master-unsubscribe token, and an email loses its footer link but
+ * is still delivered. The real store always provides both.
+ */
+export type NotificationUserLookup = Pick<AccountStore, "findUser"> &
+  Partial<Pick<AccountStore, "patchUser">>;

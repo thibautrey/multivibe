@@ -381,6 +381,9 @@ export function isDigestCandidate(user: User): boolean {
     user.role === "member" &&
     user.status === "active" &&
     Boolean(user.email) &&
+    // The master switch mutes every optional list at once; the service refuses
+    // the send too, but a muted member is not worth ranking or writing a token for.
+    !user.emailPreferences?.optedOutAt &&
     !stateFor(user).optedOutAt
   );
 }

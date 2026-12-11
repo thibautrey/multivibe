@@ -45,6 +45,23 @@ const FR_CATALOG: Record<string, string> = {
   "Unsubscribe from product tips": "Se désabonner des conseils produit",
   "Unsubscribe from usage recaps": "Se désabonner des récapitulatifs d'usage",
   "Unsubscribe from subscription offers": "Se désabonner des offres d'abonnement",
+  "Unsubscribe from all MultiVibe emails": "Se désabonner de tous les e-mails MultiVibe",
+  // Master unsubscribe page
+  "You are unsubscribed": "Vous êtes désabonné",
+  "You are subscribed again": "Vous êtes réabonné",
+  "This link is no longer valid": "Ce lien n'est plus valide",
+  "MultiVibe will not send you product tips, usage recaps or subscription offers anymore. Password, invitation and billing emails about your account are still delivered.":
+    "MultiVibe ne vous enverra plus de conseils produit, de récapitulatifs d'usage ni d'offres d'abonnement. Les e-mails de mot de passe, d'invitation et de facturation concernant votre compte continuent d'être envoyés.",
+  "MultiVibe will send you its product tips, usage recaps and subscription offers again.":
+    "MultiVibe vous enverra de nouveau ses conseils produit, récapitulatifs d'usage et offres d'abonnement.",
+  "Clicked by mistake? You can undo this right now.":
+    "Cliqué par erreur ? Vous pouvez annuler tout de suite.",
+  "Undo: subscribe me again": "Annuler : me réabonner",
+  "Unsubscribe again": "Me désabonner à nouveau",
+  "This unsubscribe link is unknown or has expired. Sign in and open":
+    "Ce lien de désabonnement est inconnu ou a expiré. Connectez-vous et ouvrez",
+  "to manage product emails.": "pour gérer les e-mails produit.",
+  "Email preferences": "Préférences e-mail",
   // Counted nouns
   request: "requête",
   requests: "requêtes",

@@ -31,6 +31,11 @@ export type AccountUpdateInput = {
   /** Opt in or out of promotional subscription offers. */
   subscriptionOffers?: unknown;
   /**
+   * Master switch for optional email. Off mutes product tips, usage recaps and
+   * subscription offers at once, leaving the per-list choices untouched.
+   */
+  allEmails?: unknown;
+  /**
    * Low-balance email alert. `enabled` toggles it and `thresholdUsd` moves the
    * USD amount; omitted fields keep their current value.
    */
@@ -151,6 +156,23 @@ export async function updateOwnAccount(
       if (wantsOffers) delete next.optedOutAt;
       else next.optedOutAt = Date.now();
       patch.subscriptionOffers = next;
+    }
+  }
+
+  if (input.allEmails !== undefined) {
+    if (typeof input.allEmails !== "boolean") {
+      return { ok: false, status: 400, error: "invalid_all_emails" };
+    }
+    const wantsEmail = input.allEmails;
+    const optedOut = Boolean(user.emailPreferences?.optedOutAt);
+    // Only the master flag moves: the per-list preferences stay as they are, so
+    // turning optional email back on restores exactly what the member had picked.
+    if (wantsEmail === optedOut) {
+      const current = user.emailPreferences ?? {};
+      const next = { ...current };
+      if (wantsEmail) delete next.optedOutAt;
+      else next.optedOutAt = Date.now();
+      patch.emailPreferences = next;
     }
   }
 
