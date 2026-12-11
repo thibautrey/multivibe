@@ -333,6 +333,11 @@ export type SystemOneSettings = {
 export type StoreSettings = {
   /** Legacy admin-token sign-in policy; absent means `auto`. */
   adminTokenLogin?: AdminTokenLoginMode;
+  /**
+   * Instance language, set by an administrator: every account email is rendered
+   * in it. English, the source language, applies when absent.
+   */
+  locale?: "en" | "fr";
   /** Billed model rates override the upstream estimate for usage and dashboards. */
   modelBilling?: Record<string, ModelBillingRate>;
   /** System One profiles, read by the Rust edge. */

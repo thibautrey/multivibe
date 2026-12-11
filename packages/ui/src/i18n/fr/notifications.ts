@@ -117,4 +117,9 @@ export default {
   "Configuration is incomplete.": "La configuration est incomplète.",
   "No valid address.": "Aucune adresse valide.",
   "Account not found.": "Compte introuvable.",
+  "Email language": "Langue des e-mails",
+  "Every account email is written in the language of this instance: balance alerts, recaps, invitations and password resets. English is the source language; French is a full translation.":
+    "Tous les e-mails de compte sont rédigés dans la langue de cette instance : alertes de solde, récapitulatifs, invitations et réinitialisations de mot de passe. L'anglais est la langue source, le français une traduction complète.",
+  "Applies to the next email sent, including the test email. Members still choose their own dashboard language.":
+    "S'applique au prochain e-mail envoyé, y compris l'e-mail de test. Les membres choisissent toujours la langue de leur propre tableau de bord.",
 };

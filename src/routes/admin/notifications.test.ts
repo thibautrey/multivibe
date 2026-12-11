@@ -22,8 +22,13 @@ async function tempDir(): Promise<string> {
   return fs.mkdtemp(path.join(os.tmpdir(), "mv-notify-"));
 }
 
-function fakeStore() {
+function fakeStore(settings: Record<string, unknown> = {}) {
   return {
+    getSettings: async () => ({ ...settings }),
+    patchSettings: async (patch: Record<string, unknown>) => {
+      Object.assign(settings, patch);
+      return { ...settings };
+    },
     findUser: async (id: string) =>
       id === "usr_admin"
         ? {
@@ -75,9 +80,11 @@ async function withServer(
     calls: { url: string; init?: RequestInit }[];
     deliveryLog: NotificationDeliveryLog;
     center: NotificationCenter;
+    settings: Record<string, unknown>;
   }) => Promise<void>,
   env?: SmtpConfig,
 ): Promise<void> {
+  const settings: Record<string, unknown> = {};
   const dir = await tempDir();
   const credentialsPath = path.join(dir, "notification-credentials.json");
   const deliveryLog = new NotificationDeliveryLog(
@@ -102,8 +109,9 @@ async function withServer(
   app.use(
     "/admin/notifications",
     createAdminNotificationsRouter({
-      store: fakeStore() as never,
+      store: fakeStore(settings) as never,
       credentialsPath,
+      loadLocale: async () => settings.locale as "en" | "fr" | undefined,
       now: () => NOW,
       fetchImpl: googleFetch(calls),
       transport,
@@ -126,6 +134,7 @@ async function withServer(
       calls,
       deliveryLog,
       center,
+      settings,
     });
   } finally {
     await new Promise<void>((resolve, reject) =>
@@ -281,6 +290,63 @@ test("the consent flow stores a 0600 refresh token and marks the mailbox connect
     const exchange = calls.find((call) => call.url === "https://oauth2.googleapis.com/token")!;
     assert.match(String(exchange.init!.body), /code=consent-code/);
     assert.match(String(exchange.init!.body), /redirect_uri=/);
+  });
+});
+
+test("the instance language is shown, saved and applied to the test email", async () => {
+  await withServer(async ({ baseUrl, credentialsPath, sent, settings }) => {
+    const initial = (await (await fetch(`${baseUrl}/admin/notifications`)).json()) as any;
+    assert.deepEqual(initial.notifications.language, {
+      current: "en",
+      available: ["en", "fr"],
+    });
+
+    await writeNotificationCredentials(credentialsPath, {
+      version: 1,
+      provider: "smtp",
+      enabled: true,
+      from: "MultiVibe <alerts@example.com>",
+    });
+
+    const saved = await fetch(`${baseUrl}/admin/notifications`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ language: "fr" }),
+    });
+    assert.equal(saved.status, 200);
+    const body = (await saved.json()) as any;
+    assert.equal(body.notifications.language.current, "fr");
+    // The choice lives in the workspace settings, next to the other admin flags.
+    assert.equal(settings.locale, "fr");
+
+    const invalid = await fetch(`${baseUrl}/admin/notifications`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ language: "de" }),
+    });
+    assert.equal(invalid.status, 400);
+    assert.equal(((await invalid.json()) as any).error, "invalid_language");
+
+    const test = await fetch(`${baseUrl}/admin/notifications/test`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ to: "alice@example.test" }),
+    });
+    assert.equal(test.status, 200);
+    const result = ((await test.json()) as any).result;
+    assert.equal(result.status, "sent", JSON.stringify(result));
+    assert.equal(sent.length, 1);
+    // The store says French, so the very next email is French.
+    assert.match(sent[0].subject, /Vos notifications e-mail MultiVibe fonctionnent/);
+    assert.match(sent[0].text, /Bonjour Admin,/);
+    assert.match(sent[0].html, /<html lang="fr">/);
+  }, {
+    enabled: true,
+    host: "smtp.example.test",
+    port: 587,
+    secure: false,
+    from: "MultiVibe <no-reply@example.test>",
+    appUrl: "https://app.example.test",
   });
 });
 
