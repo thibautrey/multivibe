@@ -4,7 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { createCarbonFetchClient, type CarbonFetchClient } from "./energy-charts.js";
-import { CarbonService, parseCarbonSettings, shiftDateKey, utcDateKey } from "./service.js";
+import { CarbonService, dateKeyRange, parseCarbonSettings, shiftDateKey, utcDateKey } from "./service.js";
+import { CARBON_COUNTRIES } from "./countries.js";
 import type { Account } from "../types.js";
 
 const DAY_MS = 86_400_000;
@@ -19,6 +20,12 @@ function serviceWith(dir: string, client?: CarbonFetchClient, now = () => NOW) {
     autoRefresh: false,
     backfillDays: 2,
   }).initialize();
+}
+
+const TODAY_ISO = () => utcDateKey(NOW);
+
+function toks(generated: number, total = generated) {
+  return { total, generated };
 }
 
 function tempDir() {
@@ -94,7 +101,7 @@ test("the token basis derives the day from the tokens served", async () => {
     const summary = await service.summarize({
       accounts: [measured],
       days: [YESTERDAY],
-      tokens: new Map([["gpu-measured", new Map([[YESTERDAY, 2_000_000]])]]),
+      tokens: new Map([["gpu-measured", new Map([[YESTERDAY, toks(2_000_000)]])]]),
       persist: false,
     });
     const day = summary.days[0].accounts[0];
@@ -104,6 +111,42 @@ test("the token basis derives the day from the tokens served", async () => {
     assert.equal(day.co2Grams, 2.06 * 40);
     // 1M tokens = 1.03 kWh here, so the per-token ratio is intensity × efficiency.
     assert.equal(day.gramsPerMillionTokens, 41.2);
+  } finally {
+    service.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the token basis prices generated tokens, not the prompt", async () => {
+  const dir = tempDir();
+  const service = serviceWith(dir);
+  try {
+    service.store.upsertIntensity({
+      country: "fr",
+      date: YESTERDAY,
+      gramsPerKwh: 40,
+      mixMwh: { nuclear: 1 },
+      generationMwh: 1,
+      unclassifiedMwh: 0,
+      intervalMinutes: 60,
+      source: "energy-charts",
+      methodology: "production-mix-lifecycle-factors-v1",
+      fetchedAt: NOW,
+    });
+    // A member sent 10M prompt tokens and the runtime generated 1M.
+    const measured: Account = { ...runtime, id: "gpu-measured", carbon: { country: "fr", whPerThousandTokens: 1.03 } };
+    const summary = await service.summarize({
+      accounts: [measured],
+      days: [YESTERDAY],
+      tokens: new Map([["gpu-measured", new Map([[YESTERDAY, toks(1_000_000, 11_000_000)]])]]),
+      persist: false,
+    });
+    const day = summary.days[0].accounts[0];
+    assert.equal(day.energyKwh, 1.03, "only the 1M generated tokens draw the GPU");
+    assert.equal(day.co2Grams, 41.2);
+    assert.equal(day.gramsPerMillionTokens, 41.2, "g/M is per generated million");
+    assert.equal(day.tokens, 11_000_000, "the day still reports every token moved");
+    assert.equal(day.generatedTokens, 1_000_000);
   } finally {
     service.close();
     fs.rmSync(dir, { recursive: true, force: true });
@@ -158,7 +201,7 @@ test("a measured efficiency wins over a flat daily estimate", async () => {
     const summary = await service.summarize({
       accounts: [both],
       days: [YESTERDAY],
-      tokens: new Map([["gpu-1", new Map([[YESTERDAY, 1_000_000]])]]),
+      tokens: new Map([["gpu-1", new Map([[YESTERDAY, toks(1_000_000)]])]]),
       persist: false,
     });
     assert.equal(summary.runtimes[0].basis, "tokens");
@@ -240,7 +283,7 @@ test("today's estimate uses the latest saved day and says so", async () => {
       fetchedAt: NOW,
     });
     const today = utcDateKey(NOW);
-    const tokens = new Map([["gpu-1", new Map([[today, 2_000_000]])]]);
+    const tokens = new Map([["gpu-1", new Map([[today, toks(2_000_000)]])]]);
     const summary = await service.summarize({ accounts: [runtime], days: [today], tokens });
     const day = summary.days[0];
     assert.equal(day.accounts[0].intensityDate, YESTERDAY);
@@ -269,7 +312,7 @@ test("a closed day is rolled up once and keeps its saved intensity afterwards", 
       methodology: "production-mix-lifecycle-factors-v1",
       fetchedAt: NOW,
     });
-    const tokens = new Map([["gpu-1", new Map([[YESTERDAY, 1_000_000]])]]);
+    const tokens = new Map([["gpu-1", new Map([[YESTERDAY, toks(1_000_000)]])]]);
     const first = await service.summarize({ accounts: [runtime], days: [YESTERDAY], tokens });
     assert.equal(first.days[0].accounts[0].source, "snapshot");
     const saved = service.store.listRuntimeEmissions({ from: YESTERDAY, to: YESTERDAY });
@@ -327,4 +370,49 @@ test("date helpers walk UTC days", () => {
   assert.equal(shiftDateKey("2026-03-01", -1), "2026-02-28");
   assert.equal(shiftDateKey("2026-12-31", 1), "2027-01-01");
   assert.equal(utcDateKey(NOW + DAY_MS), "2026-12-12");
+});
+
+test("a multi-day backfill asks each country once for the whole window", async () => {
+  const dir = tempDir();
+  const calls: Array<{ kind: string; from: string; to?: string }> = [];
+  const snapshot = (country: string, date: string) => ({
+    ok: true as const,
+    snapshot: {
+      country,
+      date,
+      gramsPerKwh: 40,
+      mixMwh: { nuclear: 1 },
+      generationMwh: 1,
+      unclassifiedMwh: 0,
+      intervalMinutes: 60,
+      source: "energy-charts" as const,
+      methodology: "production-mix-lifecycle-factors-v1",
+      fetchedAt: NOW,
+    },
+  });
+  const client = {
+    intervalMs: 0,
+    async fetchDay(country: string, date: string) {
+      calls.push({ kind: "day", from: date });
+      return snapshot(country, date);
+    },
+    async fetchRange(country: string, from: string, to: string) {
+      calls.push({ kind: "range", from, to });
+      const days = new Map<string, ReturnType<typeof snapshot>>();
+      for (const date of dateKeyRange(from, to)) days.set(date, snapshot(country, date));
+      return days;
+    },
+  } as unknown as CarbonFetchClient;
+  const service = serviceWith(dir, client);
+  try {
+    const days = dateKeyRange(shiftDateKey(TODAY_ISO(), -3), shiftDateKey(TODAY_ISO(), -1));
+    await service.refresh({ dates: days });
+    assert.equal(calls.filter((call) => call.kind === "range").length, CARBON_COUNTRIES.length, "one range request per grid");
+    assert.equal(calls.filter((call) => call.kind === "day").length, 0, "no per-day request");
+    const stored = service.store.listIntensity({ country: "fr" });
+    assert.equal(stored.length, 3, "every day of the window is saved");
+  } finally {
+    service.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

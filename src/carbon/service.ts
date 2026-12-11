@@ -118,7 +118,10 @@ export type CarbonSummaryAccountDay = {
   intensityDate: string | null;
   intensityEstimated: boolean;
   co2Grams: number | null;
+  /** Every token the runtime moved that day (prompt included). */
   tokens: number | null;
+  /** Completion tokens only: the unit of the efficiency and of g/M tokens. */
+  generatedTokens: number | null;
   gramsPerMillionTokens: number | null;
   source: "snapshot" | "rollup";
 };
@@ -127,7 +130,10 @@ export type CarbonAccountFootprint = {
   accountId: string;
   country: string;
   basis: CarbonEnergyBasis;
+  /** Every token the runtime moved in the window (the attribution denominator). */
   tokens: number;
+  /** Completion tokens: what a measured Wh-per-1k figure applies to. */
+  generatedTokens: number;
   energyKwh: number;
   gramsPerKwh: number;
   /** Snapshots averaged into the intensity (1 when it fell back to a single day). */
@@ -300,50 +306,77 @@ export class CarbonService {
       .slice()
       .sort();
     const report: CarbonRefreshReport = { startedAt: this.now(), finishedAt: 0, dates: [], stored: 0, failed: 0 };
-    let consecutiveFailures = 0;
+    const perDate = new Map<string, CarbonRefreshResult>();
+    const pending = new Map<string, string[]>();
     for (const date of requested) {
       if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) continue;
       const result: CarbonRefreshResult = { date, stored: [], skipped: [], noData: [], failed: [] };
+      perDate.set(date, result);
       for (const { code } of CARBON_COUNTRIES) {
         if (!input.force && this.store.getIntensity(code, date)) {
           result.skipped.push(code);
           continue;
         }
-        const response: CarbonSnapshotResult = await this.client.fetchDay(code, date);
-        if (response.ok) {
-          this.store.upsertIntensity({
-            country: response.snapshot.country,
-            date: response.snapshot.date,
-            gramsPerKwh: response.snapshot.gramsPerKwh ?? 0,
-            mixMwh: response.snapshot.mixMwh,
-            generationMwh: response.snapshot.generationMwh,
-            unclassifiedMwh: response.snapshot.unclassifiedMwh,
-            intervalMinutes: response.snapshot.intervalMinutes,
-            timezone: response.snapshot.timezone,
-            resolution: response.snapshot.resolution,
-            source: response.snapshot.source,
-            methodology: response.snapshot.methodology,
-            fetchedAt: response.snapshot.fetchedAt,
-          });
-          result.stored.push(code);
-          consecutiveFailures = 0;
-          continue;
-        }
-        if (response.status === 404) {
-          result.noData.push(code);
-          continue;
-        }
-        result.failed.push({ country: code, reason: response.reason });
-        consecutiveFailures += 1;
-        if (consecutiveFailures >= 5) {
-          this.log(`stopping snapshot run after ${consecutiveFailures} consecutive failures (${response.reason})`);
-          break;
+        const dates = pending.get(code) ?? [];
+        dates.push(date);
+        pending.set(code, dates);
+      }
+    }
+
+    let consecutiveFailures = 0;
+    const save = (date: string, code: string, response: CarbonSnapshotResult) => {
+      const result = perDate.get(date);
+      if (!result) return;
+      if (response.ok) {
+        this.store.upsertIntensity({
+          country: response.snapshot.country,
+          date: response.snapshot.date,
+          gramsPerKwh: response.snapshot.gramsPerKwh ?? 0,
+          mixMwh: response.snapshot.mixMwh,
+          generationMwh: response.snapshot.generationMwh,
+          unclassifiedMwh: response.snapshot.unclassifiedMwh,
+          intervalMinutes: response.snapshot.intervalMinutes,
+          timezone: response.snapshot.timezone,
+          resolution: response.snapshot.resolution,
+          source: response.snapshot.source,
+          methodology: response.snapshot.methodology,
+          fetchedAt: response.snapshot.fetchedAt,
+        });
+        result.stored.push(code);
+        consecutiveFailures = 0;
+        return;
+      }
+      if (response.status === 404) {
+        result.noData.push(code);
+        return;
+      }
+      result.failed.push({ country: code, reason: response.reason });
+      consecutiveFailures += 1;
+    };
+
+    // One request per country covers the whole window, so a month of backfill
+    // costs 37 requests instead of 37 × days.
+    for (const [code, dates] of pending) {
+      if (dates.length === 1) {
+        save(dates[0], code, await this.client.fetchDay(code, dates[0]));
+      } else {
+        const range = await this.client.fetchRange(code, dates[0], dates[dates.length - 1]);
+        for (const date of dates) {
+          save(date, code, range.get(date) ?? { ok: false, reason: "no data for this day" });
         }
       }
+      if (consecutiveFailures >= 5) {
+        this.log(`stopping snapshot run after ${consecutiveFailures} consecutive failures`);
+        break;
+      }
+    }
+
+    for (const date of requested) {
+      const result = perDate.get(date);
+      if (!result) continue;
       report.dates.push(result);
       report.stored += result.stored.length;
       report.failed += result.failed.length;
-      if (consecutiveFailures >= 5) break;
     }
     report.finishedAt = this.now();
     this.lastRefresh = {
@@ -379,7 +412,7 @@ export class CarbonService {
     accounts: Account[];
     days: string[];
     /** Tokens served per account per day, keyed `accountId` then `date`. */
-    tokens: Map<string, Map<string, number>>;
+    tokens: Map<string, Map<string, { total: number; generated: number }>>;
     persist?: boolean;
   }): Promise<CarbonSummary> {
     const dates = input.days.slice().sort();
@@ -431,18 +464,19 @@ export class CarbonService {
     let allTokens = 0;
     for (const [accountId, byDay] of input.tokens) {
       void accountId;
-      for (const total of byDay.values()) allTokens += Math.max(0, total);
+      for (const day of byDay.values()) allTokens += Math.max(0, day.total);
     }
     for (const date of dates) {
       const accountDays: CarbonSummaryAccountDay[] = [];
       for (const runtime of runtimes) {
-        const tokens = input.tokens.get(runtime.accountId)?.get(date);
-        const tokenTotal = typeof tokens === "number" ? tokens : null;
-        // Energy of the day: configured, or the tokens served × the efficiency.
+        const counted = input.tokens.get(runtime.accountId)?.get(date);
+        const tokenTotal = counted ? counted.total : null;
+        const tokenGenerated = counted ? counted.generated : null;
+        // Energy of the day: configured, or the generated tokens × the efficiency.
         const energyKwh = runtime.basis === "tokens"
-          ? tokenTotal === null
+          ? tokenGenerated === null
             ? null
-            : (tokenTotal / 1000) * (runtime.whPerThousandTokens ?? 0) / 1000
+            : (tokenGenerated / 1000) * (runtime.whPerThousandTokens ?? 0) / 1000
           : runtime.energyKwhPerDay;
         const saved = rollupByKey.get(`${runtime.accountId}\u0000${date}`);
         if (saved) {
@@ -458,7 +492,11 @@ export class CarbonService {
             intensityEstimated: false,
             co2Grams: saved.co2Grams,
             tokens: tokenTotal ?? saved.tokensTotal,
-            gramsPerMillionTokens: saved.gramsPerMillionTokens,
+            generatedTokens: tokenGenerated ?? saved.tokensGenerated,
+            gramsPerMillionTokens:
+              tokenGenerated && tokenGenerated > 0
+                ? (saved.co2Grams / tokenGenerated) * 1_000_000
+                : saved.gramsPerMillionTokens,
             source: "rollup",
           });
           continue;
@@ -478,14 +516,15 @@ export class CarbonService {
             intensityEstimated: false,
             co2Grams: null,
             tokens: tokenTotal,
+            generatedTokens: tokenGenerated,
             gramsPerMillionTokens: null,
             source: "snapshot",
           });
           continue;
         }
         const co2Grams = energyKwh === null ? null : energyKwh * resolved.row.gramsPerKwh;
-        const gramsPerMillionTokens = co2Grams !== null && tokenTotal && tokenTotal > 0
-          ? (co2Grams / tokenTotal) * 1_000_000
+        const gramsPerMillionTokens = co2Grams !== null && tokenGenerated && tokenGenerated > 0
+          ? (co2Grams / tokenGenerated) * 1_000_000
           : null;
         accountDays.push({
           accountId: runtime.accountId,
@@ -499,6 +538,7 @@ export class CarbonService {
           intensityEstimated: resolved.estimated,
           co2Grams,
           tokens: tokenTotal,
+          generatedTokens: tokenGenerated,
           gramsPerMillionTokens,
           source: "snapshot",
         });
@@ -513,6 +553,7 @@ export class CarbonService {
             gramsPerKwh: resolved.row.gramsPerKwh,
             co2Grams,
             tokensTotal: tokenTotal,
+            tokensGenerated: tokenGenerated ?? 0,
             gramsPerMillionTokens,
             computedAt: this.now(),
           };
@@ -587,7 +628,7 @@ export class CarbonService {
     from: string;
     to: string;
     /** Tokens served by each account over the window, all members included. */
-    tokensByAccount: Map<string, number>;
+    tokensByAccount: Map<string, { total: number; generated: number }>;
   }): CarbonWeekFootprint {
     const days = Math.max(1, dateKeyRange(input.from, input.to).length);
     const accounts: CarbonAccountFootprint[] = [];
@@ -602,15 +643,18 @@ export class CarbonService {
       if (!tokenBasis && !dailyBasis) continue;
       const intensity = this.averageIntensity(country, input.from, input.to);
       if (!intensity) continue;
-      const tokens = Math.max(0, Math.round(input.tokensByAccount.get(account.id) ?? 0));
+      const counted = input.tokensByAccount.get(account.id);
+      const tokens = Math.max(0, Math.round(counted?.total ?? 0));
+      const generatedTokens = Math.max(0, Math.round(counted?.generated ?? 0));
       const energyKwh = tokenBasis
-        ? (tokens / 1000) * wh / 1000
+        ? (generatedTokens / 1000) * wh / 1000
         : dailyEnergy * days;
       accounts.push({
         accountId: account.id,
         country,
         basis: tokenBasis ? "tokens" : "daily-energy",
         tokens,
+        generatedTokens,
         energyKwh,
         gramsPerKwh: intensity.gramsPerKwh,
         intensityDays: intensity.days,

@@ -67,7 +67,10 @@ export type CarbonAccountDay = {
   intensityDate: string | null;
   intensityEstimated: boolean;
   co2Grams: number | null;
+  /** Every token moved, prompt included. */
   tokens: number | null;
+  /** Completion tokens: the unit of the efficiency and of g/M. */
+  generatedTokens?: number | null;
   gramsPerMillionTokens: number | null;
   source: "snapshot" | "rollup";
 };

@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createCarbonFetchClient, parsePublicPowerPayload, publicPowerUrl } from "./energy-charts.js";
+import {
+  createCarbonFetchClient,
+  parsePublicPowerPayload,
+  parsePublicPowerRange,
+  publicPowerRangeUrl,
+  publicPowerUrl,
+} from "./energy-charts.js";
 
 const payload = {
   schema_version: "2.0",
@@ -129,4 +135,85 @@ test("a network error is retried before it is reported", async () => {
   const result = await client.fetchDay("fr", "2026-12-10");
   assert.equal(result.ok, true);
   assert.equal(calls, 2);
+});
+
+test("one range request becomes one snapshot per calendar day", () => {
+  const url = publicPowerRangeUrl("fr", "2026-12-08", "2026-12-10");
+  const parsed = new URL(url);
+  assert.equal(parsed.searchParams.get("start"), "2026-12-08");
+  assert.equal(parsed.searchParams.get("end"), "2026-12-10");
+
+  const range = parsePublicPowerRange(
+    "fr",
+    {
+      timezone: "Europe/Paris",
+      interval_minutes: 60,
+      data: [
+        { timestamp: "2026-12-08T00:00:00+01:00", values: { nuclear: 1000, fossil_gas: 0 } },
+        { timestamp: "2026-12-08T01:00:00+01:00", values: { nuclear: 1000, fossil_gas: 0 } },
+        { timestamp: "2026-12-09T00:00:00+01:00", values: { nuclear: 0, fossil_gas: 1000 } },
+        { timestamp: "2026-12-09T01:00:00+01:00", values: { nuclear: 0, fossil_gas: 1000 } },
+      ],
+    },
+    1_700_000_000_000,
+  );
+  assert.deepEqual([...range.keys()].sort(), ["2026-12-08", "2026-12-09"]);
+  const clean = range.get("2026-12-08");
+  const dirty = range.get("2026-12-09");
+  assert.equal(clean?.ok, true);
+  assert.equal(dirty?.ok, true);
+  if (!clean?.ok || !dirty?.ok) return;
+  assert.equal(clean.snapshot.gramsPerKwh, 12, "nuclear only");
+  assert.equal(dirty.snapshot.gramsPerKwh, 490, "gas only");
+  assert.equal(clean.snapshot.date, "2026-12-08");
+  assert.equal(clean.snapshot.methodology, "production-mix-lifecycle-factors-v1");
+});
+
+test("a range backfill costs one request per country, not one per day", async () => {
+  let calls = 0;
+  const client = createCarbonFetchClient({
+    minRequestIntervalMs: 0,
+    fetchImpl: (async () => {
+      calls += 1;
+      return new Response(
+        JSON.stringify({
+          interval_minutes: 60,
+          data: [
+            { timestamp: "2026-12-08T00:00:00+01:00", values: { nuclear: 500 } },
+            { timestamp: "2026-12-09T00:00:00+01:00", values: { nuclear: 500 } },
+            { timestamp: "2026-12-10T00:00:00+01:00", values: { nuclear: 500 } },
+          ],
+        }),
+        { status: 200 },
+      );
+    }) as typeof fetch,
+  });
+  const days = await client.fetchRange("fr", "2026-12-08", "2026-12-10");
+  assert.equal(calls, 1);
+  assert.equal(days.size, 3);
+  assert.equal(days.get("2026-12-10")?.ok, true);
+});
+
+test("a throttled range is retried like a single day", async () => {
+  let calls = 0;
+  const client = createCarbonFetchClient({
+    minRequestIntervalMs: 0,
+    fetchImpl: (async () => {
+      calls += 1;
+      if (calls === 1) return new Response("", { status: 429 });
+      return new Response(
+        JSON.stringify({
+          interval_minutes: 60,
+          data: [
+            { timestamp: "2026-12-08T00:00:00+01:00", values: { nuclear: 500 } },
+            { timestamp: "2026-12-09T00:00:00+01:00", values: { nuclear: 500 } },
+          ],
+        }),
+        { status: 200 },
+      );
+    }) as typeof fetch,
+  });
+  const days = await client.fetchRange("fr", "2026-12-08", "2026-12-09");
+  assert.equal(calls, 2);
+  assert.equal(days.get("2026-12-09")?.ok, true);
 });

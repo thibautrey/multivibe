@@ -24,6 +24,7 @@ const catalog: Record<string, string> = {
   "Energy consumed": "Énergie consommée",
   "Daily estimate × number of days.": "Estimation journalière × nombre de jours.",
   "CO₂e per million tokens": "CO₂e par million de tokens",
+  "CO₂e per million generated tokens": "CO₂e par million de tokens générés",
   "Tokens served by these runtimes: {tokens}.": "Tokens servis par ces runtimes : {tokens}.",
   "Tokens across MultiVibe": "Tokens sur l'ensemble de MultiVibe",
   "Includes cloud providers, which have no grid estimate.":

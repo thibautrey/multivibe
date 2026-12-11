@@ -93,6 +93,70 @@ export function publicPowerUrl(country: string, date: string): string {
   return url.toString();
 }
 
+export function publicPowerRangeUrl(country: string, from: string, to: string): string {
+  const url = new URL(`${ENERGY_CHARTS_BASE_URL}/v2/public_power`);
+  url.searchParams.set("country", country);
+  url.searchParams.set("start", from);
+  url.searchParams.set("end", to);
+  return url.toString();
+}
+
+/**
+ * Split a multi-day `v2/public_power` response into one snapshot per calendar
+ * day. One request covers a whole backfill window, which keeps a month of
+ * history inside the public rate limit instead of thousands of requests.
+ */
+export function parsePublicPowerRange(
+  country: string,
+  payload: unknown,
+  fetchedAt = Date.now(),
+): Map<string, CarbonSnapshotResult> {
+  const byDay = new Map<string, Record<string, number | null | undefined>[]>();
+  const results = new Map<string, CarbonSnapshotResult>();
+  if (!payload || typeof payload !== "object" || "error" in (payload as object)) {
+    return results;
+  }
+  const body = payload as PublicPowerPayload;
+  const intervalMinutes = finiteIntervalMinutes(body.interval_minutes);
+  for (const row of Array.isArray(body.data) ? body.data : []) {
+    if (!row || typeof row !== "object") continue;
+    const timestamp = typeof row.timestamp === "string" ? row.timestamp : "";
+    const date = timestamp.slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) continue;
+    const values = row.values;
+    if (!values || typeof values !== "object") continue;
+    const numeric: Record<string, number | null | undefined> = {};
+    for (const [series, value] of Object.entries(values)) {
+      numeric[series] = typeof value === "number" ? value : null;
+    }
+    const bucket = byDay.get(date) ?? [];
+    bucket.push(numeric);
+    byDay.set(date, bucket);
+  }
+  for (const [date, samples] of byDay) {
+    const mix = computeCarbonMix(samples, intervalMinutes);
+    if (mix.gramsPerKwh === null) {
+      results.set(date, { ok: false, reason: "no generation reported for this day" });
+      continue;
+    }
+    results.set(date, {
+      ok: true,
+      snapshot: {
+        ...mix,
+        country,
+        date,
+        intervalMinutes,
+        timezone: typeof body.timezone === "string" ? body.timezone : undefined,
+        resolution: typeof body.resolution === "string" ? body.resolution : undefined,
+        source: "energy-charts",
+        methodology: CARBON_METHODOLOGY,
+        fetchedAt,
+      },
+    });
+  }
+  return results;
+}
+
 /** The public API documents roughly two requests per minute per IP and endpoint. */
 export const DEFAULT_REQUEST_INTERVAL_MS = 31_000;
 const MAX_REQUEST_INTERVAL_MS = 120_000;
@@ -145,43 +209,62 @@ export function createCarbonFetchClient(options: CarbonFetchClientOptions = {}) 
     interval = Math.max(baseInterval, Math.floor(interval / 2));
   }
 
+  /** One throttled request that retries a 429, a 5xx and a network error. */
+  async function request(url: string): Promise<{ payload: unknown } | { error: string; status?: number }> {
+    for (let attempt = 0; ; attempt += 1) {
+      await wait();
+      try {
+        const response = await fetchImpl(url, {
+          headers: { accept: "application/json", "user-agent": "MultiVibe carbon accounting" },
+          signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+        });
+        if (response.status === 404) {
+          return { error: "no data for this country", status: 404 };
+        }
+        if (response.status === 429 || response.status >= 500) {
+          widen();
+          if (attempt < retries) continue;
+          return { error: `upstream responded ${response.status}`, status: response.status };
+        }
+        if (!response.ok) return { error: `upstream responded ${response.status}`, status: response.status };
+        narrow();
+        try {
+          return { payload: await response.json() };
+        } catch {
+          return { error: "invalid JSON response" };
+        }
+      } catch (error) {
+        widen();
+        if (attempt < retries) continue;
+        return { error: error instanceof Error ? error.message : String(error) };
+      }
+    }
+  }
+
   return {
     get intervalMs() {
       return interval;
     },
     async fetchDay(country: string, date: string): Promise<CarbonSnapshotResult> {
-      for (let attempt = 0; ; attempt += 1) {
-        await wait();
-        try {
-          const response = await fetchImpl(publicPowerUrl(country, date), {
-            headers: { accept: "application/json", "user-agent": "MultiVibe carbon accounting" },
-            signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-          });
-          if (response.status === 404) {
-            return { ok: false, reason: "no data for this country", status: 404 };
-          }
-          if (response.status === 429 || response.status >= 500) {
-            widen();
-            if (attempt < retries) continue;
-            return { ok: false, reason: `upstream responded ${response.status}`, status: response.status };
-          }
-          if (!response.ok) return { ok: false, reason: `upstream responded ${response.status}`, status: response.status };
-          narrow();
-          let payload: unknown;
-          try {
-            payload = await response.json();
-          } catch {
-            return { ok: false, reason: "invalid JSON response" };
-          }
-          return parsePublicPowerPayload(country, date, payload, now());
-        } catch (error) {
-          widen();
-          if (attempt < retries) continue;
-          return { ok: false, reason: error instanceof Error ? error.message : String(error) };
-        }
+      const answer = await request(publicPowerUrl(country, date));
+      if ("error" in answer) {
+        return { ok: false, reason: answer.error, status: answer.status };
       }
+      return parsePublicPowerPayload(country, date, answer.payload, now());
+    },
+    /** Every day of [from, to] in a single request: the backfill path. */
+    async fetchRange(
+      country: string,
+      from: string,
+      to: string,
+    ): Promise<Map<string, CarbonSnapshotResult>> {
+      const answer = await request(publicPowerRangeUrl(country, from, to));
+      if ("error" in answer) {
+        const failure: CarbonSnapshotResult = { ok: false, reason: answer.error, status: answer.status };
+        return new Map([[from, failure]]);
+      }
+      return parsePublicPowerRange(country, answer.payload, now());
     },
   };
 }
-
 export type CarbonFetchClient = ReturnType<typeof createCarbonFetchClient>;
