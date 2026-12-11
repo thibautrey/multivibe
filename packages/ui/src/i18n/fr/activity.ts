@@ -1,4 +1,5 @@
 const catalog: Record<string, string> = {
+  "Carbon footprint": "Empreinte carbone",
   "Requests compressed": "Requêtes compressées",
   "Input tokens removed": "Tokens d’entrée supprimés",
   "Tool tokens removed": "Tokens d’outils supprimés",
