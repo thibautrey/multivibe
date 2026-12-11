@@ -181,6 +181,9 @@ function isJourneyCandidate(user: User): boolean {
     user.role === "member" &&
     user.status === "active" &&
     Boolean(user.email) &&
+    // The master switch mutes every optional list at once; the service refuses
+    // the send too, but a muted member should not advance the journey.
+    !user.emailPreferences?.optedOutAt &&
     !stateFor(user).optedOutAt
   );
 }
