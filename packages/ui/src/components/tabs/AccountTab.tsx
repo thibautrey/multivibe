@@ -197,6 +197,7 @@ export function AccountTab({
       productTips?: boolean;
       weeklyRecap?: boolean;
       subscriptionOffers?: boolean;
+      allEmails?: boolean;
     },
     on: string,
     off: string,
@@ -241,6 +242,19 @@ export function AccountTab({
       { subscriptionOffers: enabled },
       t("Subscription offers are on."),
       t("Subscription offers are off."),
+      enabled,
+    );
+
+  /**
+   * Master switch: mutes every optional email at once. The per-list boxes below
+   * keep their own value and simply stop applying while it is off, so turning it
+   * back on restores the member's choices.
+   */
+  const saveAllEmails = (enabled: boolean) =>
+    saveEmailPreference(
+      { allEmails: enabled },
+      t("Optional emails are on."),
+      t("Optional emails are off."),
       enabled,
     );
 
@@ -481,8 +495,20 @@ export function AccountTab({
             <label className="inline">
               <input
                 type="checkbox"
-                checked={user.productTips !== false}
+                checked={user.allEmails !== false}
                 disabled={tipsBusy || readOnly}
+                onChange={(event) => void saveAllEmails(event.target.checked)}
+              />
+              <span>{t("Send me optional MultiVibe emails")}</span>
+            </label>
+            <p className="field-help">
+              {t("Master switch: product tips, usage recaps and subscription offers all at once. Password, invitation and billing emails are always sent.")}
+            </p>
+            <label className="inline">
+              <input
+                type="checkbox"
+                checked={user.allEmails !== false && user.productTips !== false}
+                disabled={tipsBusy || readOnly || user.allEmails === false}
                 onChange={(event) => void saveProductTips(event.target.checked)}
               />
               <span>{t("Send me product tips and onboarding guidance")}</span>
@@ -493,8 +519,8 @@ export function AccountTab({
             <label className="inline">
               <input
                 type="checkbox"
-                checked={user.weeklyRecap !== false}
-                disabled={tipsBusy || readOnly}
+                checked={user.allEmails !== false && user.weeklyRecap !== false}
+                disabled={tipsBusy || readOnly || user.allEmails === false}
                 onChange={(event) => void saveWeeklyRecap(event.target.checked)}
               />
               <span>{t("Send me weekly and yearly usage recaps")}</span>
@@ -505,8 +531,8 @@ export function AccountTab({
             <label className="inline">
               <input
                 type="checkbox"
-                checked={user.subscriptionOffers !== false}
-                disabled={tipsBusy || readOnly}
+                checked={user.allEmails !== false && user.subscriptionOffers !== false}
+                disabled={tipsBusy || readOnly || user.allEmails === false}
                 onChange={(event) => void saveSubscriptionOffers(event.target.checked)}
               />
               <span>{t("Send me subscription offers and plan suggestions")}</span>

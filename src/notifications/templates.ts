@@ -4,6 +4,7 @@ import {
   emailCount,
   emailCounted,
   emailDate,
+  emailGrams,
   emailGreeting,
   emailLatency,
   emailPercent,
@@ -17,6 +18,7 @@ import type {
   RenderedEmail,
   TokenRankSummary,
 } from "./types.js";
+import { isOptionalEmail } from "./optional-emails.js";
 
 const USD_FORMATTER = new Intl.NumberFormat("en-US", {
   style: "currency",
@@ -124,6 +126,11 @@ type TemplateContext = {
   appUrl: string;
   /** Instance language: the administrator sets it, every email follows it. */
   locale: EmailLocale;
+  /**
+   * One-click opt-out of every optional email. The service supplies it for
+   * optional events only; billing and security emails never carry it.
+   */
+  unsubscribeAllUrl?: string;
 };
 
 type DetailRow = { label: string; value: string };
@@ -184,6 +191,8 @@ type TemplateOutput = {
   footerNote?: string;
   /** Optional footer link, for example a one-click unsubscribe. */
   footerLink?: { label: string; url: string };
+  /** Footer link that mutes every optional email at once. */
+  unsubscribeAllUrl?: string;
   /** Optional transport headers, for example `List-Unsubscribe`. */
   headers?: Record<string, string>;
 };
@@ -463,6 +472,46 @@ const TEMPLATES: {
             })
           : busiestDay,
       });
+    }
+    const carbon = data.carbon;
+    if (carbon && Number.isFinite(carbon.co2Grams) && carbon.co2Grams >= 0) {
+      const coverage = carbon.coverageRatio;
+      metrics.push({
+        label: t("Carbon footprint"),
+        value: emailGrams(locale, carbon.co2Grams),
+        ...(typeof coverage === "number" && coverage > 0 && coverage < 0.999
+          ? {
+              hint: t("{rate} of your tokens ran on a hosted runtime", {
+                rate: emailPercent(locale, coverage * 100),
+              }),
+            }
+          : {}),
+      });
+      const comparison = carbon.comparison;
+      if (comparison && Number.isFinite(comparison.co2Grams)) {
+        const delta = carbon.co2Grams > 0
+          ? ((comparison.co2Grams - carbon.co2Grams) / carbon.co2Grams) * 100
+          : 0;
+        const deltaLabel = Math.abs(delta) < 0.5
+          ? ""
+          : `${delta > 0 ? "+" : "−"}${emailPercent(locale, Math.abs(delta))}`;
+        details.push({
+          label: t("Same tokens on {provider}", {
+            provider: shortLabel(comparison.label, 40) || t("another provider"),
+          }),
+          value: [
+            emailGrams(locale, comparison.co2Grams),
+            deltaLabel,
+            comparison.extraProfiles > 0
+              ? comparison.extraProfiles === 1
+                ? t("+{count} other provider", { count: 1 })
+                : t("+{count} other providers", { count: comparison.extraProfiles })
+              : "",
+          ]
+            .filter(Boolean)
+            .join(" · "),
+        });
+      }
     }
     const unsubscribeUrl = safeHttpUrl(data.unsubscribeUrl);
     return {
@@ -825,6 +874,20 @@ function buildTemplate(
   event: NotificationEvent,
   context: TemplateContext,
 ): TemplateOutput {
+  const output = buildEventTemplate(event, context);
+  // Every optional email carries a master opt-out link next to its own list
+  // link, so one click can stop all of it even after a per-list preference was
+  // left on. Billing and security emails stay free of it.
+  const unsubscribeAllUrl = isOptionalEmail(event.type)
+    ? safeHttpUrl(context.unsubscribeAllUrl)
+    : undefined;
+  return unsubscribeAllUrl ? { ...output, unsubscribeAllUrl } : output;
+}
+
+function buildEventTemplate(
+  event: NotificationEvent,
+  context: TemplateContext,
+): TemplateOutput {
   switch (event.type) {
     case "balance_low":
       return TEMPLATES.balance_low(event.data, context);
@@ -906,6 +969,9 @@ function renderHtml(output: TemplateOutput, locale: EmailLocale): string {
   const footerLink = output.footerLink
     ? `<p style="margin:0 0 14px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;font-size:12px;line-height:16px;"><a href="${escapeHtml(output.footerLink.url)}" style="display:inline-block;border:1px solid #2c3930;border-radius:8px;padding:8px 14px;color:#91a59f;text-decoration:none;">${escapeHtml(output.footerLink.label)}</a></p>`
     : "";
+  const unsubscribeAll = output.unsubscribeAllUrl
+    ? `<p style="margin:0 0 14px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;font-size:12px;line-height:16px;"><a href="${escapeHtml(output.unsubscribeAllUrl)}" style="display:inline-block;border:1px solid #2c3930;border-radius:8px;padding:8px 14px;color:#91a59f;text-decoration:none;">${escapeHtml(emailText(locale, "Unsubscribe from all MultiVibe emails"))}</a></p>`
+    : "";
 
   return `<!doctype html>
 <html lang="${locale}">
@@ -944,6 +1010,7 @@ ${detailsBlock}
 <td style="padding:24px 32px 28px;border-top:1px solid #2c3930;">
 ${footerNote}
 ${footerLink}
+${unsubscribeAll}
 <p style="margin:0 0 8px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;font-size:12px;line-height:18px;color:#91a59f;">${escapeHtml(emailText(locale, "You are receiving this email because you have a MultiVibe account."))}</p>
 <p style="margin:0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;font-size:12px;line-height:18px;color:#91a59f;">MultiVibe</p>
 </td>
@@ -979,6 +1046,12 @@ function renderText(output: TemplateOutput, locale: EmailLocale): string {
       `${plainText(output.footerLink.label)}: ${output.footerLink.url}`,
     );
   }
+  if (output.unsubscribeAllUrl) {
+    lines.push(
+      "",
+      `${emailText(locale, "Unsubscribe from all MultiVibe emails")}: ${output.unsubscribeAllUrl}`,
+    );
+  }
   lines.push(
     "",
     emailText(locale, "You are receiving this email because you have a MultiVibe account."),
@@ -997,6 +1070,11 @@ export type RenderNotificationOptions = {
    * English.
    */
   locale?: EmailLocale;
+  /**
+   * One-click opt-out of every optional email; the service supplies it for
+   * optional events only. Billing and security emails never render it.
+   */
+  unsubscribeAllUrl?: string;
 };
 
 /** Render both alternatives for an event. Pure, synchronous and testable. */
@@ -1009,11 +1087,22 @@ export function renderNotification(
     recipientName: options.recipientName,
     appUrl: options.appUrl ?? MULTIVIBE_CLOUD_API_BASE_URL,
     locale,
+    ...(options.unsubscribeAllUrl
+      ? { unsubscribeAllUrl: options.unsubscribeAllUrl }
+      : {}),
   });
+  const headers = { ...(output.headers ?? {}) };
+  if (output.unsubscribeAllUrl) {
+    // RFC 8058: a client that honors these can opt the member out from its own
+    // toolbar, without opening the message. The per-list header, when a template
+    // already set one, stays authoritative for the link in the body.
+    headers["List-Unsubscribe"] ??= `<${output.unsubscribeAllUrl}>`;
+    headers["List-Unsubscribe-Post"] ??= "List-Unsubscribe=One-Click";
+  }
   return {
     subject: output.subject,
     html: renderHtml(output, locale),
     text: renderText(output, locale),
-    ...(output.headers ? { headers: output.headers } : {}),
+    ...(Object.keys(headers).length ? { headers } : {}),
   };
 }

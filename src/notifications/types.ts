@@ -128,6 +128,28 @@ export type NotificationPayloads = {
     tokensRankWeek?: TokenRankSummary;
     /** Position among members by total tokens generated this month. */
     tokensRankMonth?: TokenRankSummary;
+    /**
+     * Estimated carbon footprint of the member's own usage. Present only when
+     * the instance has a configured runtime and a saved grid snapshot.
+     */
+    carbon?: {
+      /** Grams of CO₂e over the covered window. */
+      co2Grams: number;
+      /** Tokens the attribution could price. */
+      tokens: number;
+      /** Share of the member's tokens that ran on a hosted runtime (0..1). */
+      coverageRatio?: number;
+      /**
+       * What the same tokens would have emitted on the administrator's
+       * reference provider. Absent when no model used has an equivalent.
+       */
+      comparison?: {
+        label: string;
+        co2Grams: number;
+        /** Other reference profiles that also took part. */
+        extraProfiles: number;
+      };
+    };
   };
   /**
    * Promotional monthly offer for members still billed pay-as-you-go, showing
@@ -258,7 +280,9 @@ export type NotificationSkipReason =
   | "disabled"
   | "incomplete_config"
   | "user_not_found"
-  | "missing_email";
+  | "missing_email"
+  /** The member muted every optional email; billing and security still send. */
+  | "opted_out";
 
 export type NotificationResult =
   | {
@@ -279,5 +303,13 @@ export type NotificationResult =
       error: string;
     };
 
-/** The subset of the account store the notifier needs. */
-export type NotificationUserLookup = Pick<AccountStore, "findUser">;
+/**
+ * The subset of the account store the notifier needs.
+ *
+ * `patchUser` is optional so the narrow doubles used by password recovery and
+ * the admin notifier still satisfy it; without it the service simply skips
+ * minting the master-unsubscribe token, and an email loses its footer link but
+ * is still delivered. The real store always provides both.
+ */
+export type NotificationUserLookup = Pick<AccountStore, "findUser"> &
+  Partial<Pick<AccountStore, "patchUser">>;

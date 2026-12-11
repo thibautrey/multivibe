@@ -345,6 +345,24 @@ export type SystemOneSettings = {
   models?: Record<string, SystemOneModelProfile>;
 };
 
+/**
+ * A reference profile used to answer "what would these same tokens have emitted
+ * elsewhere": the grid the other provider runs on, and its energy per 1k tokens.
+ */
+export type CarbonComparisonProfile = {
+  id: string;
+  label: string;
+  /** European grid code, resolved to the saved daily intensity. */
+  country: string;
+  whPerThousandTokens: number;
+};
+
+export type CarbonComparisonSettings = {
+  profiles: CarbonComparisonProfile[];
+  /** Served model id → profile id. Unmapped models are not compared. */
+  models: Record<string, string>;
+};
+
 export type StoreSettings = {
   /** Legacy admin-token sign-in policy; absent means `auto`. */
   adminTokenLogin?: AdminTokenLoginMode;
@@ -357,6 +375,8 @@ export type StoreSettings = {
   modelBilling?: Record<string, ModelBillingRate>;
   /** System One profiles, read by the Rust edge. */
   systemOne?: SystemOneSettings;
+  /** Reference profiles and per-model equivalents for the weekly recap. */
+  carbonComparisons?: CarbonComparisonSettings;
   /** Administrator-defined subscription plans, offered as presets on members. */
   subscriptionPlans?: SubscriptionPlan[];
   /** Optional weekly off-peak calendar, evaluated in its own timezone. */
@@ -776,6 +796,21 @@ export type UserSubscriptionOffers = {
 };
 
 /**
+ * Master switch for optional account email.
+ *
+ * `optedOutAt` mutes every optional email at once (product tips, usage recaps,
+ * subscription offers) without touching the per-list preferences underneath, so
+ * turning it back on restores exactly what the member had chosen before. The
+ * token authenticates the one-click link in the footer of every optional email
+ * and is written before the first send, so the link works the moment a message
+ * arrives.
+ */
+export type UserEmailPreferences = {
+  optedOutAt?: number;
+  token?: string;
+};
+
+/**
  * Per-member low-balance email preference and state.
  *
  * The alert is on by default at `DEFAULT_LOW_BALANCE_THRESHOLD_USD`. `optedOutAt`
@@ -857,6 +892,8 @@ export type User = {
   weeklyEmails?: UserWeeklyDigestEmails;
   /** Promotional subscription offers state; absent means no offer and no opt-out. */
   subscriptionOffers?: UserSubscriptionOffers;
+  /** Master opt-out for optional email; absent means every optional email is on. */
+  emailPreferences?: UserEmailPreferences;
   /** Low-balance email preference and state; absent means on at the default. */
   lowBalanceEmails?: UserLowBalanceEmails;
   /** Automatic top-up policy and attempt state; absent means disabled. */
@@ -903,6 +940,11 @@ export type PublicUser = {
   weeklyRecap: boolean;
   /** False when the member opted out of promotional subscription offers. */
   subscriptionOffers: boolean;
+  /**
+   * False when the member muted every optional email at once. Password,
+   * invitation and billing emails are unaffected and always sent.
+   */
+  allEmails: boolean;
   /** Low-balance alert preference, resolved to the $5 default when unset. */
   lowBalanceAlert: { enabled: boolean; thresholdUsd: number };
   /** Auto top-up policy, with the threshold resolved to its default. */

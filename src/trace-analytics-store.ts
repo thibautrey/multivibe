@@ -1487,7 +1487,14 @@ export class TraceAnalyticsStore {
   usage(args: Filter) {
     const { firstFull, fullEnd, edge } = this.edgeAndHours(args);
     const global = createUsageAggregate();
-    const dimensions = [new Map<string, UsageAggregate>(), new Map<string, UsageAggregate>(), new Map<string, UsageAggregate>(), new Map<string, UsageAggregate>()];
+    const dimensions = [
+      new Map<string, UsageAggregate>(),
+      new Map<string, UsageAggregate>(),
+      new Map<string, UsageAggregate>(),
+      // Per-model totals feed the carbon recap, which compares every served
+      // model with an administrator-chosen equivalent on another provider.
+      new Map<string, UsageAggregate>(),
+    ];
     const keyMeta = new Map<string, { application?: string; keyPreview?: string }>();
     const projects = new Map<string, { meta: TraceEntry; usage: MutableUsage; models: Map<string, MutableUsage>; firstAt?: number; lastAt?: number }>();
     // API keys need the same money/percentile dimensions as projects, which the
@@ -1496,9 +1503,14 @@ export class TraceAnalyticsStore {
     const merge = (r: Rollup) => {
       if (!matches(r.meta, args)) return;
       mergeUsage(global, r.usage);
-      const keys = [r.meta.accountId ?? "unknown", r.meta.route ?? "unknown", r.meta.application ?? "unattributed", r.meta.apiKeyId ?? "unattributed"];
+      const keys = [
+        r.meta.accountId ?? "unknown",
+        r.meta.route ?? "unknown",
+        r.meta.application ?? "unattributed",
+        r.meta.model ?? "unknown",
+      ];
       dimensions.forEach((map, i) => { const agg = map.get(keys[i]) ?? createUsageAggregate(); mergeUsage(agg, r.usage); map.set(keys[i], agg); });
-      const keyId = keys[3];
+      const keyId = r.meta.apiKeyId ?? "unattributed";
       const known = keyMeta.get(keyId);
       if (!known) keyMeta.set(keyId, { application: r.meta.application, keyPreview: r.meta.apiKeyPreview });
       else if (!known.keyPreview && r.meta.apiKeyPreview) known.keyPreview = r.meta.apiKeyPreview;
@@ -1533,7 +1545,7 @@ export class TraceAnalyticsStore {
         return { apiKeyId, ...meta, firstAt: k.firstAt, lastAt: k.lastAt, ...finalizeUsage(k.usage) };
       })
       .sort((a, b) => b.costUsd - a.costUsd || b.requests - a.requests || a.apiKeyId.localeCompare(b.apiKeyId));
-    return { totals: finalizeAggregate(global), byAccount: by(0, "accountId"), byRoute: by(1, "route"), byApplication: by(2, "application"), byApiKey, byProject, tracesEvaluated, tracesMatched: global.requests };
+    return { totals: finalizeAggregate(global), byAccount: by(0, "accountId"), byRoute: by(1, "route"), byApplication: by(2, "application"), byModel: by(3, "model"), byProject, byApiKey, tracesEvaluated, tracesMatched: global.requests };
   }
 
   /** Oversized sessions spill turn state to SQLite instead of growing a JS map without limit. */
