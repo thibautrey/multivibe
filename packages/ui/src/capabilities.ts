@@ -44,6 +44,7 @@ export function dashboardResourceAllowed(resource: string, capabilities: Dashboa
   if (/^cloud\/(?:connect|disconnect)$/.test(path)) return capabilities.cloudConnection;
   if (path === 'usage/refresh-stale') return capabilities.usageRefresh;
   if (path === 'quota-reset-forecast') return capabilities.host;
+  if (/^carbon(?:\/|$)/.test(path)) return capabilities.host;
   if (/^accounts\/[^/]+\/models(?:\/refresh)?$/.test(path)) return capabilities.providerModelDiscovery;
   if (path === 'grok/import') return capabilities.host;
   return !path.startsWith('admin/') && !path.includes('..') && !resource.startsWith('//') && !resource.includes('://');
@@ -64,6 +65,6 @@ export function providerMutationFields<T extends Record<string, unknown>>(fields
     }
   }
   if (!capabilities.providerPriority) delete result.priority;
-  if (!capabilities.providerCapacity) { delete result.location; delete result.capacityProfile; }
+  if (!capabilities.providerCapacity) { delete result.location; delete result.capacityProfile; delete result.carbon; }
   return result;
 }
