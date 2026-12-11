@@ -43,6 +43,19 @@ export type NotificationPayloads = {
     /** Absolute http(s) link override; defaults to `<appUrl>/billing`. */
     ctaUrl?: string;
   };
+  /**
+   * One-time announcement: the instance now carries a subscriber's unspent
+   * monthly allowance into the next month. Sent when the administrator turns
+   * the option on, never per member action.
+   */
+  billing_carry_over_enabled: {
+    /** Absolute http(s) link override; defaults to `<appUrl>/billing`. */
+    ctaUrl?: string;
+    /** Plan the member is subscribed to, when known. */
+    planName?: string;
+    /** The member's monthly allowance, when the plan defines one. */
+    monthlyCreditUsd?: number;
+  };
   /** An administrator added credit to the account. */
   credit_added: {
     amountUsd: number;

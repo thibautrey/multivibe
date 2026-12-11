@@ -785,15 +785,39 @@ Member invoices are native Stripe: the top-up checkout enables
 payment time (`payment.succeeded`), and the instance exposes them in its own
 member's history (`GET /admin/billing/history`, filtered by `userRef`). The
 member's **Invoices** tab shows "Your MultiVibe purchases" with a direct link to
-the hosted invoice, and the matching line of the **Credit** tab history carries
+the hosted invoice, and the matching line of the **Payment** tab history carries
 the same link. No invoice is stored on the instance side: Stripe remains the
 source of the document, and only HTTPS URLs are passed to the browser.
 
+### Subscriptions
+
+A member can buy a recurring plan from the **Payment** tab (formerly *Credit*),
+next to the credit packs:
+
+- `POST /admin/billing/subscribe` (`{ planId }`) starts a Stripe Checkout in
+  `mode: subscription` through `POST /v1/checkout` (`kind: subscription`,
+  `planRef`, `interval`). The broker charges `SubscriptionPlan.amountCents`,
+  which falls back to `priceUsd × 100`; `priceUsd` stays the USD display label
+  used by the offer email.
+- The plan is granted from the broker outbox, never from the browser redirect:
+  `checkout.session.completed` activates it, `invoice.paid`
+  (`billing_reason: subscription_cycle`) records the renewal and extends the
+  paid period, `customer.subscription.updated` tracks a scheduled cancellation,
+  and `customer.subscription.deleted` drops the member back to pay-as-you-go.
+  A cancelled subscription keeps its rolling windows until `currentPeriodEnd`.
+- `POST /v1/subscriptions/:id/cancel` sets `cancel_at_period_end` at Stripe;
+  `GET /v1/subscriptions?userRef=` and `GET /admin/billing/subscription` expose
+  the current state.
+- Only one subscription per member: starting another one while one is live is
+  refused (`already_subscribed`), and pricing the plan is required
+  (`plan_not_priced`).
+- An administrator editing a member's plan keeps the Stripe link on the plan, so
+  a quota change never hides a subscription that keeps charging.
+
 Remaining before a public production release: a shared SQL adapter (the JSON
 store is single-process), a real operator identity instead of
-`MARKETPLACE_OPERATOR_TOKEN`, subscription sales from the member UI (the broker
-already accepts `kind: subscription`), and a full E2E pass in Stripe test mode
-with `stripe listen`.
+`MARKETPLACE_OPERATOR_TOKEN`, and a full E2E pass in Stripe test mode
+with `stripe listen` (credit packs and subscriptions).
 
 ## 18. Tests
 

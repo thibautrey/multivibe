@@ -22,6 +22,9 @@ import type {
   Payment,
   PaymentKind,
   StripeEventRecord,
+  Subscription,
+  SubscriptionStatus,
+  SubscriptionView,
 } from "./types.js";
 
 export const DEFAULT_COMMISSION_BPS = 500;
@@ -108,6 +111,60 @@ export type PaymentView = {
   invoiceUrl?: string;
   invoicePdf?: string;
 };
+
+export function subscriptionView(subscription: Subscription): SubscriptionView {
+  return {
+    id: subscription.id,
+    userRef: subscription.userRef,
+    planRef: subscription.planRef,
+    status: subscription.status,
+    cancelAtPeriodEnd: subscription.cancelAtPeriodEnd,
+    ...(subscription.currentPeriodEnd
+      ? { currentPeriodEnd: subscription.currentPeriodEnd }
+      : {}),
+    interval: subscription.interval,
+    amountCents: subscription.amountCents,
+    currency: subscription.currency,
+    paidPeriods: subscription.paidPeriods,
+    createdAt: subscription.createdAt,
+    updatedAt: subscription.updatedAt,
+    ...(subscription.canceledAt ? { canceledAt: subscription.canceledAt } : {}),
+  };
+}
+
+/** Stripe statuses mapped onto the small set the broker stores. */
+function subscriptionStatus(value: unknown): SubscriptionStatus {
+  switch (value) {
+    case "active":
+    case "trialing":
+      return "active";
+    case "past_due":
+      return "past_due";
+    case "unpaid":
+      return "unpaid";
+    case "canceled":
+      return "canceled";
+    default:
+      return "incomplete";
+  }
+}
+
+/**
+ * `current_period_end` unchanged here as epoch seconds: it lives on the
+ * subscription or, in recent API versions, on its first item.
+ */
+function stripePeriodEnd(object: Record<string, unknown>): number | undefined {
+  if (typeof object.current_period_end === "number") {
+    return object.current_period_end * 1000;
+  }
+  const items = (object.items ?? {}) as Record<string, unknown>;
+  const first = Array.isArray(items.data)
+    ? ((items.data as Record<string, unknown>[])[0] ?? {})
+    : {};
+  return typeof first.current_period_end === "number"
+    ? first.current_period_end * 1000
+    : undefined;
+}
 
 const round = (value: number) => Math.round(value);
 
@@ -913,6 +970,9 @@ export class MarketplaceBroker {
     // Checkout asked Stripe to keep the card; record the mandate so a low
     // balance can be topped up without another browser round-trip.
     await this.rememberMandate(updated).catch(() => undefined);
+    if (updated.kind === "subscription") {
+      await this.activateSubscription(updated);
+    }
     return updated;
   }
 
@@ -974,6 +1034,249 @@ export class MarketplaceBroker {
       this.now(),
     );
     return updated;
+  }
+
+  // --- Subscriptions -------------------------------------------------------
+
+  /**
+   * Record the Stripe subscription behind a paid subscription Checkout, so the
+   * member can see it and cancel it without a Stripe round-trip on every read.
+   */
+  private async activateSubscription(payment: Payment): Promise<Subscription | undefined> {
+    const stripeSubscriptionId = payment.subscriptionId;
+    if (!stripeSubscriptionId) return undefined;
+    const instance = this.store.findInstance(payment.instanceId);
+    const accountId =
+      instance?.chargeMode === "direct"
+        ? this.store.findAccountByInstance(payment.instanceId)?.stripeAccountId
+        : undefined;
+    const remote = await this.stripe
+      .retrieveSubscription(stripeSubscriptionId, accountId)
+      .catch(() => undefined);
+    const now = this.now();
+    const existing = this.store.findSubscriptionByStripeId(stripeSubscriptionId);
+    const periodEnd = remote?.current_period_end
+      ? remote.current_period_end * 1000
+      : undefined;
+    const fields = {
+      instanceId: payment.instanceId,
+      userRef: payment.userRef,
+      planRef: payment.planRef ?? "",
+      stripeSubscriptionId,
+      ...(payment.customerId ? { stripeCustomerId: payment.customerId } : {}),
+      amountCents: payment.amountCents,
+      currency: payment.currency,
+      interval: payment.interval ?? ("month" as const),
+      status: subscriptionStatus(remote?.status),
+      cancelAtPeriodEnd: remote?.cancel_at_period_end === true,
+      ...(periodEnd ? { currentPeriodEnd: periodEnd } : {}),
+      paidPeriods: Math.max(1, existing?.paidPeriods ?? 0),
+      livemode: payment.livemode,
+      updatedAt: now,
+    };
+    const saved = existing
+      ? await this.store.updateSubscription(existing.id, fields)
+      : await this.store.createSubscription({
+          id: newId("sub"),
+          ...fields,
+          createdAt: now,
+        });
+    if (!saved) return undefined;
+    await this.store.appendEvent(
+      payment.instanceId,
+      "subscription.activated",
+      subscriptionView(saved),
+      payment.sessionId,
+      now,
+    );
+    return saved;
+  }
+
+  /** One paid renewal invoice: record the payment and extend the period. */
+  private async handleInvoicePaid(object: Record<string, unknown>): Promise<boolean> {
+    const stripeSubscriptionId =
+      typeof object.subscription === "string" ? object.subscription : "";
+    const reason = typeof object.billing_reason === "string" ? object.billing_reason : "";
+    if (!stripeSubscriptionId) return false;
+    // The Checkout event already recorded the first invoice; counting it again
+    // would double the period and the revenue.
+    if (reason === "subscription_create") return false;
+    const subscription = this.store.findSubscriptionByStripeId(stripeSubscriptionId);
+    if (!subscription) return false;
+    const instance = this.store.findInstance(subscription.instanceId);
+    if (!instance) return false;
+    const accountId =
+      instance.chargeMode === "direct"
+        ? this.store.findAccountByInstance(instance.id)?.stripeAccountId
+        : undefined;
+    const remote = await this.stripe
+      .retrieveSubscription(stripeSubscriptionId, accountId)
+      .catch(() => undefined);
+    const now = this.now();
+    const amountCents =
+      typeof object.amount_paid === "number" && object.amount_paid > 0
+        ? object.amount_paid
+        : subscription.amountCents;
+    const currency =
+      typeof object.currency === "string"
+        ? object.currency.toUpperCase()
+        : subscription.currency;
+    const invoiceUrl =
+      typeof object.hosted_invoice_url === "string" ? object.hosted_invoice_url : undefined;
+    const invoicePdf =
+      typeof object.invoice_pdf === "string" ? object.invoice_pdf : undefined;
+    const invoiceId = typeof object.id === "string" ? object.id : stripeSubscriptionId;
+    await this.store.createPayment({
+      id: newId("pay"),
+      instanceId: instance.id,
+      kind: "subscription",
+      status: "paid",
+      amountCents,
+      feeCents: round((amountCents * instance.commissionBps) / 10_000),
+      currency,
+      userRef: subscription.userRef,
+      planRef: subscription.planRef,
+      interval: subscription.interval,
+      subscriptionId: stripeSubscriptionId,
+      ...(invoiceUrl ? { invoiceUrl } : {}),
+      ...(invoicePdf ? { invoicePdf } : {}),
+      idempotencyKey: `renewal-${invoiceId}`,
+      livemode: subscription.livemode,
+      createdAt: now,
+      paidAt: now,
+    });
+    const updated = await this.store.updateSubscription(subscription.id, {
+      status: subscriptionStatus(remote?.status),
+      paidPeriods: subscription.paidPeriods + 1,
+      ...(remote?.current_period_end
+        ? { currentPeriodEnd: remote.current_period_end * 1000 }
+        : {}),
+      updatedAt: now,
+    });
+    if (!updated) return true;
+    await this.store.appendEvent(
+      instance.id,
+      "subscription.renewed",
+      {
+        ...subscriptionView(updated),
+        ...(invoiceUrl ? { invoiceUrl } : {}),
+        ...(invoicePdf ? { invoicePdf } : {}),
+      },
+      invoiceId,
+      now,
+    );
+    return true;
+  }
+
+  /** Stripe changed the subscription: plan, status or scheduled cancellation. */
+  private async handleSubscriptionChanged(object: Record<string, unknown>): Promise<boolean> {
+    const stripeSubscriptionId = typeof object.id === "string" ? object.id : "";
+    if (!stripeSubscriptionId) return false;
+    const subscription = this.store.findSubscriptionByStripeId(stripeSubscriptionId);
+    if (!subscription) return false;
+    const now = this.now();
+    const periodEnd = stripePeriodEnd(object);
+    const updated = await this.store.updateSubscription(subscription.id, {
+      status: subscriptionStatus(object.status),
+      cancelAtPeriodEnd: object.cancel_at_period_end === true,
+      ...(periodEnd ? { currentPeriodEnd: periodEnd } : {}),
+      updatedAt: now,
+    });
+    if (!updated) return false;
+    await this.store.appendEvent(
+      subscription.instanceId,
+      "subscription.updated",
+      subscriptionView(updated),
+      stripeSubscriptionId,
+      now,
+    );
+    return true;
+  }
+
+  /** Stripe ended the subscription: the paid period is over. */
+  private async handleSubscriptionDeleted(object: Record<string, unknown>): Promise<boolean> {
+    const stripeSubscriptionId = typeof object.id === "string" ? object.id : "";
+    if (!stripeSubscriptionId) return false;
+    const subscription = this.store.findSubscriptionByStripeId(stripeSubscriptionId);
+    if (!subscription) return false;
+    if (subscription.status === "canceled") return true;
+    const now = this.now();
+    const canceledAt =
+      typeof object.canceled_at === "number" ? object.canceled_at * 1000 : now;
+    const updated = await this.store.updateSubscription(subscription.id, {
+      status: "canceled",
+      cancelAtPeriodEnd: false,
+      canceledAt,
+      ...(stripePeriodEnd(object) ? { currentPeriodEnd: stripePeriodEnd(object) } : {}),
+      updatedAt: now,
+    });
+    if (!updated) return false;
+    await this.store.appendEvent(
+      subscription.instanceId,
+      "subscription.canceled",
+      subscriptionView(updated),
+      stripeSubscriptionId,
+      now,
+    );
+    return true;
+  }
+
+  /**
+   * Stop a subscription at the end of the period it has already paid for.
+   * Cancelling immediately would take away time the member paid for.
+   */
+  async cancelSubscription(
+    instance: Instance,
+    subscriptionId: string,
+  ): Promise<SubscriptionView> {
+    const subscription = this.store.findSubscription(subscriptionId);
+    if (!subscription || subscription.instanceId !== instance.id) {
+      throw new BrokerError(404, "subscription_not_found", "Unknown subscription.");
+    }
+    if (subscription.status === "canceled") {
+      throw new BrokerError(
+        409,
+        "subscription_canceled",
+        "This subscription is already canceled.",
+      );
+    }
+    const account = this.store.findAccountByInstance(instance.id);
+    const remote = await this.stripe.updateSubscription(
+      subscription.stripeSubscriptionId,
+      { cancelAtPeriodEnd: true },
+      instance.chargeMode === "direct" ? account?.stripeAccountId : undefined,
+    );
+    const now = this.now();
+    const updated = await this.store.updateSubscription(subscription.id, {
+      cancelAtPeriodEnd: remote.cancel_at_period_end === true,
+      ...(remote.current_period_end
+        ? { currentPeriodEnd: remote.current_period_end * 1000 }
+        : {}),
+      updatedAt: now,
+    });
+    if (!updated) {
+      throw new BrokerError(404, "subscription_not_found", "Unknown subscription.");
+    }
+    await this.store.appendEvent(
+      instance.id,
+      "subscription.updated",
+      subscriptionView(updated),
+      undefined,
+      now,
+    );
+    return subscriptionView(updated);
+  }
+
+  subscriptionFor(instance: Instance, userRef: string): SubscriptionView | undefined {
+    const subscription = this.store.findMemberSubscription(instance.id, userRef, instance.livemode);
+    return subscription ? subscriptionView(subscription) : undefined;
+  }
+
+  listSubscriptions(instance: Instance): SubscriptionView[] {
+    return this.store
+      .listSubscriptions(instance.id)
+      .filter((subscription) => subscription.livemode === instance.livemode)
+      .map(subscriptionView);
   }
 
   // --- Refunds -------------------------------------------------------------
@@ -1236,6 +1539,19 @@ export class MarketplaceBroker {
           this.now(),
         );
         return { handled: true, duplicate: false };
+      }
+      case "invoice.paid": {
+        const handled = await this.handleInvoicePaid(object);
+        return { handled, duplicate: false };
+      }
+      case "customer.subscription.created":
+      case "customer.subscription.updated": {
+        const handled = await this.handleSubscriptionChanged(object);
+        return { handled, duplicate: false };
+      }
+      case "customer.subscription.deleted": {
+        const handled = await this.handleSubscriptionDeleted(object);
+        return { handled, duplicate: false };
       }
       case "account.updated":
       case "capability.updated": {

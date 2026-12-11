@@ -7,6 +7,7 @@ import {
   redactMailSecrets,
   resolveMailConfig,
   type MailConfig,
+  type MailLocaleLoader,
 } from "./settings.js";
 import { renderNotification } from "./templates.js";
 import { createSmtpTransport } from "./transport.js";
@@ -38,6 +39,11 @@ export type NotificationServiceOptions = {
   logger?: NotificationLogger | null;
   /** Credentials file used when `config` is omitted. */
   credentialsPath?: string;
+  /**
+   * Instance language for outgoing email, read on every send. The default
+   * resolver threads it into the mail config; a fixed `config` carries its own.
+   */
+  loadLocale?: MailLocaleLoader;
   /** Override the resolver entirely (tests, advanced embeddings). */
   loadConfig?: () => Promise<MailConfig>;
   /** Routing history for the dashboard; `null` disables recording. */
@@ -70,6 +76,7 @@ export class NotificationService {
   private readonly injectedTransport?: EmailTransport;
   private readonly logger: NotificationLogger | null;
   private readonly loadConfig: () => Promise<MailConfig>;
+  private localeLoader?: MailLocaleLoader;
   private deliveryLog?: NotificationDeliveryLog | null;
   private transport?: EmailTransport;
   private transportKey?: string;
@@ -79,12 +86,23 @@ export class NotificationService {
     this.injectedTransport = options.transport;
     this.logger = options.logger === undefined ? CONSOLE_LOGGER : options.logger;
     this.deliveryLog = options.deliveryLog;
+    this.localeLoader = options.loadLocale;
     this.loadConfig =
       options.loadConfig ??
       (() =>
         resolveMailConfig({
           credentialsPath: options.credentialsPath ?? NOTIFICATION_CREDENTIALS_PATH,
+          loadLocale: async () => (this.localeLoader ? this.localeLoader() : undefined),
         }));
+  }
+
+  /**
+   * Install the instance-language reader after construction. The server wires
+   * it to the admin setting once the store exists, so the shared service (used
+   * by password reset and invitations) follows a language change too.
+   */
+  setLocaleLoader(loader: MailLocaleLoader | undefined): void {
+    this.localeLoader = loader;
   }
 
   /** Share one history instance, for example once the server knows its path. */
@@ -214,6 +232,9 @@ export class NotificationService {
       const rendered = renderNotification(event, {
         recipientName,
         appUrl: config.appUrl,
+        // The instance language travels with the mail config: it is resolved
+        // per send, so an admin switch applies to the very next email.
+        ...(config.locale ? { locale: config.locale } : {}),
       });
       const message: EmailMessage = {
         to,
@@ -281,6 +302,7 @@ export function createNotificationService(
 
 let defaultService: NotificationService | undefined;
 let defaultDeliveryLog: NotificationDeliveryLog | null | undefined;
+let defaultLocaleLoader: MailLocaleLoader | undefined;
 
 /**
  * Attach the dashboard history to the shared service. Called once at boot with
@@ -293,9 +315,24 @@ export function setDefaultNotificationDeliveryLog(
   defaultService?.setDeliveryLog(log);
 }
 
+/**
+ * Attach the instance-language reader to the shared service. Called once at
+ * boot with the admin setting; routes that send account email through the
+ * convenience wrappers (password reset, invitations) then follow it.
+ */
+export function setDefaultNotificationLocaleLoader(
+  loader: MailLocaleLoader | undefined,
+): void {
+  defaultLocaleLoader = loader;
+  defaultService?.setLocaleLoader(loader);
+}
+
 function serviceFor(options?: NotificationServiceOptions): NotificationService {
   if (options) return new NotificationService(options);
-  defaultService ??= new NotificationService({ deliveryLog: defaultDeliveryLog ?? null });
+  defaultService ??= new NotificationService({
+    deliveryLog: defaultDeliveryLog ?? null,
+    loadLocale: () => (defaultLocaleLoader ? defaultLocaleLoader() : Promise.resolve(undefined)),
+  });
   return defaultService;
 }
 
