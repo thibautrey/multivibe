@@ -230,6 +230,26 @@ const TEMPLATES: {
       ctaUrl: billingUrl(context, data.ctaUrl),
     };
   },
+  billing_carry_over_enabled: (data, context) => {
+    const details: DetailRow[] = [];
+    if (data.planName) details.push({ label: "Your plan", value: plainText(data.planName) });
+    if (Number.isFinite(data.monthlyCreditUsd)) {
+      details.push({
+        label: "Monthly credit",
+        value: formatUsd(data.monthlyCreditUsd ?? 0),
+      });
+    }
+    return {
+      subject: "Your unused subscription credit now carries over",
+      preheader:
+        "Credit you do not spend this month is added to the next one, at no extra cost.",
+      heading: "Keep what you do not spend",
+      intro: `${greeting(context.recipientName)} your subscription now carries over the credit you leave unused. Whatever remains of this month's credit is added to the next month, and the price of your subscription does not change. While you spend that carried balance, your usual 5-hour and weekly limits do not apply; they resume once it is gone.`,
+      details,
+      ctaLabel: "See my credit",
+      ctaUrl: billingUrl(context, data.ctaUrl),
+    };
+  },
   topup_succeeded: (data, context) => {
     const amount = formatUsd(data.amountUsd);
     const details: DetailRow[] = [{ label: "Amount added", value: amount }];
@@ -659,6 +679,8 @@ function buildTemplate(
       return TEMPLATES.balance_low(event.data, context);
     case "topup_succeeded":
       return TEMPLATES.topup_succeeded(event.data, context);
+    case "billing_carry_over_enabled":
+      return TEMPLATES.billing_carry_over_enabled(event.data, context);
     case "credit_added":
       return TEMPLATES.credit_added(event.data, context);
     case "spend_limit_reached":

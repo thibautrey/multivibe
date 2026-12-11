@@ -184,6 +184,20 @@ test("every event renders its subject, USD amounts and escaped HTML", () => {
     },
     {
       event: {
+        type: "billing_carry_over_enabled",
+        data: { planName: "Pro", monthlyCreditUsd: 10 },
+      },
+      subject: "Your unused subscription credit now carries over",
+      expected: [
+        "Keep what you do not spend",
+        "Pro",
+        "$10.00",
+        "Monthly credit",
+        "does not change",
+      ],
+    },
+    {
+      event: {
         type: "spend_limit_reached",
         data: { limitUsd: 50, spentUsd: 50.75, periodLabel: "November 2026" },
       },

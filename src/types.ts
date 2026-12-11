@@ -667,6 +667,11 @@ export type PaymentsSettings = {
    * the next month's quota instead of expiring. Absent means disabled.
    */
   carryOverUnusedCredits?: boolean;
+  /**
+   * When the rollover was announced to members, epoch ms. Written when the
+   * administrator turns the option on, so the campaign is sent once.
+   */
+  carryOverAnnouncedAt?: number;
   /** Last broker outbox sequence applied to the local ledger. */
   lastEventCursor?: number;
   /** Last successful event sync. */
