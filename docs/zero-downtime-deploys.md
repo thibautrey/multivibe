@@ -85,3 +85,43 @@ takes traffic the same way.
 
 The `multivibe-proxy` container must never be recreated by a `compose down` of
 the old file: it lives in its own compose project (`multivibe-bg`).
+
+## Operating a migrated host
+
+- Deploy only with `deploy/bluegreen/deploy.sh`. The single-container `multivibe`
+  service in `docker-compose.yml` stays stopped on a migrated host: it wants the
+  same 1455 socket as the proxy, and if it ever started it would be a second
+  writer of `accounts.json`.
+- The proxy bind-mounts `docker-compose.bluegreen.yml` and `deploy/bluegreen/`
+  straight from the checkout, so the checkout has to stay on a branch that
+  carries them. Removing or replacing that directory while the proxy runs leaves
+  it holding a stale file handle (`open() "/etc/nginx/nginx.conf" failed (116:
+  Stale file handle)`); recreate the proxy instead of reloading it:
+
+  ```bash
+  docker compose -f docker-compose.bluegreen.yml up -d --no-deps \
+    --force-recreate multivibe-proxy
+  ```
+
+  A checkout to a branch without the deploy files is what took this instance
+  down for 12 minutes on 2026-12-11.
+- One rollout at a time: the alternate colour has to have exited before the next
+  one starts (`docker ps --filter name=multivibe`), otherwise the script stops on
+  "still running (the previous drain has not finished)".
+- After a reboot only the live colour comes back: the drained one was stopped and
+  exits on its own.
+
+## What a deploy has to prove
+
+Two measurements taken while the script runs are the evidence that the switch was
+cut-free:
+
+- a probe at about 10 requests per second against `/health` for the whole
+  rollout: every response 200, none above 1 s;
+- a download opened on the live colour *before* the switch: it must finish after
+  it, byte-identical to a fresh copy.
+
+Measured on the Unraid instance on 2026-12-11, in both directions
+(green→blue and blue→green): 3 016 and 1 763 requests, 100 % 200, worst response
+0.54 s / 0.67 s, and a 1.3 MB asset that completed 160 s after it started across
+the switch.
