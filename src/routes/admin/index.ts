@@ -2199,6 +2199,29 @@ export function createAdminRouter(options: AdminRoutesOptions) {
     return auth && auth.role !== "admin" ? auth.userId : undefined;
   };
 
+  /**
+   * A policy may only pin the provider accounts its own owner configured: a
+   * member policy the member's connections, a host policy the shared pool.
+   * Admins are not exempt — a host policy must never spend a member's
+   * provider quota, and a member policy must never borrow a peer's or the
+   * host's. Unknown ids are refused too: they could only resolve to an
+   * account this policy has no claim on.
+   */
+  const aliasAccountScopeDenied = async (
+    ownerId: string | undefined,
+    alias: ModelAlias,
+  ): Promise<string[]> => {
+    const accounts = await store.listAccounts();
+    const ownerOf = new Map(
+      accounts.map((account) => [account.id, account.ownerId ?? undefined]),
+    );
+    const denied = alias.rules
+      .flatMap((rule) => rule.candidates)
+      .flatMap((candidate) => candidate.accountIds ?? [])
+      .filter((accountId) => !ownerOf.has(accountId) || ownerOf.get(accountId) !== ownerId);
+    return [...new Set(denied)];
+  };
+
   router.get("/model-aliases", async (req, res) => {
     const auth = getAuth(req);
     const aliases = await store.listModelAliases();
@@ -2302,6 +2325,12 @@ export function createAdminRouter(options: AdminRoutesOptions) {
     }
     const errors = validateSmartAlias(alias);
     if (errors.length) return res.status(400).json({ error: errors[0], errors });
+    const foreignAccounts = await aliasAccountScopeDenied(owner, alias);
+    if (foreignAccounts.length) {
+      return res
+        .status(403)
+        .json({ error: "accounts_not_allowed", accountIds: foreignAccounts });
+    }
     if (owner) {
       const denied = await memberAliasModelsDenied(owner, alias);
       if (denied === null) return res.status(403).json({ error: "inactive_user" });
@@ -2345,6 +2374,12 @@ export function createAdminRouter(options: AdminRoutesOptions) {
     const candidate = migrateModelAlias({ ...current, ...patch, id: current.id });
     const errors = validateSmartAlias(candidate);
     if (errors.length) return res.status(400).json({ error: errors[0], errors });
+    const foreignAccounts = await aliasAccountScopeDenied(current.ownerId, candidate);
+    if (foreignAccounts.length) {
+      return res
+        .status(403)
+        .json({ error: "accounts_not_allowed", accountIds: foreignAccounts });
+    }
     if (current.ownerId) {
       const denied = await memberAliasModelsDenied(current.ownerId, candidate);
       if (denied === null) return res.status(403).json({ error: "inactive_user" });

@@ -277,9 +277,20 @@ export class SmartRoutingCoordinator extends EventEmitter {
 
   resources(model: string, alias = aliasFor(this.store, model)) {
     const accounts = this.store.getCachedAccounts();
+    // A policy only routes to the provider connections its own owner
+    // configured: a host policy stays on the shared pool, a member policy on
+    // that member's own accounts. The v1 edge enforces the same scope, so the
+    // preview here must not advertise an account the edge will never pick. A
+    // direct model name has no owning policy; the edge resolves it against the
+    // shared pool plus the caller's own accounts.
+    const inScope = alias
+      ? accounts.filter(
+          (account) => (account.ownerId ?? undefined) === (alias.ownerId ?? undefined),
+        )
+      : accounts;
     const overrides = new Map<string, NonNullable<RoutingCandidateConfig["capacityProfile"]>>();
     const entries = candidatesFor(alias, model).flatMap((candidate) =>
-      accounts
+      inScope
         .filter((account) => {
           if (candidate.provider && normalizeProvider(account) !== candidate.provider) return false;
           if (candidate.accountIds?.length && !candidate.accountIds.includes(account.id)) return false;

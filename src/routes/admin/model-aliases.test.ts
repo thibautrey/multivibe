@@ -35,6 +35,11 @@ const memberAlias: ModelAlias = {
 
 function fakeStore(initial: ModelAlias[]) {
   let aliases = structuredClone(initial);
+  const accounts = [
+    { id: "host-account", provider: "openai" },
+    { id: "sam-account", provider: "openai", ownerId: "usr_1" },
+    { id: "peer-account", provider: "openai", ownerId: "usr_2" },
+  ];
   const users: Record<string, Partial<User>> = {
     usr_1: {
       id: "usr_1",
@@ -70,6 +75,7 @@ function fakeStore(initial: ModelAlias[]) {
     },
     findUser: async (id: string) => users[id] as User | undefined,
     listUsers: async () => Object.values(users) as User[],
+    listAccounts: async () => structuredClone(accounts),
   } as unknown as AdminRoutesOptions["store"];
 }
 
@@ -241,5 +247,95 @@ test("a member can update their own policy", async () => {
     assert.equal(response.status, 200);
     const body = await response.json();
     assert.equal(body.modelAlias.enabled, false);
+  });
+});
+
+test("a host policy cannot pin a member's provider account", async () => {
+  await withServer("admin", undefined, [hostAlias], async (baseUrl) => {
+    const response = await fetch(`${baseUrl}/admin/model-aliases/coding`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        rules: [
+          {
+            id: "primary",
+            candidates: [{ model: "gpt-5.4", accountIds: ["host-account", "sam-account"] }],
+          },
+        ],
+      }),
+    });
+    assert.equal(response.status, 403);
+    const body = await response.json();
+    assert.equal(body.error, "accounts_not_allowed");
+    assert.deepEqual(body.accountIds, ["sam-account"]);
+  });
+});
+
+test("a member policy cannot pin the host pool or a peer's account", async () => {
+  await withServer("member", "usr_1", [memberAlias], async (baseUrl) => {
+    for (const accountIds of [["host-account"], ["peer-account"]]) {
+      const response = await fetch(`${baseUrl}/admin/model-aliases/sam-fast`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          rules: [{ id: "primary", candidates: [{ model: "gpt-5.4", accountIds }] }],
+        }),
+      });
+      assert.equal(response.status, 403, accountIds.join(","));
+      const body = await response.json();
+      assert.equal(body.error, "accounts_not_allowed");
+      assert.deepEqual(body.accountIds, accountIds);
+    }
+  });
+});
+
+test("a member policy may pin its own provider account", async () => {
+  await withServer("member", "usr_1", [memberAlias], async (baseUrl) => {
+    const response = await fetch(`${baseUrl}/admin/model-aliases/sam-fast`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        rules: [
+          { id: "primary", candidates: [{ model: "gpt-5.4", accountIds: ["sam-account"] }] },
+        ],
+      }),
+    });
+    assert.equal(response.status, 200);
+    const body = await response.json();
+    assert.deepEqual(body.modelAlias.rules[0].candidates[0].accountIds, ["sam-account"]);
+  });
+});
+
+test("an unknown account id is refused even on a host policy", async () => {
+  await withServer("admin", undefined, [hostAlias], async (baseUrl) => {
+    const response = await fetch(`${baseUrl}/admin/model-aliases/coding`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        rules: [{ id: "primary", candidates: [{ model: "gpt-5.4", accountIds: ["ghost"] }] }],
+      }),
+    });
+    assert.equal(response.status, 403);
+    const body = await response.json();
+    assert.deepEqual(body.accountIds, ["ghost"]);
+  });
+});
+
+test("a new host policy cannot be created around a member account", async () => {
+  await withServer("admin", undefined, [hostAlias], async (baseUrl) => {
+    const response = await fetch(`${baseUrl}/admin/model-aliases`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        schemaVersion: 2,
+        id: "host-sneaky",
+        rules: [
+          { id: "primary", candidates: [{ model: "gpt-5.4", accountIds: ["sam-account"] }] },
+        ],
+      }),
+    });
+    assert.equal(response.status, 403);
+    const body = await response.json();
+    assert.deepEqual(body.accountIds, ["sam-account"]);
   });
 });
