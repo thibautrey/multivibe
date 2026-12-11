@@ -194,6 +194,11 @@ import {
   renderSubscriptionOfferUnsubscribePage,
 } from "./subscription-nudge/unsubscribe.js";
 import {
+  optOutOfOptionalEmails,
+  renderOptionalEmailUnsubscribePage,
+  resubscribeToOptionalEmails,
+} from "./notifications/email-preferences.js";
+import {
   createRecapScheduler,
   createSerialQueue,
   type RecapReadiness,
@@ -1899,6 +1904,66 @@ app.post(
         renderSubscriptionOfferUnsubscribePage({
           status: user ? "done" : "invalid",
           token,
+        }),
+      );
+  },
+);
+/**
+ * Master unsubscribe: the footer link of every optional email lands here.
+ *
+ * Unlike the per-list links, the GET applies the change — the member asked for
+ * one click — and the page offers an undo button right below the confirmation.
+ * Mail clients that advertise RFC 8058 post `List-Unsubscribe=One-Click` to the
+ * same path with no intent, which also opts out.
+ */
+app.get("/unsubscribe/all", async (req, res) => {
+  const token = typeof req.query.token === "string" ? req.query.token : "";
+  const user = await optOutOfOptionalEmails(store, token);
+  unsubscribeHeaders(res);
+  // Answer in the instance language, like the email that carried the link.
+  const locale = (await loadEmailLocale()) ?? "en";
+  res
+    .status(user ? 200 : 404)
+    .type("html")
+    .send(
+      renderOptionalEmailUnsubscribePage({
+        status: user ? "unsubscribed" : "invalid",
+        token,
+        locale,
+      }),
+    );
+});
+
+app.post(
+  "/unsubscribe/all",
+  express.urlencoded({ extended: false, limit: "4kb" }),
+  async (req, res) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    // RFC 8058 posts to the same URL the header carried, token in the query;
+    // the page's own form posts it in the body.
+    const token =
+      typeof body.token === "string"
+        ? body.token
+        : typeof req.query.token === "string"
+          ? req.query.token
+          : "";
+    // A one-click post carries no token, only this marker; the button on the
+    // page carries `intent`. Anything else is treated as an opt-out.
+    const oneClick = typeof body["List-Unsubscribe"] === "string";
+    const undo = !oneClick && body.intent === "resubscribed";
+    const user = undo
+      ? await resubscribeToOptionalEmails(store, token)
+      : await optOutOfOptionalEmails(store, token);
+    unsubscribeHeaders(res);
+    const locale = (await loadEmailLocale()) ?? "en";
+    res
+      .status(user ? 200 : 404)
+      .type("html")
+      .send(
+        renderOptionalEmailUnsubscribePage({
+          status: user ? (undo ? "resubscribed" : "unsubscribed") : "invalid",
+          token,
+          locale,
         }),
       );
   },

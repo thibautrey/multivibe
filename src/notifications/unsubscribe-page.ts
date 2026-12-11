@@ -8,9 +8,13 @@ import { escapeHtml } from "./templates.js";
  * caller supplies the copy; the shell only escapes it and sets the document
  * metadata (no scripts, no external resources).
  */
-export function unsubscribePageShell(title: string, body: string): string {
+export function unsubscribePageShell(
+  title: string,
+  body: string,
+  lang = "en",
+): string {
   return `<!doctype html>
-<html lang="en">
+<html lang="${escapeHtml(lang)}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
