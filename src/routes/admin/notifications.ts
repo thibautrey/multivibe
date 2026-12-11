@@ -19,7 +19,15 @@ import {
   type GoogleFetch,
 } from "../../notifications/google.js";
 import { smtpConfigFromEnv, type SmtpConfig } from "../../notifications/config.js";
-import { resolveMailConfig } from "../../notifications/settings.js";
+import {
+  resolveMailConfig,
+  type MailLocaleLoader,
+} from "../../notifications/settings.js";
+import {
+  EMAIL_LOCALES,
+  normalizeEmailLocale,
+  type EmailLocale,
+} from "../../notifications/i18n.js";
 import { createNotificationService } from "../../notifications/service.js";
 import type { NotificationDeliveryLog } from "../../notifications/deliveries.js";
 import {
@@ -40,7 +48,12 @@ import {
  */
 
 export type AdminNotificationsOptions = {
-  store: Pick<AccountStore, "findUser">;
+  /**
+   * The instance language lives in the workspace settings, so the panel can
+   * read and save it here next to the delivery settings it applies to.
+   */
+  store: Pick<AccountStore, "findUser"> &
+    Partial<Pick<AccountStore, "getSettings" | "patchSettings">>;
   credentialsPath: string;
   /** Public dashboard origin (`MULTIVIBE_PUBLIC_URL`), when configured. */
   publicBaseUrl?: string;
@@ -54,6 +67,8 @@ export type AdminNotificationsOptions = {
   center?: NotificationCenter;
   /** Environment SMTP settings; production reads `process.env` at boot. */
   env?: SmtpConfig;
+  /** Instance language reader for the test email; absent means English. */
+  loadLocale?: MailLocaleLoader;
   now?: () => number;
 };
 
@@ -157,11 +172,21 @@ async function statusPayload(req: express.Request, options: AdminNotificationsOp
           ready: enabled && Boolean(env.host && env.from),
         };
   const requested = cleanText(req.query.redirectUri, 2_000);
+  let language: EmailLocale = "en";
+  if (options.store.getSettings) {
+    try {
+      language = normalizeEmailLocale((await options.store.getSettings()).locale) ?? "en";
+    } catch {
+      // A store that cannot answer must not hide the delivery settings.
+      language = "en";
+    }
+  }
   return {
     notifications: {
       ...view,
       provider,
       enabled,
+      language: { current: language, available: EMAIL_LOCALES },
       redirectUri: absoluteHttpUrl(requested) ?? callbackUrl(req, options),
       effective,
       smtp: {
@@ -259,6 +284,17 @@ export function createAdminNotificationsRouter(
           if (secret) next.gmail!.clientSecret = secret;
         }
       }
+    }
+
+    // The instance language is a workspace setting, not a mail credential: it
+    // also drives the dashboard, so it is written through the store.
+    if ("language" in body) {
+      const requested = normalizeEmailLocale(body.language);
+      if (!requested) return res.status(400).json({ error: "invalid_language" });
+      if (!options.store.patchSettings) {
+        return res.status(503).json({ error: "settings_unavailable" });
+      }
+      await options.store.patchSettings({ locale: requested });
     }
 
     next.updatedAt = now();
@@ -416,6 +452,9 @@ export function createAdminNotificationsRouter(
     const config = await resolveMailConfig({
       credentialsPath: options.credentialsPath,
       appUrl: options.publicBaseUrl,
+      loadLocale: options.loadLocale,
+      // Same relay the panel reports on, not a second read of the environment.
+      ...(options.env ? { env: options.env } : {}),
     });
     const service = createNotificationService({
       loadConfig: async () => config,
