@@ -24,6 +24,10 @@ const EVENTS: NotificationEvent[] = [
   },
   { type: "test_email", data: {} },
   {
+    type: "billing_carry_over_enabled",
+    data: { planName: "Pro", monthlyCreditUsd: 10 },
+  },
+  {
     type: "spend_limit_reached",
     data: { limitUsd: 50, spentUsd: 50.4, periodLabel: "November 2026" },
   },
@@ -211,6 +215,10 @@ test("French subjects and calls to action are translated for every event", () =>
     topup_succeeded: ["Votre recharge MultiVibe a réussi", "Voir la facturation"],
     credit_added: ["Du crédit a été ajouté à votre compte MultiVibe", "Voir le crédit"],
     test_email: ["Vos notifications e-mail MultiVibe fonctionnent", "Ouvrir MultiVibe"],
+    billing_carry_over_enabled: [
+      "Votre crédit d'abonnement non consommé est désormais reporté",
+      "Voir mon crédit",
+    ],
     spend_limit_reached: [
       "Vous avez atteint votre plafond de dépenses MultiVibe",
       "Vérifier la facturation",
