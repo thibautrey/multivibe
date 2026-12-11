@@ -220,6 +220,11 @@ export class AccountStore {
   private dirty = false;
   private flushTimer: NodeJS.Timeout | null = null;
   private flushPromise: Promise<void> | null = null;
+  // Blue-green handover. Once another instance has taken over the public
+  // socket, this process must never rewrite the document again: a late flush
+  // would restore the members, credits and usage it still holds in memory and
+  // erase what the new instance wrote since the switch.
+  private handoverFrozen = false;
   // `mtime:size` of the document this process last read for the merge. The
   // merge only needs to run when the other writer changed the file.
   private mergedFileStamp: string | undefined;
@@ -379,7 +384,7 @@ export class AccountStore {
   }
 
   private scheduleFlush() {
-    if (this.dirty && !this.flushTimer) {
+    if (this.dirty && !this.flushTimer && !this.handoverFrozen) {
       this.flushTimer = setTimeout(() => {
         this.flushTimer = null;
         // One write per tick. Traffic keeps the document dirty (every trace
@@ -494,14 +499,50 @@ export class AccountStore {
   }
 
   /**
+   * Stop writing the account document so another instance can own it.
+   *
+   * A blue-green deploy starts the new colour, then switches the public socket
+   * to it while the old colour keeps answering the requests it already
+   * accepted. Two processes rewriting the whole document would each erase the
+   * other's work, so the outgoing colour flushes what it has and then freezes:
+   * it still serves its drain, but never touches the file again.
+   *
+   * `unsavedMutations` says whether something arrived that could not be
+   * written before the freeze — the deploy keeps the drained document, so an
+   * operator can reconcile it, but nothing is silently overwritten.
+   */
+  async freezeForHandover(): Promise<{
+    frozen: boolean;
+    unsavedMutations: boolean;
+  }> {
+    if (this.handoverFrozen) {
+      return { frozen: true, unsavedMutations: this.dirty };
+    }
+    try {
+      await this.flushIfDirty();
+    } catch (error: any) {
+      this.lastFlushError = {
+        at: Date.now(),
+        message: error?.message ?? String(error),
+      };
+    }
+    this.handoverFrozen = true;
+    if (this.flushTimer) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = null;
+    }
+    return { frozen: true, unsavedMutations: this.dirty };
+  }
+
+  /**
    * Write the document at most once. Mutations that land while the write runs
    * stay dirty and are picked up by the next flush interval instead of
-   * triggering an immediate rewrite, so traffic cannot turn the flush into a
-   * continuous loop over a multi-MiB file.
+   * triggering a continuous loop over a multi-MiB file.
    */
   private flushOnce(): Promise<void> {
     if (this.flushPromise) return this.flushPromise;
     if (!this.dirty) return Promise.resolve();
+    if (this.handoverFrozen) return Promise.resolve();
 
     const running: Promise<void> = this.writeDocument()
       .catch((error: any) => {
@@ -564,6 +605,7 @@ export class AccountStore {
       dirty: this.dirty,
       flushPending: Boolean(this.flushPromise || this.flushTimer),
       lastError: this.lastFlushError,
+      handoverFrozen: this.handoverFrozen,
     };
   }
 
