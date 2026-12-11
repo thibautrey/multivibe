@@ -96,8 +96,11 @@ test("GET /carbon/summary prices only configured runtimes and counts attempts on
     assert.equal(day.accounts[0].intensityDate, YESTERDAY);
     assert.equal(day.accounts[0].intensityEstimated, true);
     assert.equal(day.accounts[0].co2Grams, 500);
+    // Every token moved, prompt included: the denominator of a member's share.
     assert.equal(day.accounts[0].tokens, 1_000_000);
-    assert.equal(day.accounts[0].gramsPerMillionTokens, 500);
+    assert.equal(day.accounts[0].generatedTokens, 100_000);
+    // g/M is per million *generated* tokens: 500 g over 0.1M.
+    assert.equal(day.accounts[0].gramsPerMillionTokens, 5000);
     assert.equal(body.totals.allTokens, 7_000_000);
     assert.deepEqual(body.unconfigured.map((entry: any) => entry.accountId), ["openai-1"]);
     assert.equal(body.snapshots.latestDate, YESTERDAY);
@@ -153,9 +156,11 @@ test("a runtime measured in Wh per 1k tokens is priced from the tokens it served
     const day = body.days[0].accounts[0];
     assert.equal(day.basis, "tokens");
     assert.equal(day.tokens, 1_000_000);
-    assert.equal(day.energyKwh, 1.03);
-    assert.equal(day.co2Grams, 1.03 * 50);
-    assert.equal(day.gramsPerMillionTokens, 1.03 * 50);
+    // 100k generated tokens at 1.03 Wh/1k = 0.103 kWh; the prompt draws nothing.
+    assert.equal(day.generatedTokens, 100_000);
+    assert.equal(day.energyKwh, 0.103);
+    assert.equal(day.co2Grams, 0.103 * 50);
+    assert.equal(day.gramsPerMillionTokens, (0.103 * 50) / 0.1, "51.5 g per million generated");
     assert.equal(body.runtimes[0].whPerThousandTokens, 1.03);
     assert.equal(body.runtimes[0].energyKwhPerDay, null);
   }, undefined, [measured]);
