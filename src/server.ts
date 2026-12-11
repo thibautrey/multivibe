@@ -948,6 +948,23 @@ app.get("/health", (_req, res) =>
   }),
 );
 
+/**
+ * Blue-green handover (docs/zero-downtime-deploys.md). The colour that just
+ * stopped receiving new requests flushes its account document and then stops
+ * rewriting the file, so the colour now serving traffic is the only writer.
+ * The deploy calls this before letting the outgoing instance drain.
+ */
+app.post("/admin/drain", adminGuard, requireAdmin, async (_req, res) => {
+  const status = await store.freezeForHandover();
+  console.log(`store handover freeze: ${JSON.stringify(status)}`);
+  res.setHeader("cache-control", "no-store");
+  res.json({
+    ok: true,
+    ...status,
+    buildId: process.env.APP_BUILD_ID ?? "unknown",
+  });
+});
+
 app.head("/api/hello", (_req, res) => res.sendStatus(200));
 
 // Every operator surface below touches users, credentials, settings or payment
