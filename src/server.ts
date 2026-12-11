@@ -951,6 +951,16 @@ app.get("/health", (_req, res) =>
   }),
 );
 
+app.head("/api/hello", (_req, res) => res.sendStatus(200));
+
+// Every operator surface below touches users, credentials, settings or payment
+// state. One generous budget covers them all while the dashboard and the
+// menu-bar app keep polling.
+app.use(
+  "/admin",
+  rateLimit(ADMIN_RATE_LIMIT_OPTIONS),
+);
+
 /**
  * Blue-green handover (docs/zero-downtime-deploys.md). The colour that just
  * stopped receiving new requests flushes its account document and then stops
@@ -968,15 +978,6 @@ app.post("/admin/drain", adminGuard, requireAdmin, async (_req, res) => {
   });
 });
 
-app.head("/api/hello", (_req, res) => res.sendStatus(200));
-
-// Every operator surface below touches users, credentials, settings or payment
-// state. One generous budget covers them all while the dashboard and the
-// menu-bar app keep polling.
-app.use(
-  "/admin",
-  rateLimit(ADMIN_RATE_LIMIT_OPTIONS),
-);
 
 if (!MULTIVIBE_CONTROL_PLANE) {
   app.get("/admin/session", (req, res) => {
