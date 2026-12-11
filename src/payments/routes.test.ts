@@ -37,7 +37,9 @@ type Harness = {
   close: () => Promise<void>;
 };
 
-async function start(options: { publicBaseUrl?: string } = {}): Promise<Harness> {
+async function start(
+  options: { publicBaseUrl?: string; announceCarryOver?: () => Promise<unknown> } = {},
+): Promise<Harness> {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "multivibe-payments-routes-"));
   const store = new AccountStore(path.join(dir, "accounts.json"));
   await store.init();
@@ -72,6 +74,7 @@ async function start(options: { publicBaseUrl?: string } = {}): Promise<Harness>
       store,
       payments: service,
       ...(options.publicBaseUrl ? { publicBaseUrl: options.publicBaseUrl } : {}),
+      ...(options.announceCarryOver ? { announceCarryOver: options.announceCarryOver } : {}),
     }),
   );
   app.use("/admin/billing", createBillingRouter({ store, payments: service }));
@@ -141,6 +144,51 @@ test("admin payments settings validate packs and keep member routes scoped", asy
     });
     assert.equal(saved.status, 200);
     assert.equal(((await saved.json()) as any).settings.packs[0].id, "pack_20");
+  } finally {
+    await harness.close();
+  }
+});
+
+test("turning the credit rollover on announces it once", async () => {
+  let announcements = 0;
+  const harness = await start({
+    announceCarryOver: async () => {
+      announcements += 1;
+    },
+  });
+  try {
+    const patch = (value: boolean) =>
+      fetch(`${harness.baseUrl}/admin/payments/settings`, {
+        method: "PATCH",
+        headers: { ...admin(), "content-type": "application/json" },
+        body: JSON.stringify({ carryOverUnusedCredits: value }),
+      });
+
+    const enabled = await patch(true);
+    assert.equal(enabled.status, 200);
+    assert.equal(((await enabled.json()) as any).settings.carryOverUnusedCredits, true);
+    // The campaign is fired without blocking the response.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(announcements, 1);
+
+    // Saving the same value again is not a new announcement.
+    await patch(true);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(announcements, 1);
+
+    const invalid = await fetch(`${harness.baseUrl}/admin/payments/settings`, {
+      method: "PATCH",
+      headers: { ...admin(), "content-type": "application/json" },
+      body: JSON.stringify({ carryOverUnusedCredits: "yes" }),
+    });
+    assert.equal(invalid.status, 400);
+    assert.equal(((await invalid.json()) as any).error, "invalid_carry_over");
+
+    // Turning it back on after an off period is a new announcement.
+    await patch(false);
+    await patch(true);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(announcements, 2);
   } finally {
     await harness.close();
   }
@@ -340,6 +388,81 @@ test("onboarding prefers the configured public URL over the request host", async
       harness.broker.onboarding.at(-1)?.refreshUrl,
       "https://instance.test/?tab=payments&connect=refresh",
     );
+  } finally {
+    await harness.close();
+  }
+});
+
+
+test("a member subscribes, reads and cancels through the billing routes", async () => {
+  const harness = await start();
+  try {
+    await harness.store.patchSettings({
+      subscriptionPlans: [
+        {
+          id: "pro",
+          name: "Pro",
+          priceUsd: 19,
+          fiveHour: { creditUsd: 5 },
+          week: { creditUsd: 25 },
+        },
+      ],
+    });
+    await harness.service.updateSettings({
+      connect: {
+        status: "active",
+        chargesEnabled: true,
+        payoutsEnabled: true,
+        requirementsDue: [],
+        updatedAt: NOW,
+      },
+    });
+    const member = { "x-role": "member", "x-user": "usr_1" };
+
+    const unauthorized = await fetch(`${harness.baseUrl}/admin/billing/subscribe`, {
+      method: "POST",
+      headers: { ...admin(), "content-type": "application/json" },
+      body: JSON.stringify({ planId: "pro" }),
+    });
+    assert.equal(unauthorized.status, 403);
+
+    const started = await fetch(`${harness.baseUrl}/admin/billing/subscribe`, {
+      method: "POST",
+      headers: { ...member, "content-type": "application/json" },
+      body: JSON.stringify({ planId: "pro" }),
+    });
+    assert.equal(started.status, 201);
+    const session = (await started.json()) as { url: string };
+    assert.match(session.url, /checkout\.stripe\.test/);
+
+    harness.broker.setSubscription({
+      id: "sub_routes",
+      userRef: "usr_1",
+      planRef: "pro",
+      status: "active",
+      cancelAtPeriodEnd: false,
+      currentPeriodEnd: NOW + 30 * 24 * 60 * 60 * 1000,
+      interval: "month",
+      amountCents: 1900,
+      currency: "EUR",
+      paidPeriods: 1,
+      createdAt: NOW,
+      updatedAt: NOW,
+    });
+
+    const read = await fetch(`${harness.baseUrl}/admin/billing/subscription`, { headers: member });
+    assert.equal(read.status, 200);
+    const current = (await read.json()) as { subscription: { id: string } };
+    assert.equal(current.subscription.id, "sub_routes");
+
+    const canceled = await fetch(`${harness.baseUrl}/admin/billing/subscription/cancel`, {
+      method: "POST",
+      headers: member,
+    });
+    assert.equal(canceled.status, 200);
+    const after = (await canceled.json()) as { subscription: { cancelAtPeriodEnd: boolean } };
+    assert.equal(after.subscription.cancelAtPeriodEnd, true);
+    assert.deepEqual(harness.broker.cancelCalls, ["sub_routes"]);
   } finally {
     await harness.close();
   }

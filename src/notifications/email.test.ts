@@ -184,6 +184,20 @@ test("every event renders its subject, USD amounts and escaped HTML", () => {
     },
     {
       event: {
+        type: "billing_carry_over_enabled",
+        data: { planName: "Pro", monthlyCreditUsd: 10 },
+      },
+      subject: "Your unused subscription credit now carries over",
+      expected: [
+        "Keep what you do not spend",
+        "Pro",
+        "$10.00",
+        "Monthly credit",
+        "does not change",
+      ],
+    },
+    {
+      event: {
         type: "spend_limit_reached",
         data: { limitUsd: 50, spentUsd: 50.75, periodLabel: "November 2026" },
       },
@@ -370,7 +384,7 @@ test("the subscription offer renders the saving, plan and an unsubscribe footer"
         planName: "Starter",
         planPriceUsd: 5,
         savingsUsd: 25,
-        ctaUrl: "https://dash.example.test/?tab=pricing",
+        ctaUrl: "https://dash.example.test/?tab=billing",
         unsubscribeUrl:
           "https://dash.example.test/unsubscribe/subscription-offers?token=abc123",
       },
@@ -397,7 +411,7 @@ test("the subscription offer renders the saving, plan and an unsubscribe footer"
     assert.ok(rendered.text.includes(value), `text should include ${value}`);
   }
   assert.ok(
-    rendered.html.includes('href="https://dash.example.test/?tab=pricing"'),
+    rendered.html.includes('href="https://dash.example.test/?tab=billing"'),
   );
   assert.ok(rendered.html.includes("Unsubscribe from subscription offers"));
   assert.deepEqual(rendered.headers, {
@@ -425,7 +439,7 @@ test("the subscription offer renders the saving, plan and an unsubscribe footer"
   assert.ok(!escaped.html.includes("javascript:"));
   assert.equal(escaped.headers, undefined);
   // With no valid link the CTA opens the member's own pricing page.
-  assert.match(escaped.html, /https:\/\/app\.example\.test\/\?tab=pricing/);
+  assert.match(escaped.html, /https:\/\/app\.example\.test\/\?tab=billing/);
 });
 
 test("the yearly recap renders the year in review, its ranks and an unsubscribe footer", () => {

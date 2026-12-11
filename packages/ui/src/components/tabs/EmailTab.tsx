@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { ApiError } from "../../lib/api";
-import { useT } from "../../i18n";
+import { LOCALE_LABELS, useT, type Locale } from "../../i18n";
 import type { DashboardEmailNotifications, DashboardNotificationDelivery } from "../../types";
 
 type Api = (path: string, init?: RequestInit) => Promise<any>;
@@ -8,7 +8,7 @@ type Api = (path: string, init?: RequestInit) => Promise<any>;
 type Props = { api: Api };
 
 /** Settings cards are split into one section per delivery concern. */
-type EmailSection = "delivery" | "google" | "smtp" | "sent";
+type EmailSection = "delivery" | "language" | "google" | "smtp" | "sent";
 
 /**
  * Human labels for the delivery history. Unknown event types fall back to the
@@ -116,6 +116,9 @@ export function EmailTab({ api }: Props) {
   const tr = useT();
   const [data, setData] = useState<DashboardEmailNotifications | null>(null);
   const [draft, setDraft] = useState<Draft>(EMPTY);
+  // Instance language for outgoing email: the admin sets it once here and every
+  // template renders in it, English being the source language.
+  const [language, setLanguage] = useState<Locale>("en");
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
@@ -145,6 +148,7 @@ export function EmailTab({ api }: Props) {
       const next = (response?.notifications ?? null) as DashboardEmailNotifications | null;
       setData(next);
       setDraft(draftFrom(next));
+      setLanguage(next?.language?.current ?? "en");
       setError("");
     } catch (err) {
       setError(errorText(err, tr));
@@ -196,6 +200,8 @@ export function EmailTab({ api }: Props) {
   const redirectUri = data?.redirectUri ?? "";
   const locale = document.documentElement.lang || "en";
 
+  const savedLanguage = data?.language?.current ?? "en";
+
   const dirty = useMemo(() => {
     const base = draftFrom(data);
     return (
@@ -204,9 +210,10 @@ export function EmailTab({ api }: Props) {
       base.from !== draft.from ||
       base.replyTo !== draft.replyTo ||
       base.clientId !== draft.clientId ||
+      savedLanguage !== language ||
       draft.clientSecret.trim().length > 0
     );
-  }, [data, draft]);
+  }, [data, draft, language, savedLanguage]);
 
   const save = async (options: { quiet?: boolean } = {}): Promise<boolean> => {
     setBusy("save");
@@ -220,6 +227,7 @@ export function EmailTab({ api }: Props) {
           enabled: draft.enabled,
           from: draft.from,
           replyTo: draft.replyTo,
+          ...(savedLanguage !== language ? { language } : {}),
           gmail: {
             clientId: draft.clientId,
             // An empty secret keeps the stored one; the field is write-only.
@@ -230,6 +238,7 @@ export function EmailTab({ api }: Props) {
       const next = (response?.notifications ?? null) as DashboardEmailNotifications | null;
       setData(next);
       setDraft(draftFrom(next));
+      setLanguage(next?.language?.current ?? "en");
       if (!options.quiet) setNotice(tr("Email settings saved."));
       return true;
     } catch (err) {
@@ -325,6 +334,11 @@ export function EmailTab({ api }: Props) {
       id: "delivery",
       label: tr("Delivery settings"),
       description: ready ? tr("Ready") : tr("Needs setup"),
+    },
+    {
+      id: "language",
+      label: tr("Email language"),
+      description: LOCALE_LABELS[data?.language?.current ?? "en"],
     },
     {
       id: "google",
@@ -472,6 +486,53 @@ export function EmailTab({ api }: Props) {
                 onChange={(event) => setTestTo(event.target.value)}
               />
               <span className="field-help">{tr("The test email is sent to this address.")}</span>
+            </label>
+          </div>
+
+          <div className="inline">
+            <button className="btn" type="button" disabled={Boolean(busy) || !dirty} onClick={() => void save()}>
+              {busy === "save" ? tr("Saving…") : tr("Save settings")}
+            </button>
+            <button className="btn secondary" type="button" disabled={Boolean(busy)} onClick={() => void sendTest()}>
+              {busy === "test" ? tr("Sending…") : tr("Send a test email")}
+            </button>
+          </div>
+        </section>
+      )}
+
+      {section === "language" && (
+        <section
+          className="panel"
+          role="tabpanel"
+          id="email-settings-panel-language"
+          aria-labelledby="email-settings-tab-language"
+        >
+          <div className="section-split-header">
+            <div>
+              <h2>{tr("Email language")}</h2>
+              <p className="muted">
+                {tr("Every account email is written in the language of this instance: balance alerts, recaps, invitations and password resets. English is the source language; French is a full translation.")}
+              </p>
+            </div>
+          </div>
+
+          <div className="form-grid">
+            <label className="control-field">
+              <span className="control-label">{tr("Language")}</span>
+              <select
+                value={language}
+                disabled={Boolean(busy)}
+                onChange={(event) => setLanguage(event.target.value as Locale)}
+              >
+                {(data?.language?.available ?? ["en", "fr"]).map((code) => (
+                  <option key={code} value={code}>
+                    {LOCALE_LABELS[code]}
+                  </option>
+                ))}
+              </select>
+              <span className="field-help">
+                {tr("Applies to the next email sent, including the test email. Members still choose their own dashboard language.")}
+              </span>
             </label>
           </div>
 

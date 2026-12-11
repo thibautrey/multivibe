@@ -1476,11 +1476,18 @@ fn user_access(users: &[Value], user_id: &str) -> UserAccess {
     // the total spend to preserve the original behaviour.
     let allowance = quota.get("creditUsd").and_then(Value::as_f64);
     let wallet = user.get("walletUsd").and_then(Value::as_f64);
-    let credit_exhausted = (allowance.is_some() || wallet.is_some()) && {
+    // Unspent allowance carried from the previous period. It is a credit
+    // source of its own, spent before the period allowance, and while it lasts
+    // the plan windows are lifted.
+    let carry = user
+        .get("carryUsd")
+        .and_then(Value::as_f64)
+        .filter(|value| *value > 0.0);
+    let credit_exhausted = (allowance.is_some() || wallet.is_some() || carry.is_some()) && {
         // A counter from a previous period is already zero, so only a current
         // record can report its covered spend.
         let granted = covered.unwrap_or_else(|| allowance.map_or(cost, |limit| cost.min(limit)));
-        let allowance_exhausted = allowance.is_none_or(|limit| granted >= limit);
+        let allowance_exhausted = allowance.is_none_or(|limit| granted >= limit) && carry.is_none();
         let wallet_exhausted = wallet.is_none_or(|balance| balance <= 0.0);
         allowance_exhausted && wallet_exhausted
     };
@@ -1488,8 +1495,9 @@ fn user_access(users: &[Value], user_id: &str) -> UserAccess {
     {
         return UserAccess::Exhausted;
     }
-    // Subscription plans stack rolling windows on top of the usage quota.
-    if let Some(plan) = user.get("plan") {
+    // Subscription plans stack rolling windows on top of the usage quota. A
+    // carried balance suspends them until it is spent.
+    if let Some(plan) = user.get("plan").filter(|_| carry.is_none()) {
         if plan.get("mode").and_then(Value::as_str) == Some("subscription") {
             let window_usage = user.get("windowUsage").unwrap_or(&Value::Null);
             for window in plan
@@ -32709,6 +32717,38 @@ mod voice_router_tests {
         store.settings.voice_local_model = None;
         store.settings.voice_advanced_model = None;
         assert_eq!(voice_route_model(&store, &complex, &catalog, VOICE_MODEL), None);
+    }
+
+    #[test]
+    fn carried_credit_extends_the_allowance_and_lifts_the_windows() {
+        let period = quota_period_start("month", Utc::now()).to_rfc3339();
+        let access = |carry: f64| {
+            let users = vec![json!({
+                "id": "usr_1",
+                "status": "active",
+                "quota": { "period": "month", "creditUsd": 10.0 },
+                "usage": {
+                    "periodStart": period,
+                    "requests": 0,
+                    "tokens": 0,
+                    "costUsd": 10.0,
+                    "grantedCostUsd": 10.0
+                },
+                "plan": {
+                    "mode": "subscription",
+                    "windows": [{ "id": "week", "period": "week", "creditUsd": 5.0 }]
+                },
+                "windowUsage": {
+                    "week": { "startedAt": now_ms() - 60_000, "requests": 0, "tokens": 0, "costUsd": 5.0 }
+                },
+                "carryUsd": carry
+            })];
+            user_access(&users, "usr_1")
+        };
+        // Allowance spent and weekly window full: only the carried balance can
+        // still open the account, and while it lasts the window is lifted.
+        assert_eq!(access(1.5), UserAccess::Allowed);
+        assert_eq!(access(0.0), UserAccess::Exhausted);
     }
 
     #[test]

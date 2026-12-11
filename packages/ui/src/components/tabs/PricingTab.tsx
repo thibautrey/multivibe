@@ -15,6 +15,8 @@ type Props = {
   currentPlanName?: string;
   onManagePlans: () => void;
   onConfigurePrices: () => void;
+  /** The Payment page renders the plan cards itself and only embeds prices. */
+  showPlans?: boolean;
 };
 
 const money = (value: number) =>
@@ -93,6 +95,7 @@ export function PricingTab({
   currentPlanName,
   onManagePlans,
   onConfigurePrices,
+  showPlans = true,
 }: Props) {
   const t = useT();
   const api = useDashboardApi();
@@ -138,7 +141,7 @@ export function PricingTab({
     return <div className="panel pricing-loading" aria-busy="true"><p className="muted">{t("Loading prices…")}</p></div>;
   }
 
-  if (!plans.length && !rows.length) {
+  if ((!showPlans || !plans.length) && !rows.length) {
     return (
       <section className="panel pricing-empty">
         <h2>{t("No prices configured yet")}</h2>
@@ -155,7 +158,7 @@ export function PricingTab({
 
   return (
     <div className="pricing-sections">
-      {plans.length > 0 && (
+      {showPlans && plans.length > 0 && (
         <section className="pricing-plans" aria-labelledby="pricing-plans-title">
           <div className="section-split-header">
             <div>

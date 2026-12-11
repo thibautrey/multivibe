@@ -522,3 +522,223 @@ test("a late success corrects an auto-recharge that first looked failed", async 
     );
   assert.equal(succeeded.length, 1);
 });
+
+
+test("a paid subscription checkout activates one cancelable subscription", async () => {
+  const { broker, stripe, store } = setup();
+  const { instance } = await enrolled(broker);
+  const accountId = await onboarded(broker, stripe, instance);
+  const checkout = await broker.createCheckout(instance, {
+    amountCents: 1900,
+    kind: "subscription",
+    planRef: "plan_pro",
+    interval: "month",
+    userRef: "usr_sub",
+    successUrl: "https://instance.test/payment",
+  });
+  const session = stripe.markPaid(checkout.sessionId);
+  assert.ok(session.subscription);
+
+  const result = await broker.handleStripeEvent(
+    {
+      id: "evt_sub_checkout",
+      type: "checkout.session.completed",
+      account: accountId,
+      livemode: false,
+      data: {
+        object: {
+          id: checkout.sessionId,
+          payment_status: "paid",
+          subscription: session.subscription,
+        },
+      },
+    },
+    "connect",
+  );
+  assert.equal(result.handled, true);
+
+  const activated = broker.subscriptionFor(instance, "usr_sub");
+  assert.ok(activated);
+  assert.equal(activated.planRef, "plan_pro");
+  assert.equal(activated.status, "active");
+  assert.equal(activated.paidPeriods, 1);
+  assert.equal(activated.cancelAtPeriodEnd, false);
+  assert.ok(activated.currentPeriodEnd);
+
+  const types = broker.listEvents(instance.id, 0, 20).events.map((event) => event.type);
+  assert.deepEqual(types, ["payment.succeeded", "subscription.activated"]);
+
+  // Cancelling keeps the paid period: Stripe only stops the next renewal.
+  const canceled = await broker.cancelSubscription(instance, activated.id);
+  assert.equal(canceled.cancelAtPeriodEnd, true);
+  assert.equal(stripe.subscriptionUpdates.at(-1)?.cancelAtPeriodEnd, true);
+  const stored = store.findSubscription(activated.id);
+  assert.equal(stored?.status, "active");
+  assert.equal(stored?.cancelAtPeriodEnd, true);
+});
+
+test("a renewal invoice extends the period once and is never the checkout invoice", async () => {
+  const { broker, stripe, store } = setup();
+  const { instance } = await enrolled(broker);
+  const accountId = await onboarded(broker, stripe, instance);
+  const checkout = await broker.createCheckout(instance, {
+    amountCents: 1900,
+    kind: "subscription",
+    planRef: "plan_pro",
+    userRef: "usr_renew",
+    successUrl: "https://instance.test/payment",
+  });
+  const session = stripe.markPaid(checkout.sessionId);
+  const stripeSubscriptionId = session.subscription as string;
+  await broker.handleStripeEvent(
+    {
+      id: "evt_renew_checkout",
+      type: "checkout.session.completed",
+      account: accountId,
+      livemode: false,
+      data: {
+        object: {
+          id: checkout.sessionId,
+          payment_status: "paid",
+          subscription: stripeSubscriptionId,
+        },
+      },
+    },
+    "connect",
+  );
+
+  // The first invoice is the checkout itself; counting it would double the period.
+  const creation = await broker.handleStripeEvent(
+    {
+      id: "evt_invoice_create",
+      type: "invoice.paid",
+      account: accountId,
+      livemode: false,
+      data: {
+        object: {
+          id: "in_create",
+          subscription: stripeSubscriptionId,
+          billing_reason: "subscription_create",
+          amount_paid: 1900,
+          currency: "eur",
+        },
+      },
+    },
+    "connect",
+  );
+  assert.equal(creation.handled, false);
+  assert.equal(broker.subscriptionFor(instance, "usr_renew")?.paidPeriods, 1);
+
+  const renewed = stripe.renewSubscription(stripeSubscriptionId);
+  const renewal = await broker.handleStripeEvent(
+    {
+      id: "evt_invoice_cycle",
+      type: "invoice.paid",
+      account: accountId,
+      livemode: false,
+      data: {
+        object: {
+          id: "in_cycle",
+          subscription: stripeSubscriptionId,
+          billing_reason: "subscription_cycle",
+          amount_paid: 1900,
+          currency: "eur",
+          hosted_invoice_url: "https://invoice.stripe.test/in_cycle",
+        },
+      },
+    },
+    "connect",
+  );
+  assert.equal(renewal.handled, true);
+
+  const after = broker.subscriptionFor(instance, "usr_renew");
+  assert.equal(after?.paidPeriods, 2);
+  assert.equal(after?.currentPeriodEnd, (renewed.current_period_end ?? 0) * 1000);
+
+  const renewalPayment = store
+    .listPayments(instance.id)
+    .find((payment) => payment.idempotencyKey === "renewal-in_cycle");
+  assert.equal(renewalPayment?.amountCents, 1900);
+  assert.equal(renewalPayment?.feeCents, 95);
+  assert.equal(renewalPayment?.kind, "subscription");
+  assert.ok(
+    broker.listEvents(instance.id, 0, 50).events.some((event) => event.type === "subscription.renewed"),
+  );
+});
+
+test("subscription state changes and deletion are scoped and idempotent", async () => {
+  const { broker, stripe } = setup();
+  const { instance } = await enrolled(broker);
+  const accountId = await onboarded(broker, stripe, instance);
+  const checkout = await broker.createCheckout(instance, {
+    amountCents: 1900,
+    kind: "subscription",
+    planRef: "plan_pro",
+    userRef: "usr_state",
+    successUrl: "https://instance.test/payment",
+  });
+  const session = stripe.markPaid(checkout.sessionId);
+  const stripeSubscriptionId = session.subscription as string;
+  await broker.handleStripeEvent(
+    {
+      id: "evt_state_checkout",
+      type: "checkout.session.completed",
+      account: accountId,
+      livemode: false,
+      data: { object: { id: checkout.sessionId, payment_status: "paid", subscription: stripeSubscriptionId } },
+    },
+    "connect",
+  );
+
+  const scheduled = await broker.handleStripeEvent(
+    {
+      id: "evt_state_updated",
+      type: "customer.subscription.updated",
+      account: accountId,
+      livemode: false,
+      data: {
+        object: {
+          id: stripeSubscriptionId,
+          status: "active",
+          cancel_at_period_end: true,
+          current_period_end: 1_800_000_000,
+        },
+      },
+    },
+    "connect",
+  );
+  assert.equal(scheduled.handled, true);
+  const afterUpdate = broker.subscriptionFor(instance, "usr_state");
+  assert.equal(afterUpdate?.cancelAtPeriodEnd, true);
+  assert.equal(afterUpdate?.currentPeriodEnd, 1_800_000_000 * 1000);
+
+  const ended = await broker.handleStripeEvent(
+    {
+      id: "evt_state_deleted",
+      type: "customer.subscription.deleted",
+      account: accountId,
+      livemode: false,
+      data: { object: { id: stripeSubscriptionId, status: "canceled", canceled_at: 1_800_000_000 } },
+    },
+    "connect",
+  );
+  assert.equal(ended.handled, true);
+  assert.equal(broker.subscriptionFor(instance, "usr_state"), undefined);
+
+  const replay = await broker.handleStripeEvent(
+    {
+      id: "evt_state_deleted",
+      type: "customer.subscription.deleted",
+      account: accountId,
+      livemode: false,
+      data: { object: { id: stripeSubscriptionId, status: "canceled" } },
+    },
+    "connect",
+  );
+  assert.equal(replay.duplicate, true);
+
+  await assert.rejects(
+    broker.cancelSubscription(instance, "sub_unknown"),
+    /Unknown subscription/,
+  );
+});
