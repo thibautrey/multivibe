@@ -47,15 +47,16 @@ function demoCarbon(now: number, demoAccounts: Array<{ id: string; provider?: st
     }))
     .sort((left, right) => left.gramsPerKwh - right.gramsPerKwh);
   const runtimes = [
-    { accountId: "demo-gpu-lab", provider: "openai-compatible", email: "rig@example.com", country: "fr", countryName: "France", basis: "daily-energy" as const, energyKwhPerDay: 9, whPerThousandTokens: null },
-    { accountId: "demo-gpu-office", provider: "openai-compatible", email: "office@example.com", country: "de", countryName: "Germany", basis: "daily-energy" as const, energyKwhPerDay: 3.5, whPerThousandTokens: null },
-    { accountId: "demo-gpu-measured", provider: "openai-compatible", email: "cluster@example.com", country: "se", countryName: "Sweden", basis: "tokens" as const, energyKwhPerDay: null, whPerThousandTokens: 1.03 },
+    { accountId: "demo-gpu-lab", provider: "openai-compatible", email: "rig@example.com", country: "fr", countryName: "France", basis: "daily-energy" as const, energyKwhPerDay: 9, whPerThousandTokens: null, host: "192.168.1.149" },
+    { accountId: "demo-gpu-office", provider: "openai-compatible", email: "office@example.com", country: "de", countryName: "Germany", basis: "daily-energy" as const, energyKwhPerDay: 3.5, whPerThousandTokens: null, host: "10.0.0.24" },
+    { accountId: "demo-gpu-measured", provider: "openai-compatible", email: "cluster@example.com", country: "se", countryName: "Sweden", basis: "tokens" as const, energyKwhPerDay: null, whPerThousandTokens: 1.03, host: "spark-1.lan" },
   ];
   const days = [6, 5, 4, 3, 2, 1, 0].map((offset) => {
     const date = dayKey(offset);
     const accounts = runtimes.map((runtime, index) => {
       const gramsPerKwh = DEMO_GRID_INTENSITY[runtime.country];
-      const tokens = Math.round(1_800_000 - offset * 120_000 + index * 240_000);
+      const generatedTokens = Math.round(120_000 - offset * 8_000 + index * 12_000);
+      const tokens = generatedTokens + Math.round(1_680_000 - offset * 112_000 + index * 228_000);
       const energyKwh = runtime.basis === "tokens"
         ? (tokens / 1000) * (runtime.whPerThousandTokens ?? 0) / 1000
         : runtime.energyKwhPerDay;
@@ -72,17 +73,20 @@ function demoCarbon(now: number, demoAccounts: Array<{ id: string; provider?: st
         intensityEstimated: offset === 0,
         co2Grams,
         tokens,
-        gramsPerMillionTokens: (co2Grams / tokens) * 1_000_000,
+        generatedTokens,
+        gramsPerMillionTokens: (co2Grams / generatedTokens) * 1_000_000,
         source: offset === 0 ? "snapshot" : "rollup",
       };
     });
     const co2Grams = accounts.reduce((sum, entry) => sum + entry.co2Grams, 0);
     const tokens = accounts.reduce((sum, entry) => sum + (entry.tokens ?? 0), 0);
+    const generatedTokens = accounts.reduce((sum, entry) => sum + entry.generatedTokens, 0);
     const energyKwh = accounts.reduce((sum, entry) => sum + entry.energyKwh, 0);
-    return { date, co2Grams, energyKwh, tokens, gramsPerMillionTokens: (co2Grams / tokens) * 1_000_000, accounts };
+    return { date, co2Grams, energyKwh, tokens, generatedTokens, gramsPerMillionTokens: (co2Grams / generatedTokens) * 1_000_000, accounts };
   });
   const co2Grams = days.reduce((sum, day) => sum + day.co2Grams, 0);
   const tokens = days.reduce((sum, day) => sum + day.tokens, 0);
+  const generatedTotal = days.reduce((sum, day) => sum + day.generatedTokens, 0);
   return {
     summary: {
       ok: true,
@@ -90,9 +94,38 @@ function demoCarbon(now: number, demoAccounts: Array<{ id: string; provider?: st
       from: days[0].date,
       to: days[days.length - 1].date,
       days,
-      totals: { co2Grams, energyKwh: days.reduce((sum, day) => sum + day.energyKwh, 0), tokens, allTokens: tokens * 3, gramsPerMillionTokens: (co2Grams / tokens) * 1_000_000 },
+      totals: { co2Grams, energyKwh: days.reduce((sum, day) => sum + day.energyKwh, 0), tokens, allTokens: tokens * 3, generatedTokens: generatedTotal, gramsPerMillionTokens: (co2Grams / generatedTotal) * 1_000_000 },
       runtimes,
-      unconfigured: demoAccounts.map((account) => ({ accountId: account.id, provider: account.provider, email: account.email, reason: "cloud-provider" })),
+      unconfigured: [
+        ...demoAccounts.map((account) => ({
+          accountId: account.id,
+          provider: account.provider,
+          email: account.email,
+          reason: "cloud-provider",
+        })),
+        // A local runtime that shares a priced machine, and one that still needs
+        // its own figure: both belong to the table, not to a dead empty state.
+        {
+          accountId: "demo-gpu-lab-router",
+          provider: "openai-compatible",
+          email: "router@example.com",
+          reason: "missing-energy",
+          host: "192.168.1.149",
+          country: "fr",
+          tokens: 2_400_000,
+          machineAccountId: "demo-gpu-lab",
+          machineLabel: "rig@example.com",
+        },
+        {
+          accountId: "demo-gpu-nas",
+          provider: "openai-compatible",
+          email: "nas@example.com",
+          reason: "missing-energy",
+          host: "nas.lan",
+          country: null,
+          tokens: 640_000,
+        },
+      ],
       snapshots: { latestDate: latest, missingIntensity: [] },
       status: { countries: countries.length, days: 30, latestDate: latest, refreshing: false },
     },

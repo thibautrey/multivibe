@@ -25,6 +25,9 @@ const REFRESH_MAX_POLLS = 120;
 
 type CarbonRange = (typeof RANGE_OPTIONS)[number];
 
+/** Inline editor state of one runtime that has no energy configured yet. */
+type RuntimeDraft = { country: string; basis: "daily" | "tokens"; value: string };
+
 type CarbonTabProps = {
   api: DashboardRequest;
   onNavigate?: (tab: Tab) => void;
@@ -50,6 +53,11 @@ export function CarbonTab({ api, onNavigate }: CarbonTabProps) {
   const [comparisonSaving, setComparisonSaving] = useState(false);
   const [comparisonNotice, setComparisonNotice] = useState("");
   const [comparisonError, setComparisonError] = useState("");
+  const [drafts, setDrafts] = useState<Record<string, RuntimeDraft>>({});
+  const [savingId, setSavingId] = useState("");
+  const [saveError, setSaveError] = useState("");
+  const [saveNotice, setSaveNotice] = useState("");
+  const [revealed, setRevealed] = useState<Record<string, boolean>>({});
   const pollTimer = useRef<number | null>(null);
 
   const load = useCallback(async (signal?: AbortSignal) => {
@@ -183,6 +191,52 @@ export function CarbonTab({ api, onNavigate }: CarbonTabProps) {
       return { ...current, models };
     });
 
+  const updateDraft = useCallback((accountId: string, patch: Partial<RuntimeDraft>) => {
+    setDrafts((current) => {
+      const currentDraft = current[accountId];
+      if (!currentDraft) return current;
+      return { ...current, [accountId]: { ...currentDraft, ...patch } };
+    });
+    setSaveError("");
+    setSaveNotice("");
+  }, []);
+
+  const saveRuntime = useCallback(
+    async (accountId: string) => {
+      const draft = drafts[accountId];
+      if (!draft) return;
+      const value = Number(draft.value.replace(",", "."));
+      if (!draft.country || !Number.isFinite(value) || value <= 0) return;
+      setSavingId(accountId);
+      setSaveError("");
+      setSaveNotice("");
+      try {
+        await api(`accounts/${encodeURIComponent(accountId)}`, {
+          method: "PATCH",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            carbon:
+              draft.basis === "tokens"
+                ? { country: draft.country, whPerThousandTokens: value }
+                : { country: draft.country, energyKwhPerDay: value },
+          }),
+        });
+        setDrafts((current) => {
+          const next = { ...current };
+          delete next[accountId];
+          return next;
+        });
+        setSaveNotice(t("Runtime saved. The next snapshot prices it."));
+        await load();
+      } catch (caught) {
+        setSaveError(caught instanceof Error ? caught.message : t("The runtime could not be saved."));
+      } finally {
+        setSavingId("");
+      }
+    },
+    [api, drafts, load, t],
+  );
+
   const saveComparisons = async () => {
     setComparisonSaving(true);
     setComparisonNotice("");
@@ -213,7 +267,47 @@ export function CarbonTab({ api, onNavigate }: CarbonTabProps) {
   const latestDate = summary?.snapshots?.latestDate ?? summary?.status?.latestDate;
   const totals = summary?.totals;
   const runtimes = summary?.runtimes ?? [];
-  const hasRuntimes = runtimes.length > 0;
+  // Every local runtime belongs in the table, priced or not: the empty state used
+  // to send the administrator to another page to discover them one by one.
+  const localUnpriced = useMemo(
+    () => (summary?.unconfigured ?? []).filter((entry) => entry.reason !== "cloud-provider"),
+    [summary],
+  );
+  const cloudUnpriced = useMemo(
+    () => (summary?.unconfigured ?? []).filter((entry) => entry.reason === "cloud-provider"),
+    [summary],
+  );
+  const localRuntimeCount = runtimes.length + localUnpriced.length;
+  const unpricedByMachine = useMemo(() => {
+    const byMachine = new Map<string, Array<{ accountId: string; provider: string | null; email?: string }>>();
+    for (const entry of localUnpriced) {
+      if (!entry.machineAccountId) continue;
+      const list = byMachine.get(entry.machineAccountId) ?? [];
+      list.push({ accountId: entry.accountId, provider: entry.provider, email: entry.email });
+      byMachine.set(entry.machineAccountId, list);
+    }
+    return byMachine;
+  }, [localUnpriced]);
+  // A runtime joins the table with its grid already chosen when it has one, and
+  // with the grid of the fleet otherwise: an instance usually sits in one country.
+  const dominantCountry = runtimes[0]?.country ?? "";
+  useEffect(() => {
+    if (!summary) return;
+    setDrafts((current) => {
+      let changed = false;
+      const next = { ...current };
+      for (const entry of localUnpriced) {
+        if (next[entry.accountId]) continue;
+        next[entry.accountId] = {
+          country: entry.country ?? dominantCountry,
+          basis: "daily",
+          value: "",
+        };
+        changed = true;
+      }
+      return changed ? next : current;
+    });
+  }, [summary, localUnpriced, dominantCountry]);
 
   return (
     <section className="carbon-page" aria-labelledby="carbon-eyebrow" aria-busy={loading}>
@@ -280,7 +374,9 @@ export function CarbonTab({ api, onNavigate }: CarbonTabProps) {
         <header className="carbon-section-heading">
           <div>
             <h3>{t("Self-hosted runtimes")}</h3>
-            <p>{t("Set the grid country and the daily energy estimate on each local runtime in Providers.")}</p>
+            <p>
+              {t("Every local runtime is listed here. Set its grid and one energy value to price it; cloud providers stay out because their grid is not ours.")}
+            </p>
           </div>
           {onNavigate && (
             <button type="button" className="btn secondary" onClick={() => onNavigate("accounts")}>
@@ -288,7 +384,11 @@ export function CarbonTab({ api, onNavigate }: CarbonTabProps) {
             </button>
           )}
         </header>
-        {hasRuntimes ? (
+        {localRuntimeCount === 0 ? (
+          <p className="carbon-empty">
+            {t("No local runtime yet. Add an OpenAI-compatible runtime under Providers and its grid appears here.")}
+          </p>
+        ) : (
           <div className="carbon-table-wrap">
             <table className="carbon-table">
               <thead>
@@ -310,11 +410,19 @@ export function CarbonTab({ api, onNavigate }: CarbonTabProps) {
                     total && total.generatedTokens > 0 ? (total.co2Grams / total.generatedTokens) * 1_000_000 : null;
                   const averageCo2Grams = total ? total.co2Grams / dayCount : null;
                   const day = summary?.days.at(-1)?.accounts.find((entry) => entry.accountId === runtime.accountId);
+                  const siblings = unpricedByMachine.get(runtime.accountId) ?? [];
                   return (
                     <tr key={runtime.accountId}>
                       <td>
                         <strong>{runtimeLabel(runtime)}</strong>
-                        <small>{runtime.provider ?? t("Custom runtime")}</small>
+                        <small>{runtime.host ?? runtime.provider ?? t("Custom runtime")}</small>
+                        {siblings.length > 0 && (
+                          <small className="carbon-shared-host">
+                            {siblings.length === 1
+                              ? t("Also counts {runtime} on this machine", { runtime: runtimeLabel(siblings[0]) })
+                              : t("Also counts {count} runtimes on this machine", { count: siblings.length })}
+                          </small>
+                        )}
                       </td>
                       <td>{t(runtime.countryName)}</td>
                       <td>
@@ -333,28 +441,113 @@ export function CarbonTab({ api, onNavigate }: CarbonTabProps) {
                     </tr>
                   );
                 })}
+                {localUnpriced.map((entry) => {
+                  const draft = drafts[entry.accountId];
+                  const saving = savingId === entry.accountId;
+                  const value = Number((draft?.value ?? "").replace(",", "."));
+                  const canSave = Boolean(draft?.country) && Number.isFinite(value) && value > 0;
+                  return (
+                    <tr key={entry.accountId} className="carbon-runtime-pending">
+                      <td>
+                        <strong>{runtimeLabel(entry)}</strong>
+                        <small>{entry.host ?? entry.provider ?? t("Custom runtime")}</small>
+                        {entry.machineAccountId && entry.machineLabel && (
+                          <small className="carbon-shared-host">
+                            {t("Already counted with {runtime}", { runtime: entry.machineLabel })}
+                          </small>
+                        )}
+                      </td>
+                      <td>
+                        {draft ? (
+                          <select
+                            aria-label={t("Grid")}
+                            value={draft.country}
+                            disabled={saving}
+                            onChange={(event) => updateDraft(entry.accountId, { country: event.target.value })}
+                          >
+                            <option value="">{t("Select a grid")}</option>
+                            {CARBON_COUNTRY_OPTIONS.map((country) => (
+                              <option key={country.code} value={country.code}>
+                                {t(country.name)}
+                              </option>
+                            ))}
+                          </select>
+                        ) : (
+                          "—"
+                        )}
+                      </td>
+                      <td>
+                        {entry.machineAccountId && !revealed[entry.accountId] ? (
+                          <button
+                            type="button"
+                            className="btn secondary carbon-reveal"
+                            onClick={() => setRevealed((current) => ({ ...current, [entry.accountId]: true }))}
+                          >
+                            {t("Set its own value")}
+                          </button>
+                        ) : draft ? (
+                          <div className="carbon-runtime-editor">
+                            <select
+                              aria-label={t("Energy basis")}
+                              value={draft.basis}
+                              disabled={saving}
+                              onChange={(event) =>
+                                updateDraft(entry.accountId, { basis: event.target.value === "tokens" ? "tokens" : "daily" })
+                              }
+                            >
+                              <option value="daily">{t("Daily energy (kWh/day)")}</option>
+                              <option value="tokens">{t("Wh per 1k tokens")}</option>
+                            </select>
+                            <input
+                              type="number"
+                              min="0"
+                              step={draft.basis === "daily" ? "0.001" : "0.01"}
+                              inputMode="decimal"
+                              aria-label={draft.basis === "daily" ? t("Daily energy (kWh/day)") : t("Wh per 1k tokens")}
+                              placeholder={draft.basis === "daily" ? "2.3" : "1.03"}
+                              value={draft.value}
+                              disabled={saving}
+                              onChange={(event) => updateDraft(entry.accountId, { value: event.target.value })}
+                            />
+                            <button
+                              type="button"
+                              className="btn secondary"
+                              disabled={!canSave || saving}
+                              onClick={() => void saveRuntime(entry.accountId)}
+                            >
+                              {saving ? t("Saving…") : t("Save")}
+                            </button>
+                            {!entry.machineAccountId && (
+                              <small className="carbon-shared-host">
+                                {t("One runtime per machine carries its draw: leave this empty if another row already does.")}
+                              </small>
+                            )}
+                          </div>
+                        ) : (
+                          "—"
+                        )}
+                      </td>
+                      <td>—</td>
+                      <td>—</td>
+                      <td>—</td>
+                      <td>{formatTokenCount(entry.tokens ?? 0)}</td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
-        ) : (
-          <p className="carbon-empty">
-            {t("No runtime is configured for carbon accounting yet. Add a country and a daily energy estimate to a local or personal-cluster runtime.")}
-          </p>
         )}
-        {(summary?.unconfigured ?? []).length > 0 && (
+        {saveError && <p className="carbon-error" role="alert">{saveError}</p>}
+        {saveNotice && <p className="carbon-notice" role="status">{saveNotice}</p>}
+        {cloudUnpriced.length > 0 && (
           <details className="carbon-unconfigured">
-            <summary>{t("{count} providers without a grid estimate", { count: summary?.unconfigured.length ?? 0 })}</summary>
+            <summary>{t("{count} cloud providers stay out of the estimate", { count: cloudUnpriced.length })}</summary>
             <ul>
-              {(summary?.unconfigured ?? []).map((entry) => (
+              {cloudUnpriced.map((entry) => (
                 <li key={entry.accountId}>
                   <strong>{runtimeLabel(entry)}</strong>
-                  <span>
-                    {entry.reason === "cloud-provider"
-                      ? t("Cloud provider: no grid data available.")
-                      : entry.reason === "missing-country"
-                        ? t("Country missing.")
-                        : t("Daily energy estimate missing.")}
-                  </span>
+                  <span>{t("No grid data is available for a cloud provider.")}</span>
                 </li>
               ))}
             </ul>

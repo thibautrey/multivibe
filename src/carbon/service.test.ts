@@ -511,3 +511,67 @@ test("a day with no generation inside a range never stops the sweep", async () =
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("unpriced local runtimes carry their host, tokens and machine owner", async () => {
+  const dir = tempDir();
+  const service = serviceWith(dir);
+  try {
+    service.store.upsertIntensity({
+      country: "fr",
+      date: YESTERDAY,
+      gramsPerKwh: 40,
+      mixMwh: { nuclear: 1 },
+      generationMwh: 1,
+      unclassifiedMwh: 0,
+      intervalMinutes: 60,
+      source: "energy-charts",
+      methodology: "production-mix-lifecycle-factors-v1",
+      fetchedAt: NOW,
+    });
+    const priced: Account = {
+      ...runtime,
+      id: "embed",
+      email: "rig@example.test",
+      baseUrl: "http://192.168.1.149:8100",
+      carbon: { country: "fr", energyKwhPerDay: 2.326 },
+    };
+    const sibling: Account = {
+      ...runtime,
+      id: "router",
+      baseUrl: "http://192.168.1.149:8102",
+      carbon: { country: "fr" },
+    };
+    const lonely: Account = {
+      ...runtime,
+      id: "nas",
+      baseUrl: "nas.lan:9000",
+      carbon: {},
+    };
+    const cloud: Account = { id: "cloud", provider: "openai", accessToken: "x", enabled: true, location: "cloud" };
+    const summary = await service.summarize({
+      accounts: [priced, sibling, lonely, cloud],
+      days: [YESTERDAY],
+      tokens: new Map([
+        ["embed", new Map([[YESTERDAY, toks(50_000, 900_000)]])],
+        ["router", new Map([[YESTERDAY, toks(10_000, 120_000)]])],
+        ["nas", new Map([[YESTERDAY, toks(2_000, 40_000)]])],
+      ]),
+      persist: false,
+    });
+    assert.equal(summary.runtimes.length, 1);
+    assert.equal(summary.runtimes[0].host, "192.168.1.149", "the priced runtime names its machine");
+    const byId = new Map(summary.unconfigured.map((entry) => [entry.accountId, entry]));
+    assert.equal(byId.get("router")?.host, "192.168.1.149");
+    assert.equal(byId.get("router")?.machineAccountId, "embed", "the machine is already priced");
+    assert.equal(byId.get("router")?.machineLabel, "rig@example.test");
+    assert.equal(byId.get("router")?.tokens, 120_000);
+    assert.equal(byId.get("nas")?.host, "nas.lan", "a URL without a scheme still yields a host");
+    assert.equal(byId.get("nas")?.machineAccountId, undefined, "a machine of its own");
+    assert.equal(byId.get("nas")?.country ?? null, null, "no grid chosen yet");
+    assert.equal(byId.get("cloud")?.reason, "cloud-provider");
+    assert.equal(byId.get("cloud")?.host, undefined, "cloud providers are never grouped");
+  } finally {
+    service.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
