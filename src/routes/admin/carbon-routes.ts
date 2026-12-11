@@ -1,6 +1,7 @@
 import express from "express";
 import { CARBON_COUNTRIES } from "../../carbon/countries.js";
 import { CARBON_BENCHMARKS_SOURCE, CARBON_PROVIDER_BENCHMARKS } from "../../carbon/provider-benchmarks.js";
+import { tokensByAccountDay } from "../../carbon/token-history.js";
 import { parseCarbonComparisons } from "../../carbon/comparison.js";
 import { CARBON_METHODOLOGY } from "../../carbon/emission-factors.js";
 import type { CarbonService } from "../../carbon/service.js";
@@ -28,45 +29,10 @@ function isDateKey(value: unknown): value is string {
 }
 
 /**
- * Tokens served per account and per UTC day.
- *
- * One pass over the saved statistics history per day keeps this off the hot
- * request path and works with or without the analytics index. Attempts only:
- * a retried request must not count its prompt twice.
+ * Tokens a runtime served per day, from the aggregates of the closed days and a
+ * single scan of the day in progress. See `carbon/token-history`.
  */
-/**
- * Tokens a runtime served per day, split the way the carbon report needs it:
- * `total` attributes a machine's draw between the runtimes sharing it, while
- * `generated` (completion tokens) is what a measured Wh-per-1k-token figure and
- * a grams-per-million-token headline are expressed in.
- */
-export type AccountDayTokens = { total: number; generated: number };
-
-async function tokensByAccountDay(
-  traceManager: Pick<TraceManager, "readStatsHistoryRange">,
-  dates: string[],
-): Promise<Map<string, Map<string, AccountDayTokens>>> {
-  const byAccount = new Map<string, Map<string, AccountDayTokens>>();
-  for (const date of dates) {
-    const start = Date.parse(`${date}T00:00:00.000Z`);
-    if (!Number.isFinite(start)) continue;
-    const traces = await traceManager.readStatsHistoryRange(start, start + DAY_MS - 1);
-    for (const trace of traces) {
-      if (trace.traceKind && trace.traceKind !== "upstream-attempt") continue;
-      if (!trace.accountId) continue;
-      const prompt = Math.max(0, Number(trace.tokensInput) || 0);
-      const generated = Math.max(0, Number(trace.tokensOutput) || 0);
-      if (prompt + generated <= 0) continue;
-      const byDay = byAccount.get(trace.accountId) ?? new Map<string, AccountDayTokens>();
-      const day = byDay.get(date) ?? { total: 0, generated: 0 };
-      day.total += prompt + generated;
-      day.generated += generated;
-      byDay.set(date, day);
-      byAccount.set(trace.accountId, byDay);
-    }
-  }
-  return byAccount;
-}
+export type { AccountDayTokens } from "../../carbon/token-history.js";
 
 export function carbonRoutes(options: CarbonRoutesOptions) {
   const { service, store, traceManager } = options;
@@ -115,8 +81,12 @@ export function carbonRoutes(options: CarbonRoutesOptions) {
     const dates: string[] = [];
     for (let offset = days - 1; offset >= 0; offset -= 1) dates.push(shiftDateKey(today, -offset));
     const accounts = await store.listAccounts();
-    const tokens = await tokensByAccountDay(traceManager, dates);
-    const summary = await service.summarize({ accounts, days: dates, tokens });
+    const summary = await service.summarize({
+      accounts,
+      days: dates,
+      // Only resolved on a cache miss: a reload must not rescan the journal.
+      tokens: () => tokensByAccountDay({ traceManager, store: service.store, dates, today }),
+    });
     res.setHeader("cache-control", "no-store");
     res.json({ ok: true, methodology: CARBON_METHODOLOGY, status: service.status(), ...summary });
   });

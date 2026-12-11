@@ -223,8 +223,12 @@ export type CarbonServiceOptions = {
   log?: (message: string) => void;
 };
 
+/** How long a computed summary is reused before the traces are read again. */
+const SUMMARY_CACHE_TTL_MS = 30_000;
+
 export class CarbonService {
   readonly store: CarbonStore;
+  private summaryCache = new Map<string, { at: number; summary: CarbonSummary }>();
   private readonly client: CarbonFetchClient;
   private readonly now: () => number;
   private readonly backfillDays: number;
@@ -402,6 +406,7 @@ export class CarbonService {
       report.failed += result.failed.length;
     }
     report.finishedAt = this.now();
+    this.summaryCache.clear();
     this.lastRefresh = {
       finishedAt: report.finishedAt,
       stored: report.stored,
@@ -434,11 +439,27 @@ export class CarbonService {
   async summarize(input: {
     accounts: Account[];
     days: string[];
-    /** Tokens served per account per day, keyed `accountId` then `date`. */
-    tokens: Map<string, Map<string, { total: number; generated: number }>>;
+    /**
+     * Tokens served per account per day, keyed `accountId` then `date`. A
+     * function is only called on a cache miss, so a memoised report never pays
+     * for the journal scan.
+     */
+    tokens:
+      | Map<string, Map<string, { total: number; generated: number }>>
+      | (() => Promise<Map<string, Map<string, { total: number; generated: number }>>>);
     persist?: boolean;
   }): Promise<CarbonSummary> {
     const dates = input.days.slice().sort();
+    // The dashboard reloads this on every visit; the arithmetic over a month of
+    // rollups is cheap, but rebuilding it at each reload is not. A short-lived
+    // memo keeps the page instant without showing a stale day for long.
+    const cacheable = input.persist !== false;
+    const cacheKey = cacheable ? this.summaryCacheKey(dates, input.accounts) : "";
+    if (cacheable) {
+      const cached = this.summaryCache.get(cacheKey);
+      if (cached && this.now() - cached.at < SUMMARY_CACHE_TTL_MS) return cached.summary;
+    }
+    const tokenSource = typeof input.tokens === "function" ? await input.tokens() : input.tokens;
     const from = dates[0] ?? utcDateKey(this.now());
     const to = dates[dates.length - 1] ?? from;
     const today = utcDateKey(this.now());
@@ -446,7 +467,7 @@ export class CarbonService {
     const unconfigured: CarbonSummary["unconfigured"] = [];
     const tokensFor = (accountId: string) => {
       let sum = 0;
-      for (const day of input.tokens.get(accountId)?.values() ?? []) sum += Math.max(0, day.total);
+      for (const day of tokenSource.get(accountId)?.values() ?? []) sum += Math.max(0, day.total);
       return sum;
     };
     for (const account of input.accounts) {
@@ -527,14 +548,14 @@ export class CarbonService {
     const days: CarbonSummaryDay[] = [];
     const missingIntensity: Array<{ accountId: string; date: string }> = [];
     let allTokens = 0;
-    for (const [accountId, byDay] of input.tokens) {
+    for (const [accountId, byDay] of tokenSource) {
       void accountId;
       for (const day of byDay.values()) allTokens += Math.max(0, day.total);
     }
     for (const date of dates) {
       const accountDays: CarbonSummaryAccountDay[] = [];
       for (const runtime of runtimes) {
-        const counted = input.tokens.get(runtime.accountId)?.get(date);
+        const counted = tokenSource.get(runtime.accountId)?.get(date);
         const tokenTotal = counted ? counted.total : null;
         const tokenGenerated = counted ? counted.generated : null;
         // Energy of the day: configured, or the generated tokens × the efficiency.
@@ -647,7 +668,7 @@ export class CarbonService {
     const totalEnergy = days.reduce((sum, day) => sum + day.energyKwh, 0);
     const totalTokens = days.reduce((sum, day) => sum + day.tokens, 0);
     const totalGenerated = days.reduce((sum, day) => sum + day.generatedTokens, 0);
-    return {
+    const summary: CarbonSummary = {
       from,
       to,
       days,
@@ -666,6 +687,27 @@ export class CarbonService {
         missingIntensity: missingIntensity.slice(0, 50),
       },
     };
+    if (cacheable) {
+      // Bounded: an instance does not serve many ranges, and a signature change
+      // makes the previous entries unreachable.
+      if (this.summaryCache.size > 12) this.summaryCache.clear();
+      this.summaryCache.set(cacheKey, { at: this.now(), summary });
+    }
+    return summary;
+  }
+
+  /** Two calls describe the same report when the days and the runtimes match. */
+  private summaryCacheKey(dates: string[], accounts: Account[]): string {
+    const signature = accounts
+      .map((account) => `${account.id}:${JSON.stringify(account.carbon ?? null)}`)
+      .sort()
+      .join(",");
+    return `${dates[0] ?? ""}|${dates[dates.length - 1] ?? ""}|${dates.length}|${signature}`;
+  }
+
+  /** Forget the memo: a snapshot run or a settings change makes it stale. */
+  invalidateSummaryCache() {
+    this.summaryCache.clear();
   }
 
   /**

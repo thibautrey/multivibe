@@ -575,3 +575,43 @@ test("unpriced local runtimes carry their host, tokens and machine owner", async
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("a summary is reused for a moment instead of recomputed", async () => {
+  const dir = tempDir();
+  let clock = NOW;
+  const service = serviceWith(dir, undefined, () => clock);
+  try {
+    service.store.upsertIntensity({
+      country: "fr",
+      date: YESTERDAY,
+      gramsPerKwh: 40,
+      mixMwh: { nuclear: 1 },
+      generationMwh: 1,
+      unclassifiedMwh: 0,
+      intervalMinutes: 60,
+      source: "energy-charts",
+      methodology: "production-mix-lifecycle-factors-v1",
+      fetchedAt: NOW,
+    });
+    const measured: Account = { ...runtime, id: "gpu-1", carbon: { country: "fr", energyKwhPerDay: 10 } };
+    const input = {
+      accounts: [measured],
+      days: [YESTERDAY],
+      tokens: new Map([["gpu-1", new Map([[YESTERDAY, toks(100_000, 1_000_000)]])]]),
+    };
+    const first = await service.summarize(input);
+    const second = await service.summarize(input);
+    assert.equal(second, first, "the same report object comes back from the memo");
+
+    clock = NOW + 31_000;
+    const third = await service.summarize(input);
+    assert.notEqual(third, first, "past the TTL the report is rebuilt");
+
+    service.invalidateSummaryCache();
+    const fourth = await service.summarize(input);
+    assert.notEqual(fourth, third, "a refresh clears the memo");
+  } finally {
+    service.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

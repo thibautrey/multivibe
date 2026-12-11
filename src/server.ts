@@ -58,7 +58,8 @@ import {
 import { MultivibeTeamSyncService } from "./team-sync.js";
 import { AccountStoreManagedEnrollmentInstaller, ManagedTeamEnrollmentService } from "./managed-team-enrollment.js";
 import { createAdminRouter } from "./routes/admin/index.js";
-import { CarbonService } from "./carbon/service.js";
+import { CarbonService, utcDateKey } from "./carbon/service.js";
+import { warmTokenHistory } from "./carbon/token-history.js";
 import { createAdminUsersRouter } from "./routes/admin/users.js";
 import { createPasswordResetRouter } from "./routes/password-reset.js";
 import { createAdminSubscriptionPlansRouter } from "./routes/admin/subscription-plans.js";
@@ -464,6 +465,20 @@ await Promise.all([
   traceManager.initialize(),
   moduleManager.initialize(),
 ]);
+// The carbon report prices a month of history: aggregate its closed days once,
+// in the background, so the dashboard never pays for the journal scan.
+void warmTokenHistory({
+  traceManager,
+  store: carbonService.store,
+  days: 90,
+  today: utcDateKey(),
+  log: (message) => console.log(message),
+}).catch((error: unknown) => {
+  console.warn(
+    "Carbon token warm-up failed",
+    error instanceof Error ? error.message : String(error),
+  );
+});
 /**
  * The Rust edge owns the trace journal, so its inference traces never reach
  * the in-process `onCompleted` observer. Reconcile member quota from the
