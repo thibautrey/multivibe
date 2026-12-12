@@ -2456,6 +2456,36 @@ export function createTraceManager(config: TraceManagerConfig) {
     return buildBucketTraceStats([...statsBuckets.values()].sort((a, b) => a.at - b.at), totalStored, sinceMs, untilMs);
   }
 
+  /**
+   * Distinct served models in a window. The carbon comparison form maps served
+   * models onto reference providers; asking for that list used to cost a whole
+   * 30-day stats report, while the hourly rollups answer it in milliseconds.
+   */
+  async function listServedModels(sinceMs?: number, untilMs?: number, limit = 200): Promise<string[]> {
+    if (analytics) {
+      const models = await readAnalytics<string[]>("models", { sinceMs, untilMs });
+      return (Array.isArray(models) ? models : []).slice(0, limit);
+    }
+    await syncExternalTraces();
+    const found = new Set<string>();
+    for (const bucket of statsBuckets.values()) {
+      if (typeof sinceMs === "number" && Number.isFinite(sinceMs) && bucket.at + HOUR_MS <= sinceMs) continue;
+      if (typeof untilMs === "number" && Number.isFinite(untilMs) && bucket.at > untilMs) continue;
+      for (const model of bucket.models.keys()) if (model) found.add(model);
+    }
+    return [...found].sort((left, right) => left.localeCompare(right)).slice(0, limit);
+  }
+
+  /**
+   * Per-account token totals for one window, from the hourly usage rollups.
+   * The carbon recap only needs these numbers; undefined when this instance has
+   * no analytics index, so the caller falls back to the raw journal scan.
+   */
+  const readAccountDayTokens = analytics
+    ? async (sinceMs: number, untilMs: number) =>
+        readAnalytics<Array<{ accountId: string; promptTokens: number; completionTokens: number }>>("account-tokens", { sinceMs, untilMs })
+    : undefined;
+
   async function queryModuleAnalytics(
     descriptors: readonly ModuleAnalyticsDescriptor[],
     filters: { sinceMs?: number; untilMs?: number; application?: string; projectId?: string; apiKeyId?: string; userId?: string } = {},
@@ -2721,6 +2751,8 @@ export function createTraceManager(config: TraceManagerConfig) {
     seedStatsHistoryIfMissing,
     compactTraceStorageIfNeeded,
     getTraceStats,
+    listServedModels,
+    readAccountDayTokens,
     getOutputTokensTotal,
     queryModuleAnalytics,
     appendTrace,

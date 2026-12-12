@@ -147,7 +147,7 @@ const RETENTION_BATCH = 2000;
 /** One retention sweep per hour at most, on the existing sync cadence. */
 const RETENTION_INTERVAL = HOUR;
 /** Result TTL per action: dashboards may read a few seconds behind the journal. */
-const CACHE_TTL_MS: Record<string, number> = { "module-analytics": 2000, stats: 3000, usage: 4000, sessions: 5000, turns: 1000 };
+const CACHE_TTL_MS: Record<string, number> = { "module-analytics": 2000, stats: 3000, usage: 4000, sessions: 5000, turns: 1000, models: 60_000, "account-tokens": 5000 };
 const CACHE_MAX_ENTRIES = 16;
 const encode = (value: unknown) => JSON.stringify(value, (_key, item) => item instanceof Map ? { $map: [...item] } : item);
 const decode = (value: string) => JSON.parse(value, (_key, item) => item && item.$map ? new Map(item.$map) : item);
@@ -1484,6 +1484,64 @@ export class TraceAnalyticsStore {
     return aggregateModuleAnalytics(this.range(args, extra), descriptors);
   }
 
+  /**
+   * Distinct models served in a window, read from the hourly model rollups.
+   * The carbon comparison form only needs the names and used to pay for a whole
+   * 30-day report to get them (seconds on a large index).
+   */
+  models(args: Filter): string[] {
+    const { firstFull, fullEnd, edge } = this.edgeAndHours(args);
+    const found = new Set<string>();
+    if (firstFull < fullEnd) {
+      for (const row of this.db.prepare("SELECT DISTINCT model FROM bucket_model_counters WHERE at>=? AND at<?").all(firstFull, fullEnd) as Array<{ model: string }>) {
+        if (row.model) found.add(String(row.model));
+      }
+      // Hours the column migration has not reached yet keep their models in the
+      // legacy JSON blob; once it is complete the rows above cover every hour.
+      if (!this.bucketColumnsComplete) {
+        for (const row of this.db.prepare("SELECT payload FROM buckets WHERE at>=? AND at<?").all(firstFull, fullEnd) as Array<{ payload: string }>) {
+          for (const model of decode(row.payload)?.models?.keys() ?? []) found.add(String(model));
+        }
+      }
+    }
+    // The two partial hours at the window edges live in the raw entries only.
+    for (const trace of edge) if (visible(trace) && trace.model) found.add(trace.model);
+    return [...found].sort((left, right) => left.localeCompare(right));
+  }
+
+  /**
+   * Prompt and completion tokens per account, from the hourly usage rollups.
+   * The carbon report needs one pair of numbers per runtime and day; reading the
+   * raw entries for that day materialises every trace across the worker boundary
+   * (~2 s on a production index) for the same eight numbers.
+   */
+  accountTokens(args: Filter): Array<{ accountId: string; promptTokens: number; completionTokens: number }> {
+    const { firstFull, fullEnd, edge } = this.edgeAndHours(args);
+    const totals = new Map<string, { promptTokens: number; completionTokens: number }>();
+    const add = (accountId: unknown, prompt: unknown, completion: unknown) => {
+      if (typeof accountId !== "string" || !accountId) return;
+      const row = totals.get(accountId) ?? { promptTokens: 0, completionTokens: 0 };
+      row.promptTokens += Math.max(0, Number(prompt) || 0);
+      row.completionTokens += Math.max(0, Number(completion) || 0);
+      totals.set(accountId, row);
+    };
+    if (firstFull < fullEnd) {
+      for (const row of this.db.prepare("SELECT payload FROM usage_buckets WHERE at>=? AND at<? ORDER BY at,key").iterate(firstFull, fullEnd) as Iterable<{ payload: string }>) {
+        const rollup = JSON.parse(row.payload);
+        if (!matches(rollup.meta ?? {}, args)) continue;
+        add(rollup.meta?.accountId, rollup.usage?.promptTokens, rollup.usage?.completionTokens);
+      }
+    }
+    // The two partial hours at the window edges only exist as raw entries.
+    for (const trace of edge) {
+      if (!attempt(trace)) continue;
+      add(trace.accountId, trace.tokensInput, trace.tokensOutput);
+    }
+    return [...totals.entries()]
+      .map(([accountId, row]) => ({ accountId, ...row }))
+      .sort((left, right) => left.accountId.localeCompare(right.accountId));
+  }
+
   usage(args: Filter) {
     const { firstFull, fullEnd, edge } = this.edgeAndHours(args);
     const global = createUsageAggregate();
@@ -1827,6 +1885,8 @@ export class TraceAnalyticsStore {
     }
     let value: any;
     if (action === "stats") value=this.stats(args);
+    else if (action === "models") value=this.models(args);
+    else if (action === "account-tokens") value=this.accountTokens(args);
     else if (action === "module-analytics") value=this.moduleAnalytics(args);
     else if (action === "usage") value=this.usage(args);
     else if (action === "sessions") value=this.sessions(args);

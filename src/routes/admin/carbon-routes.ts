@@ -5,7 +5,7 @@ import { tokensByAccountDay } from "../../carbon/token-history.js";
 import { parseCarbonComparisons } from "../../carbon/comparison.js";
 import { CARBON_METHODOLOGY } from "../../carbon/emission-factors.js";
 import type { CarbonService } from "../../carbon/service.js";
-import { shiftDateKey, utcDateKey } from "../../carbon/service.js";
+import { shiftDateKey } from "../../carbon/service.js";
 import type { AccountStore } from "../../store.js";
 import type { TraceManager } from "../../traces.js";
 
@@ -15,7 +15,7 @@ const MAX_DAYS = 120;
 type CarbonRoutesOptions = {
   service: CarbonService;
   store: AccountStore;
-  traceManager: Pick<TraceManager, "readStatsHistoryRange"> & Partial<Pick<TraceManager, "getTraceStats">>;
+  traceManager: Pick<TraceManager, "readStatsHistoryRange"> & Partial<Pick<TraceManager, "getTraceStats" | "listServedModels">>;
 };
 
 function parseDayCount(value: unknown, fallback: number): number {
@@ -77,7 +77,7 @@ export function carbonRoutes(options: CarbonRoutesOptions) {
 
   router.get("/summary", async (req, res) => {
     const days = parseDayCount(req.query.days, 30);
-    const today = utcDateKey();
+    const today = service.todayKey();
     const dates: string[] = [];
     for (let offset = days - 1; offset >= 0; offset -= 1) dates.push(shiftDateKey(today, -offset));
     const accounts = await store.listAccounts();
@@ -99,7 +99,7 @@ export function carbonRoutes(options: CarbonRoutesOptions) {
       dates = body.dates.map((value: unknown) => String(value ?? "").trim()).filter(isDateKey).slice(0, MAX_DAYS);
     } else if (body.days !== undefined) {
       const count = parseDayCount(body.days, 1);
-      const today = utcDateKey();
+      const today = service.todayKey();
       dates = [];
       for (let offset = 1; offset <= count; offset += 1) dates.push(shiftDateKey(today, -offset));
     }
@@ -120,15 +120,11 @@ export function carbonRoutes(options: CarbonRoutesOptions) {
   router.get("/comparisons", async (_req, res) => {
     const settings = await store.getSettings();
     let availableModels: string[] = [];
-    if (traceManager.getTraceStats) {
+    if (traceManager.listServedModels) {
       try {
-        const report = (await traceManager.getTraceStats(Date.now() - 30 * DAY_MS, Date.now())) as {
-          stats?: { models?: Array<{ model?: unknown }> };
-        };
-        const models = report.stats?.models ?? [];
-        availableModels = [
-          ...new Set(models.map((entry) => (typeof entry.model === "string" ? entry.model : "")).filter(Boolean)),
-        ].slice(0, 200);
+        // Names only: a full report over the same window costs seconds and the
+        // form maps one model at a time.
+        availableModels = (await traceManager.listServedModels(Date.now() - 30 * DAY_MS, Date.now(), 200)).slice(0, 200);
       } catch {
         availableModels = [];
       }

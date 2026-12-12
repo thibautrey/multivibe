@@ -260,6 +260,16 @@ export class CarbonService {
     return this;
   }
 
+  /**
+   * The day this service works on. Routes must take it from here, never from a
+   * bare `utcDateKey()`: the helper's default argument is the wall clock, so a
+   * route that forgets it prices a window that can differ from the service's own
+   * rollups across midnight (and a frozen-clock test goes red only on some days).
+   */
+  todayKey() {
+    return utcDateKey(this.now());
+  }
+
   start() {
     if (!this.autoRefresh || this.timer) return;
     const tick = () => {

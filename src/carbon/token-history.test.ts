@@ -90,6 +90,40 @@ test("the aggregate keeps every runtime of the day, prompt and generated apart",
   }
 });
 
+test("a day is read from the hourly rollups when the analytics index offers them", async () => {
+  const { dir, store } = tempStore();
+  try {
+    const calls: Array<[number, number]> = [];
+    const trace = {
+      calls: [] as string[],
+      async readStatsHistoryRange() {
+        throw new Error("the raw journal must not be read when rollups answer");
+      },
+      async readAccountDayTokens(sinceMs: number, untilMs: number) {
+        calls.push([sinceMs, untilMs]);
+        return [
+          { accountId: "gpu-1", promptTokens: 900, completionTokens: 100 },
+          // A runtime with no traffic that day stays out of the report.
+          { accountId: "gpu-idle", promptTokens: 0, completionTokens: 0 },
+        ];
+      },
+    };
+    const report = await tokensByAccountDay({ traceManager: trace, store, dates: [YESTERDAY, TODAY], today: TODAY, now: () => NOW });
+    assert.equal(calls.length, 2, "one window per day, today included");
+    assert.equal(calls[0][1] - calls[0][0], 86_399_999, "a whole UTC day");
+    assert.equal(report.get("gpu-1")?.get(YESTERDAY)?.total, 1000);
+    assert.equal(report.get("gpu-1")?.get(YESTERDAY)?.generated, 100);
+    assert.equal(report.has("gpu-idle"), false);
+    // The closed day is frozen, so the next report reads it from the aggregate.
+    calls.length = 0;
+    await tokensByAccountDay({ traceManager: trace, store, dates: [YESTERDAY, TODAY], today: TODAY, now: () => NOW });
+    assert.equal(calls.length, 1, "only the day in progress is asked again");
+  } finally {
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("the warm-up fills the window once and skips what is already known", async () => {
   const { dir, store } = tempStore();
   const messages: string[] = [];

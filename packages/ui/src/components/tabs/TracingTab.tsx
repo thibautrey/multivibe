@@ -303,7 +303,7 @@ function TracingTabContent(props: Props) {
     ...(carbonPane
       ? [{ id: "carbon" as const, label: t("Carbon footprint"), description: t("Grid intensity and runtime emissions") }]
       : []),
-    { id: "requests" as const, label: t("Requests"), description: tracePagination.total === 1 ? t("1 trace") : t("{count} traces", { count: tracePagination.total ?? 0 }) },
+    { id: "requests" as const, label: t("Requests"), description: (tracePagination.total ?? 0) > 0 ? (tracePagination.total === 1 ? t("1 trace") : t("{count} traces", { count: tracePagination.total ?? 0 })) : t("Recorded requests") },
   ];
 
   return (
