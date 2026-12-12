@@ -2471,6 +2471,30 @@ fn scoped_account_ids(ids: Vec<String>, scope: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// Whether this route can be served by a connection the caller owns.
+///
+/// A direct model call reaches the shared pool and the caller's own accounts,
+/// and it must prefer the caller's: their request spends their own plan instead
+/// of a host credential whose balance, quota and billing are someone else's.
+fn route_uses_caller_owned_account(
+    store: &StoreFile,
+    route: &RouteCandidate,
+    viewer: Option<&str>,
+) -> bool {
+    let Some(viewer) = viewer else {
+        return false;
+    };
+    let provider = route.provider.as_deref().unwrap_or_default();
+    store.accounts.iter().any(|account| {
+        account.enabled
+            && !is_retired_local_account(account)
+            && account.owner_id.as_deref() == Some(viewer)
+            && normalize_provider(account) == provider
+            && (route.account_ids.is_empty()
+                || route.account_ids.iter().any(|id| id == &account.id))
+    })
+}
+
 // Compatibility metadata is retained only to reject accounts created by the retired local engine.
 fn is_retired_local_account(account: &Account) -> bool {
     account.local_runtime.is_some()
@@ -3228,7 +3252,7 @@ fn routes_for_model_as(
     // connections, never a peer's.
     let scope = callable_account_scope(store, viewer);
     let account_ids = scoped_account_ids(account_ids_for_model(requested, catalog), &scope);
-    providers_for_model(requested, catalog)
+    let mut routes = providers_for_model(requested, catalog)
         .into_iter()
         .map(|provider| RouteCandidate {
             requested_model: requested.to_owned(),
@@ -3236,7 +3260,15 @@ fn routes_for_model_as(
             provider: Some(provider),
             account_ids: account_ids.clone(),
         })
-        .collect()
+        .collect::<Vec<_>>();
+    // Routes are attempted in order, so a caller's own connection has to come
+    // first: a model exposed by both the caller's ChatGPT plan and a host API
+    // key used to spend the shared key first, and the member's own subscription
+    // was never tried (their request failed on the host key's empty balance
+    // while their plan had full quota). Stable sort: the catalog order still
+    // decides among the routes that do not belong to the caller.
+    routes.sort_by_key(|route| !route_uses_caller_owned_account(store, route, viewer));
+    routes
 }
 
 fn payload_has_image(body: &Value) -> bool {
@@ -9588,6 +9620,12 @@ fn is_insufficient_quota_error(status: StatusCode, body: &str) -> bool {
     let body = body.to_ascii_lowercase();
     status == StatusCode::PAYMENT_REQUIRED
         || body.contains("insufficient_quota")
+        // OpenAI reports an exhausted API balance as 429 credit_balance_exhausted
+        // ("You have no credits remaining"), which used to fall through to the
+        // generic rate-limit path and rotate the request to an unrelated
+        // provider instead of surfacing an exhausted account.
+        || body.contains("credit_balance_exhausted")
+        || body.contains("no credits remaining")
         || body.contains("insufficient balance")
         || body.contains("insufficient credit")
         || body.contains("insufficient fund")
@@ -22210,6 +22248,59 @@ mod tests {
         let host = routes_for_model(&store, "gpt-5.4", "default", &catalog);
         assert_eq!(host.len(), 1);
         assert_eq!(host[0].account_ids, vec!["host".to_owned()]);
+    }
+
+    #[test]
+    fn direct_model_call_tries_the_callers_own_account_before_the_shared_pool() {
+        fn account(id: &str, provider: &str, owner: Option<&str>) -> Account {
+            Account {
+                id: id.to_owned(),
+                owner_id: owner.map(str::to_owned),
+                provider: Some(provider.to_owned()),
+                enabled: true,
+                access_token: format!("tok-{id}"),
+                ..Default::default()
+            }
+        }
+        let mut store = StoreFile::default();
+        store.accounts = vec![
+            account("host-key", "ai-sdk", None),
+            account("member-chatgpt", "openai", Some("usr_member")),
+        ];
+        let catalog = vec![json!({
+            "id": "gpt-6.2-sol",
+            "metadata": {
+                "provider_candidates": ["ai-sdk", "openai"],
+                "account_ids": ["host-key", "member-chatgpt"]
+            }
+        })];
+
+        // The member's own connection is attempted first, even though the
+        // catalog lists the shared API key first: routes run in order and the
+        // shared key may be dry or bill someone else.
+        let mine = routes_for_model_as(
+            &store,
+            "gpt-6.2-sol",
+            "default",
+            &catalog,
+            Some("usr_member"),
+        );
+        assert_eq!(mine.len(), 2);
+        assert_eq!(mine[0].provider.as_deref(), Some("openai"));
+        assert_eq!(mine[1].provider.as_deref(), Some("ai-sdk"));
+
+        // A caller with no own connection keeps the catalog order.
+        let host = routes_for_model(&store, "gpt-6.2-sol", "default", &catalog);
+        assert_eq!(host[0].provider.as_deref(), Some("ai-sdk"));
+    }
+
+    #[test]
+    fn an_exhausted_api_balance_reads_as_an_insufficient_quota_error() {
+        let body = r#"{"error":{"message":"You have no credits remaining. Add credits to continue using the API at https://platform.openai.com/settings/organization/billing/.","type":"rate_limit_error","param":null,"code":"credit_balance_exhausted"}}"#;
+        assert!(is_insufficient_quota_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            body
+        ));
     }
 
     #[test]
