@@ -58,7 +58,7 @@ async function withServer(
     "/admin/carbon",
     carbonRoutes({
       service,
-      store: { listAccounts: async () => accounts } as any,
+      store: { listAccounts: async () => accounts, getSettings: async () => ({}) } as any,
       traceManager: traceManagerOverride ?? {
         readStatsHistoryRange: async (sinceMs: number, untilMs: number) =>
           sinceMs <= NOW && untilMs >= NOW
@@ -165,6 +165,32 @@ test("a runtime measured in Wh per 1k tokens is priced from the tokens it served
     assert.equal(body.runtimes[0].whPerThousandTokens, 1.03);
     assert.equal(body.runtimes[0].energyKwhPerDay, null);
   }, undefined, [measured]);
+});
+
+test("the comparison form lists served models without building a report", async () => {
+  const asked: Array<{ sinceMs?: number; untilMs?: number }> = [];
+  const modelsOnly = {
+    readStatsHistoryRange: async () => [],
+    // A whole report over the same window used to answer this list; the route
+    // must ask for names only.
+    listServedModels: async (sinceMs?: number, untilMs?: number) => {
+      asked.push({ sinceMs, untilMs });
+      return ["gpt-6.1-sol", "qwen3-embedding-8b"];
+    },
+    getTraceStats: async () => {
+      throw new Error("a full report must not be built for the model list");
+    },
+  } as any;
+  await withServer(async (base) => {
+    const before = Date.now();
+    const body = await (await fetch(`${base}/carbon/comparisons`)).json();
+    const after = Date.now();
+    assert.deepEqual(body.availableModels, ["gpt-6.1-sol", "qwen3-embedding-8b"]);
+    assert.equal(asked.length, 1);
+    // A 30-day window that ends at request time, never an unbounded scan.
+    assert.equal(asked[0].untilMs! - asked[0].sinceMs!, 30 * 86_400_000);
+    assert.equal(asked[0].untilMs! >= before && asked[0].untilMs! <= after, true);
+  }, undefined, [runtime, cloud], modelsOnly);
 });
 
 test("a second dashboard load does not scan the journal again", async () => {

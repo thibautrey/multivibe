@@ -18,6 +18,14 @@ export type TokenHistoryTraceManager = {
       tokensOutput?: number;
     }>
   >;
+  /**
+   * Prompt and completion tokens per account over a window, from the hourly
+   * rollups. Optional: an instance without an analytics index pays for the raw
+   * scan below instead.
+   */
+  readAccountDayTokens?(sinceMs: number, untilMs: number): Promise<
+    Array<{ accountId: string; promptTokens: number; completionTokens: number }>
+  >;
 };
 
 /**
@@ -73,20 +81,36 @@ export async function tokensByAccountDay(input: {
   const scanDay = async (date: string): Promise<Array<{ accountId: string; total: number; generated: number }>> => {
     const start = dayStart(date);
     if (start === null) return [];
-    const traces = await traceManager.readStatsHistoryRange(start, start + DAY_MS - 1);
-    const dayRows = new Map<string, AccountDayTokens>();
-    for (const trace of traces) {
-      if (trace.traceKind && trace.traceKind !== "upstream-attempt") continue;
-      if (!trace.accountId) continue;
-      const prompt = Math.max(0, Number(trace.tokensInput) || 0);
-      const generated = Math.max(0, Number(trace.tokensOutput) || 0);
-      if (prompt + generated <= 0) continue;
-      const row = dayRows.get(trace.accountId) ?? { total: 0, generated: 0 };
-      row.total += prompt + generated;
-      row.generated += generated;
-      dayRows.set(trace.accountId, row);
-    }
-    const rows = [...dayRows.entries()].map(([accountId, row]) => ({ accountId, ...row }));
+    const end = start + DAY_MS - 1;
+    const rows = await (async () => {
+      // The hourly rollups already hold a per-account pair of token totals:
+      // asking them keeps a day's report to a handful of numbers instead of
+      // materialising every trace served that day.
+      if (traceManager.readAccountDayTokens) {
+        const totals = await traceManager.readAccountDayTokens(start, end);
+        return totals
+          .map((row) => ({
+            accountId: row.accountId,
+            total: Math.max(0, Number(row.promptTokens) || 0) + Math.max(0, Number(row.completionTokens) || 0),
+            generated: Math.max(0, Number(row.completionTokens) || 0),
+          }))
+          .filter((row) => Boolean(row.accountId) && row.total > 0);
+      }
+      const traces = await traceManager.readStatsHistoryRange(start, end);
+      const dayRows = new Map<string, AccountDayTokens>();
+      for (const trace of traces) {
+        if (trace.traceKind && trace.traceKind !== "upstream-attempt") continue;
+        if (!trace.accountId) continue;
+        const prompt = Math.max(0, Number(trace.tokensInput) || 0);
+        const generated = Math.max(0, Number(trace.tokensOutput) || 0);
+        if (prompt + generated <= 0) continue;
+        const row = dayRows.get(trace.accountId) ?? { total: 0, generated: 0 };
+        row.total += prompt + generated;
+        row.generated += generated;
+        dayRows.set(trace.accountId, row);
+      }
+      return [...dayRows.entries()].map(([accountId, row]) => ({ accountId, ...row }));
+    })();
     // Today is still moving: never freeze it.
     if (date < today) {
       store.saveDayTokens({ date, rows, capturedAt: now() });

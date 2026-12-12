@@ -7,6 +7,7 @@ import { tabVisibleForRole } from "./lib/tabAccess";
 import { AccountMenu } from "./components/ui/AccountMenu";
 import { AccountTab } from "./components/tabs/AccountTab";
 import { getRangeBounds } from "./lib/trace-range";
+import { TRACE_LIST_POLL_MS, TRACE_STATS_POLL_MS, activityDataNeed } from "./domain/activity-view";
 import { ModelsTab, type ModelsTabSection } from "./components/tabs/ModelsTab";
 import { PricingTab } from "./components/tabs/PricingTab";
 import { CarbonTab } from "./components/tabs/CarbonTab";
@@ -388,6 +389,8 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
   const [traceExportInProgress, setTraceExportInProgress] = useState(false);
   const tracePageRef = useRef(tracePagination.page);
   const traceRangeRef = useRef(traceRange);
+  // The session boot reads it before any effect body runs, like `traceRangeRef`.
+  const activityViewRef = useRef(activityView);
   // The 10s pollers keep their own closure; a ref keeps them on the selected key.
   const traceApiKeyFilterRef = useRef(traceApiKeyFilter);
   const traceUserFilterRef = useRef(traceUserFilter);
@@ -938,6 +941,20 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
     return () => window.clearInterval(timer);
   }, [activityView, tab, traceRange]);
 
+  /**
+   * Refreshes the recorded-request page alone. The list poll runs on this:
+   * the stats report behind it costs seconds and is refreshed separately.
+   */
+  const loadTraceList = async (page: number, range: TraceRange = traceRange) => {
+    const safePage = Math.max(1, page || 1);
+    const params = traceRangeParams(range);
+    params.set("page", String(safePage));
+    params.set("pageSize", String(TRACE_PAGE_SIZE));
+    const tr = await api(`traces?${params.toString()}`);
+    setTraces((tr.traces ?? []) as Trace[]);
+    setTracePagination((tr.pagination ?? { ...EMPTY_TRACE_PAGINATION, page: safePage }) as TracePagination);
+  };
+
   const loadTracing = async (page: number, range: TraceRange = traceRange, background = false) => {
     if (tracingInFlightRef.current) return;
     tracingInFlightRef.current = true;
@@ -949,14 +966,18 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
     }
     try {
       const safePage = Math.max(1, page || 1);
-      const params = traceRangeParams(range);
-      params.set("page", String(safePage));
-      params.set("pageSize", String(TRACE_PAGE_SIZE));
+      // The analytics endpoints ignore page/pageSize: passing them only gave the
+      // same report a second query key, so the server computed it twice instead
+      // of sharing the in-flight query with `loadTraceStats`.
+      const listParams = traceRangeParams(range);
+      listParams.set("page", String(safePage));
+      listParams.set("pageSize", String(TRACE_PAGE_SIZE));
+      const analyticsParams = traceRangeParams(range);
 
       const [tr, statsRes, usageRes] = await Promise.all([
-        api(`traces?${params.toString()}`),
-        api(`stats/traces?${params.toString()}`),
-        api(`stats/usage?${traceRangeParams(range).toString()}`),
+        api(`traces?${listParams.toString()}`),
+        api(`stats/traces?${analyticsParams.toString()}`),
+        api(`stats/usage?${analyticsParams.toString()}`),
       ]);
       if (epoch !== traceRequestEpochRef.current) return;
       setTraces((tr.traces ?? []) as Trace[]);
@@ -987,6 +1008,10 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
   }, [traceRange]);
 
   useEffect(() => {
+    activityViewRef.current = activityView;
+  }, [activityView]);
+
+  useEffect(() => {
     traceApiKeyFilterRef.current = traceApiKeyFilter;
   }, [traceApiKeyFilter]);
 
@@ -1004,7 +1029,7 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
       void loadSessionStats(traceRangeRef.current).catch(handleError);
     } else if (activityView === "usage") {
       void loadTraceStats(traceRangeRef.current).catch(handleError);
-    } else {
+    } else if (activityDataNeed(activityView).traceStats) {
       void loadTracing(tracePagination.page, traceRangeRef.current, true).catch(handleError);
     }
   }, [traceApiKeyFilter, traceUserFilter]);
@@ -1337,7 +1362,12 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
         setLocationSearch(u.search);
         sessionStorage.removeItem("multivibe-oauth-pending");
         await refreshIdentity();
-        await Promise.all([loadBase(), loadTraceStats(traceRangeRef.current)]);
+        await Promise.all([
+          loadBase(),
+          activityDataNeed(activityViewRef.current).traceStats
+            ? loadTraceStats(traceRangeRef.current)
+            : Promise.resolve(),
+        ]);
         setAuthenticated(true);
         setTab("accounts");
       } catch (e: any) {
@@ -1364,7 +1394,15 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
         }
         await refreshIdentity();
         setAuthenticated(true);
-        await Promise.all([loadBase(), loadTraceStats(traceRangeRef.current)]);
+        // Only a view that renders the trace report pays for it before the first
+        // paint: Carbon and Sessions read their own endpoints, and the report
+        // costs seconds of analytics on a large index.
+        await Promise.all([
+          loadBase(),
+          activityDataNeed(activityViewRef.current).traceStats
+            ? loadTraceStats(traceRangeRef.current)
+            : Promise.resolve(),
+        ]);
       } catch (e: any) {
         handleError(e);
       }
@@ -1373,7 +1411,9 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
   }, []);
 
   useEffect(() => {
-    if (tab !== "tracing" || activityView === "sessions") return;
+    if (tab !== "tracing") return;
+    const need = activityDataNeed(activityView);
+    if (!need.traceStats && !need.traceList) return;
     const load = async () => {
       try {
         setError("");
@@ -1386,16 +1426,27 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
     void load();
   }, [tab, traceRange, activityView]);
 
+  // The request page is cheap (one page), so it keeps the short cadence.
   useEffect(() => {
-    if (tab !== "tracing" || activityView === "sessions") return;
+    if (tab !== "tracing" || !activityDataNeed(activityView).traceList) return;
     const timer = window.setInterval(() => {
       if (!document.hidden) {
-        if (activityView === "usage") void loadTraceStats(traceRangeRef.current).catch(handleError);
-        else void loadTracing(tracePagination.page, traceRange, true).catch(handleError);
+        void loadTraceList(tracePagination.page, traceRangeRef.current).catch(handleError);
       }
-    }, 10_000);
+    }, TRACE_LIST_POLL_MS);
     return () => window.clearInterval(timer);
   }, [tab, tracePagination.page, traceRange, activityView, traceApiKeyFilter, traceUserFilter]);
+
+  // The full report costs seconds on a large index and is only polled for the
+  // views that display it, once a minute: a 10 s interval kept recomputing it
+  // nonstop for a page nobody was reading.
+  useEffect(() => {
+    if (tab !== "tracing" || !activityDataNeed(activityView).traceStats) return;
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void loadTraceStats(traceRangeRef.current).catch(handleError);
+    }, TRACE_STATS_POLL_MS);
+    return () => window.clearInterval(timer);
+  }, [tab, traceRange, activityView, traceApiKeyFilter, traceUserFilter]);
 
   useEffect(() => {
     const timer = window.setInterval(() => {

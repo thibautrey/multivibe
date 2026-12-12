@@ -523,6 +523,52 @@ test("an hour without a counters row still falls back to its legacy blob", async
   assert.deepEqual(f.store.stats({ apiKeyId: "key-fallback" }), beforeKey);
 });
 
+test("served models come from the hourly rollups and the open hour, never a report", async t => {
+  const f = await fixture(t);
+  const hour = Math.floor(BASE / HOUR_MS) * HOUR_MS;
+  f.store.append([
+    trace("models-a", hour + 100),
+    { ...trace("models-b", hour + 200), model: "gpt-6.1-sol" },
+    { ...trace("models-c", hour + HOUR_MS + 100), model: "qwen3-embedding-8b" },
+  ]);
+  assert.deepEqual(f.store.query("models", {}), ["gpt-4o-mini", "gpt-6.1-sol", "qwen3-embedding-8b"]);
+  // A window inside one hour is served from the raw entries of that hour.
+  assert.deepEqual(f.store.query("models", { sinceMs: hour + 1, untilMs: hour + HOUR_MS - 1 }), ["gpt-4o-mini", "gpt-6.1-sol"]);
+  // A complete hour is served from its rollup, and only from that hour.
+  assert.deepEqual(f.store.query("models", { sinceMs: hour + HOUR_MS, untilMs: hour + 2 * HOUR_MS - 1 }), ["qwen3-embedding-8b"]);
+  // Nothing served in this window, so no model leaks in from another day.
+  assert.deepEqual(f.store.query("models", { sinceMs: hour + 5 * HOUR_MS, untilMs: hour + 6 * HOUR_MS }), []);
+});
+
+test("per-account token totals match a raw scan of the same window", async t => {
+  const f = await fixture(t);
+  const hour = Math.floor(BASE / HOUR_MS) * HOUR_MS;
+  f.store.append([
+    { ...trace("tokens-a", hour + 100), accountId: "gpu-1" },
+    { ...trace("tokens-b", hour + 200), accountId: "gpu-1", tokensInput: 40, tokensOutput: 6, tokensTotal: 46 },
+    // A client-request row is not an upstream attempt and never bills tokens.
+    { ...trace("tokens-c", hour + 300), accountId: "gpu-1", traceKind: "client-request", tokensInput: 999, tokensOutput: 999 },
+    { ...trace("tokens-d", hour + HOUR_MS + 100), accountId: "cloud-1", model: "gpt-6.1-sol" },
+  ]);
+  const window = { sinceMs: hour, untilMs: hour + 2 * HOUR_MS };
+  const expected = new Map<string, { promptTokens: number; completionTokens: number }>();
+  for (const row of f.store.query("range", window) as TraceEntry[]) {
+    if (row.traceKind && row.traceKind !== "upstream-attempt") continue;
+    if (!row.accountId) continue;
+    const current = expected.get(row.accountId) ?? { promptTokens: 0, completionTokens: 0 };
+    current.promptTokens += row.tokensInput ?? 0;
+    current.completionTokens += row.tokensOutput ?? 0;
+    expected.set(row.accountId, current);
+  }
+  const reported = f.store.query("account-tokens", window) as Array<{ accountId: string; promptTokens: number; completionTokens: number }>;
+  assert.deepEqual(
+    reported,
+    [...expected.entries()].map(([accountId, row]) => ({ accountId, ...row })).sort((left, right) => left.accountId.localeCompare(right.accountId)),
+  );
+  assert.deepEqual(reported.map((row) => row.accountId), ["cloud-1", "gpu-1"]);
+  assert.equal(reported.find((row) => row.accountId === "gpu-1")!.promptTokens, 60);
+});
+
 test("key-last-used returns one timestamp per API key without a usage report", async t => {
   const f = await fixture(t);
   const hour = Math.floor(BASE / HOUR_MS) * HOUR_MS;
