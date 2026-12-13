@@ -234,7 +234,7 @@ at least one request; every other member is counted and skipped.
 | --- | --- |
 | Requests, success rate, errors | Client traces in the analytics index |
 | Input, output and total tokens | Provider attempts in the analytics index |
-| Estimated cost, average response time | Priced attempts and client latency |
+| Estimated cost, average response time | Billed provider attempts and client latency |
 | Top model | Most used model among the window's attempts |
 | Active days, busiest day | Hourly timeseries, grouped by local calendar day |
 
@@ -242,6 +242,13 @@ The window is queried through the exact user-scoped `stats` analytics report,
 never through `user.usage`, whose counters cover a billing period rather than a
 week. The numbers therefore include requests from before a subscription window
 reset and exclude another member's traffic by construction.
+
+The report excludes the cost of attempts served by a provider account the
+member owns (`Account.ownerId`). Those requests still count as tokens, requests
+and models, but the member pays that provider directly, so MultiVibe does not
+bill them and the recap must not present them as prepaid consumption. The
+member's activity dashboard keeps the full upstream value and can therefore
+show a higher cost for the same window.
 
 #### Gamified token ranks
 

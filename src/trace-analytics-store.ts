@@ -152,6 +152,13 @@ const CACHE_MAX_ENTRIES = 16;
 const encode = (value: unknown) => JSON.stringify(value, (_key, item) => item instanceof Map ? { $map: [...item] } : item);
 const decode = (value: string) => JSON.parse(value, (_key, item) => item && item.$map ? new Map(item.$map) : item);
 type Filter = { sinceMs?: number; untilMs?: number; accountId?: string; route?: string; application?: string; projectId?: string; apiKeyId?: string; userId?: string };
+/**
+ * Filters understood by the `stats` report.
+ *
+ * `excludeCostAccountIds` is deliberately only on this type: the other reports
+ * have no account dimension and would silently ignore it.
+ */
+type StatsFilter = Filter & { excludeCostAccountIds?: string[] };
 type Rollup = { meta: TraceEntry; usage: UsageAggregate; project: MutableUsage; sessionAttempts: number };
 function bounds(args: Filter) { return [Number.isFinite(args.sinceMs) ? args.sinceMs! : MIN, Number.isFinite(args.untilMs) ? args.untilMs! : MAX]; }
 function visible(t: TraceEntry) { return !isHiddenTraceRoute(t.route) && t.traceKind !== "diagnostic"; }
@@ -1391,17 +1398,23 @@ export class TraceAnalyticsStore {
     return { firstFull, fullEnd, edge: edge() };
   }
 
-  stats(args: Filter) {
+  stats(args: StatsFilter) {
+    if (args.excludeCostAccountIds?.length && !args.userId) {
+      // A global rollup has no account dimension; silently ignoring the
+      // exclusion would report a cost the caller believes it filtered out.
+      throw new Error("excludeCostAccountIds requires a userId");
+    }
     if (args.userId) {
       // A user view is always exact. Once the per-user hourly gate completes,
       // hydrate that user's buckets; an extra narrowing filter (route,
       // project, application, key, account) is not in the rollup, so it keeps
       // the raw streaming path. Until the gate completes the same raw path is
       // the fallback, so a report never mixes a partially backfilled hour.
-      if (this.userBucketsComplete && !args.accountId && !args.route && !args.application && !args.projectId && !args.apiKeyId)
+      if (this.userBucketsComplete && !args.accountId && !args.route && !args.application && !args.projectId && !args.apiKeyId && !args.excludeCostAccountIds?.length)
         return this.userBucketStats(args as Filter & { userId: string });
       // Stream the owner's rows into bounded hourly buckets instead of
       // materialising the whole window as one array of objects.
+      const excludedAccounts = new Set(args.excludeCostAccountIds ?? []);
       const buckets = new Map<number, TraceBucketAggregate>();
       let matched = 0;
       for (const t of this.range(args)) {
@@ -1409,7 +1422,11 @@ export class TraceAnalyticsStore {
         matched += 1;
         const hour = Math.floor(t.at / HOUR) * HOUR;
         const bucket = buckets.get(hour) ?? createEmptyBucket(hour);
-        addTraceToBucket(bucket, t);
+        // The member's own provider account keeps its requests and tokens in
+        // the report, but none of its money: that spend is not MultiVibe's.
+        addTraceToBucket(bucket, t, {
+          billCost: !excludedAccounts.has(t.accountId ?? ""),
+        });
         buckets.set(hour, bucket);
       }
       const built = buildBucketTraceStats(buckets.values(), this.status.indexed, args.sinceMs, args.untilMs);

@@ -764,6 +764,67 @@ test("existing session reports gain aggregate columns and are rebuilt on the nex
   assert.equal(row.input_tokens, 20, "the rebuilt report populates the new column");
 });
 
+test("user-scoped stats can exclude a member's own provider accounts from cost only", async t => {
+  const f = await fixture(t);
+  f.config.retentionMax = 100;
+  const hour = Math.floor(BASE / HOUR_MS) * HOUR_MS;
+  f.store.append([
+    { ...trace("own-1", hour + 1_000), userId: "usr_a", accountId: "acct_own", model: "gpt-5", costUsd: 0.4, tokensInput: 100, tokensInputCached: 0, tokensOutput: 50, tokensTotal: 150 },
+    { ...trace("own-2", hour + 2_000), userId: "usr_a", accountId: "acct_own", model: "gpt-5", costUsd: 0.2, tokensInput: 100, tokensInputCached: 0, tokensOutput: 50, tokensTotal: 150 },
+    { ...trace("shared", hour + 3_000), userId: "usr_a", accountId: "acct_shared", model: "gpt-4o-mini", costUsd: 0.1, tokensInput: 20, tokensInputCached: 0, tokensOutput: 5, tokensTotal: 25 },
+  ]);
+  await f.store.sync();
+  assert.equal((f.store as any).userBucketsComplete, true);
+
+  const all = f.store.stats({ userId: "usr_a" }).stats;
+  assert.equal(all.totals.requests, 3);
+  assert.ok(Math.abs(all.totals.costUsd - 0.7) < 1e-12);
+  assert.ok(Math.abs(all.totals.costUsdWithoutCache - 0.7) < 1e-12);
+  assert.equal(all.totals.tokensInput, 220);
+
+  const billed = f.store.stats({ userId: "usr_a", excludeCostAccountIds: ["acct_own"] }).stats;
+  // Requests, tokens and models stay complete: only the money moves.
+  assert.equal(billed.totals.requests, 3);
+  assert.equal(billed.totals.upstreamAttempts, 3);
+  assert.equal(billed.totals.tokensInput, 220);
+  assert.equal(billed.totals.tokensOutput, 105);
+  assert.ok(Math.abs(billed.totals.costUsd - 0.1) < 1e-12);
+  assert.ok(Math.abs(billed.totals.costUsdWithoutCache - 0.1) < 1e-12);
+  assert.equal(billed.totals.requestsWithCost, 1);
+  const own = billed.models.find(model => model.model === "gpt-5")!;
+  assert.equal(own.count, 2, "the own-account model keeps its request count");
+  assert.equal(own.tokensInput, 200);
+  assert.equal(own.costUsd, 0, "the own-account model carries no cost");
+  const shared = billed.models.find(model => model.model === "gpt-4o-mini")!;
+  assert.ok(Math.abs(shared.costUsd - 0.1) < 1e-12);
+  assert.equal(billed.timeseries.reduce((sum, bucket) => sum + bucket.costUsd, 0), 0.1);
+
+  // Excluding a peer-owned or unknown id changes nothing.
+  const peer = f.store.stats({ userId: "usr_a", excludeCostAccountIds: ["acct_peer"] }).stats;
+  assert.ok(Math.abs(peer.totals.costUsd - 0.7) < 1e-12);
+  // A global report has no account dimension to exclude from.
+  assert.throws(
+    () => f.store.stats({ excludeCostAccountIds: ["acct_own"] }),
+    /excludeCostAccountIds requires a userId/,
+  );
+});
+
+test("a non-billable attempt keeps usage but counts no cost and no unpriced request", () => {
+  const bucket = createEmptyBucket(Math.floor(BASE / HOUR_MS) * HOUR_MS);
+  addTraceToBucket(
+    bucket,
+    { ...trace("unpriced-own"), costStatus: "unpriced", costUsd: undefined },
+    { billCost: false },
+  );
+  assert.equal(bucket.upstreamAttempts, 1);
+  assert.equal(bucket.tokensInput, 20);
+  assert.equal(bucket.costUsd, 0);
+  assert.equal(bucket.costUsdWithoutCache, 0);
+  assert.equal(bucket.requestsWithCost, 0);
+  assert.equal(bucket.unpricedRequests, 0);
+  assert.equal(bucket.models.get("gpt-4o-mini")?.costUsd, 0);
+});
+
 test("user-scoped stats read per-user hourly rollups and match the raw scan", async t => {
   const f = await fixture(t);
   f.config.retentionMax = 100;

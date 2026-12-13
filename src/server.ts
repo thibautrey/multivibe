@@ -54,6 +54,7 @@ import {
   backfillUserTokenBreakdown,
   drainUserUsage,
   memberUsageDelta,
+  recapStatsFilter,
 } from "./user-usage-accounting.js";
 import { MultivibeTeamSyncService } from "./team-sync.js";
 import { AccountStoreManagedEnrollmentInstaller, ManagedTeamEnrollmentService } from "./managed-team-enrollment.js";
@@ -1698,7 +1699,14 @@ if (MULTIVIBE_WEEKLY_DIGEST || MULTIVIBE_YEARLY_RECAP || MULTIVIBE_SUBSCRIPTION_
     untilMs: number;
   }) => {
     if (!queryAnalytics) throw new Error("trace analytics is unavailable");
-    return queryAnalytics("stats", args);
+    // Attempts served by the member's own provider account keep their tokens
+    // and requests in the report, but never their price: the member pays that
+    // provider directly, so a recap must not present it as prepaid consumption
+    // or as an amount MultiVibe would bill.
+    return queryAnalytics(
+      "stats",
+      recapStatsFilter(args, store.getCachedAccounts()),
+    );
   };
   const recapMailReady = async () => {
     const config = await loadRecapMailConfig();
