@@ -3,7 +3,9 @@ import assert from "node:assert/strict";
 import {
   backfillUserTokenBreakdown,
   drainUserUsage,
+  memberOwnedAccountIds,
   memberUsageDelta,
+  recapStatsFilter,
   traceServedByOwnAccount,
   userUsageDelta,
 } from "./user-usage-accounting.js";
@@ -182,6 +184,39 @@ test("shared, peer-owned and unknown accounts keep billing the member", () => {
   assert.equal(
     traceServedByOwnAccount(trace("anonymous", undefined, { accountId: "acct_own" }), accounts),
     false,
+  );
+});
+
+test("member-owned account ids are scoped, sorted and never include shared ones", () => {
+  const accounts = [
+    { id: "acct_shared" },
+    { id: "acct_peer", ownerId: "usr_b" },
+    { id: "acct_own_b", ownerId: "usr_a" },
+    { id: "acct_own_a", ownerId: "usr_a" },
+  ];
+  assert.deepEqual(memberOwnedAccountIds(accounts, "usr_a"), [
+    "acct_own_a",
+    "acct_own_b",
+  ]);
+  assert.deepEqual(memberOwnedAccountIds(accounts, "usr_b"), ["acct_peer"]);
+  assert.deepEqual(memberOwnedAccountIds(accounts, "usr_unknown"), []);
+});
+
+test("recap reports exclude only the member's own accounts from cost", () => {
+  const args = { userId: "usr_a", sinceMs: 10, untilMs: 20 };
+  const accounts = [
+    { id: "acct_shared" },
+    { id: "acct_own", ownerId: "usr_a" },
+    { id: "acct_peer", ownerId: "usr_b" },
+  ];
+  assert.deepEqual(recapStatsFilter(args, accounts), {
+    ...args,
+    excludeCostAccountIds: ["acct_own"],
+  });
+  // A member with no owned account keeps the fast rollup path untouched.
+  assert.deepEqual(
+    recapStatsFilter(args, [{ id: "acct_shared" }, { id: "acct_peer", ownerId: "usr_b" }]),
+    args,
   );
 });
 

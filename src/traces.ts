@@ -1525,7 +1525,20 @@ function addLatencySample(bucket: TraceBucketAggregate, latencyMs: number) {
   bucket.latencies[replaceAt] = latencyMs;
 }
 
-export function addTraceToBucket(bucket: TraceBucketAggregate, trace: TraceEntry) {
+/**
+ * Fold one trace into an hourly bucket.
+ *
+ * `billCost: false` keeps every usage counter (requests, tokens, models) but
+ * records no money at all. Recaps use it for attempts served by a provider
+ * account the member owns: the member pays that provider directly, so
+ * MultiVibe must not present the amount as prepaid consumption or as a cost it
+ * would bill. The hourly rollups themselves are always priced (default).
+ */
+export function addTraceToBucket(
+  bucket: TraceBucketAggregate,
+  trace: TraceEntry,
+  options: { billCost?: boolean } = {},
+) {
   if (isClientRequestTrace(trace)) {
     bucket.requests += 1;
     if (trace.isError) bucket.errors += 1;
@@ -1540,11 +1553,15 @@ export function addTraceToBucket(bucket: TraceBucketAggregate, trace: TraceEntry
   if (!isUpstreamAttemptTrace(trace)) return;
 
   const model = trace.model || "unknown";
-  const traceCost =
-    typeof trace.costUsd === "number"
+  const billCost = options.billCost !== false;
+  const traceCost = !billCost
+    ? 0
+    : typeof trace.costUsd === "number"
       ? trace.costUsd
       : (estimateTraceCostUsd(trace) ?? 0);
-  const traceCostWithoutCache = estimateTraceCostWithoutCache(trace);
+  const traceCostWithoutCache = billCost
+    ? estimateTraceCostWithoutCache(trace)
+    : undefined;
   const traceTokensTotal =
     trace.tokensTotal ?? (trace.tokensInput ?? 0) + (trace.tokensOutput ?? 0);
 
@@ -1552,8 +1569,10 @@ export function addTraceToBucket(bucket: TraceBucketAggregate, trace: TraceEntry
   if (trace.usageStatus === "measured" || trace.usage) {
     bucket.requestsWithUsage += 1;
   }
-  if (typeof trace.costUsd === "number") bucket.requestsWithCost += 1;
-  if (trace.costStatus === "unpriced") bucket.unpricedRequests += 1;
+  if (billCost && typeof trace.costUsd === "number") {
+    bucket.requestsWithCost += 1;
+  }
+  if (billCost && trace.costStatus === "unpriced") bucket.unpricedRequests += 1;
   bucket.tokensInput += trace.tokensInput ?? 0;
   bucket.tokensInputCached += trace.tokensInputCached ?? 0;
   // Older persisted buckets predate this counter; tolerate their undefined value.

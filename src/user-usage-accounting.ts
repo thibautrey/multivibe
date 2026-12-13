@@ -32,6 +32,46 @@ export function traceServedByOwnAccount(
 }
 
 /**
+ * Ids of the provider accounts owned by `userId`.
+ *
+ * Usage served by one of these accounts runs on the member's own credentials:
+ * they pay the provider directly, so MultiVibe must never present that usage as
+ * prepaid consumption or as a cost it would bill. Sorted so a caller building a
+ * cache key from the list stays stable.
+ */
+export function memberOwnedAccountIds(
+  accounts: Iterable<UsageAccount>,
+  userId: string,
+): string[] {
+  const ids: string[] = [];
+  for (const account of accounts) {
+    if (account.ownerId === userId) ids.push(account.id);
+  }
+  return ids.sort();
+}
+
+/**
+ * Arguments of one user-scoped recap report.
+ *
+ * The recap must price only what MultiVibe bills, so the member's own provider
+ * accounts are passed as cost exclusions; tokens and requests stay in the
+ * report. Keeping the construction here lets a test prove the wiring without
+ * starting the server.
+ */
+export function recapStatsFilter(
+  args: { userId: string; sinceMs: number; untilMs: number },
+  accounts: Iterable<UsageAccount>,
+): {
+  userId: string;
+  sinceMs: number;
+  untilMs: number;
+  excludeCostAccountIds?: string[];
+} {
+  const owned = memberOwnedAccountIds(accounts, args.userId);
+  return owned.length ? { ...args, excludeCostAccountIds: owned } : { ...args };
+}
+
+/**
  * Quota delta for one completed trace. Attempts carry the tokens and the
  * priced cost; a client trace carries the request count.
  *
