@@ -21,6 +21,37 @@ const PUBLIC_RESPONSE_HEADERS = [
   "anthropic-request-id",
 ];
 
+/**
+ * Read a runtime metrics body.
+ *
+ * JSON is the original contract; a Prometheus text exposition is accepted too,
+ * because inference runtimes commonly export only that. Only the ceiling has a
+ * generic Prometheus name here: the per-request counters feed the edge's
+ * dynamic share, not this preview.
+ */
+export function parseRuntimeMetrics(body: string): Record<string, unknown> {
+  try {
+    const parsed: unknown = JSON.parse(body);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    // Not JSON: fall through to the Prometheus exposition.
+  }
+  const values: Record<string, unknown> = {};
+  for (const line of body.split(/\r?\n/)) {
+    if (!line || line.startsWith("#")) continue;
+    const [series, raw] = line.trim().split(/\s+/);
+    if (!series || raw === undefined) continue;
+    const value = Number(raw);
+    if (!Number.isFinite(value)) continue;
+    if (series.split("{")[0] === "multivibe_max_concurrent") {
+      values.maxConcurrent = Number(values.maxConcurrent ?? 0) + value;
+    }
+  }
+  return values;
+}
+
 function applicationFor(res: express.Response): string {
   return typeof res.locals.proxyApplication === "string"
     ? res.locals.proxyApplication
@@ -254,7 +285,7 @@ export class SmartRoutingCoordinator extends EventEmitter {
               signal: AbortSignal.timeout(3_000),
             });
             if (!response.ok) return;
-            const metrics = await response.json() as Record<string, unknown>;
+            const metrics = parseRuntimeMetrics(await response.text());
             const number = (key: string) =>
               typeof metrics[key] === "number" && Number.isFinite(metrics[key])
                 ? Number(metrics[key])
