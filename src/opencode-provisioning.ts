@@ -52,12 +52,19 @@ export type OpenCodeManifest = {
   remote_config: { url: string; headers: Record<string, string> };
 };
 
+export type OpenCodeReasoning = {
+  effort?: string[];
+  toggle?: boolean;
+  budget?: { min?: number; max?: number };
+};
+
 export type OpenCodeModel = {
   id: string;
   name?: string;
   contextWindow?: number;
   maxOutputTokens?: number;
   supportsReasoning?: boolean;
+  reasoning?: OpenCodeReasoning;
   supportsTools?: boolean;
   inputModalities?: string[];
   outputModalities?: string[];
@@ -213,6 +220,46 @@ function nonChatModelId(id: string): boolean {
 }
 
 /**
+ * Projects the catalog reasoning options onto OpenCode's native model
+ * capability. OpenCode derives the effort variants from this object, so
+ * dropping it leaves a reasoning model with no selectable levels even when the
+ * edge advertises them.
+ */
+function reasoningFromMetadata(metadata: Record<string, unknown>): OpenCodeReasoning | undefined {
+  if (metadata.supports_reasoning === false) return undefined;
+  const options = Array.isArray(metadata.reasoning_options) ? metadata.reasoning_options : [];
+  let effort: string[] | undefined;
+  let toggle = false;
+  let budget: { min?: number; max?: number } | undefined;
+  for (const raw of options) {
+    if (!raw || typeof raw !== "object") continue;
+    const option = raw as Record<string, unknown>;
+    if (option.type === "effort") {
+      const values = Array.isArray(option.values)
+        ? [...new Set(option.values.flatMap((value) => {
+          if (typeof value !== "string") return [];
+          const trimmed = value.trim();
+          return trimmed && trimmed !== "default" ? [trimmed] : [];
+        }))]
+        : [];
+      if (values.length) effort = values;
+    } else if (option.type === "toggle") {
+      toggle = true;
+    } else if (option.type === "budget_tokens") {
+      const min = limitValue(option.min);
+      const max = limitValue(option.max);
+      budget = { ...(min ? { min } : {}), ...(max ? { max } : {}) };
+    }
+  }
+  if (!effort && !toggle && !budget) return undefined;
+  return {
+    ...(effort ? { effort } : {}),
+    ...(toggle ? { toggle: true } : {}),
+    ...(budget ? { budget } : {}),
+  };
+}
+
+/**
  * Projects the edge model list onto the fields OpenCode reads.
  *
  * The edge already filtered the list for the key's owner, so access control is
@@ -232,6 +279,7 @@ export function openCodeModelsFromEdge(payload: unknown): OpenCodeModel[] {
     if (outputs && !outputs.some((value) => value.toLowerCase() === "text")) continue;
     if (nonChatModelId(id)) continue;
     seen.add(id);
+    const reasoning = reasoningFromMetadata(metadata);
     const name =
       typeof entry.name === "string" && entry.name.trim()
         ? entry.name.trim().slice(0, 200)
@@ -246,6 +294,7 @@ export function openCodeModelsFromEdge(payload: unknown): OpenCodeModel[] {
       ...(typeof metadata.supports_reasoning === "boolean"
         ? { supportsReasoning: metadata.supports_reasoning }
         : {}),
+      ...(reasoning ? { reasoning } : {}),
       ...(typeof metadata.supports_tools === "boolean" ? { supportsTools: metadata.supports_tools } : {}),
       ...(modalityList(metadata.input_modalities) ? { inputModalities: modalityList(metadata.input_modalities) } : {}),
       ...(outputs ? { outputModalities: outputs } : {}),
@@ -279,7 +328,9 @@ export function buildOpenCodeConfig(input: {
     }
     const capabilities: Record<string, unknown> = {};
     if (model.supportsTools === false) capabilities.tools = false;
-    if (model.supportsReasoning === true) capabilities.reasoning = { supported: true };
+    if (model.supportsReasoning === true || model.reasoning) {
+      capabilities.reasoning = { supported: true, ...(model.reasoning ?? {}) };
+    }
     if (model.inputModalities) capabilities.input = model.inputModalities;
     if (model.outputModalities) capabilities.output = model.outputModalities;
     if (Object.keys(capabilities).length) entry.capabilities = capabilities;
