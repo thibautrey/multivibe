@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { useT } from "../../i18n";
+import { activeLocale, useT } from "../../i18n";
 import type { DashboardRequest } from "../../lib/api";
 import type { DashboardUser, ProxyApiKey } from "../../types";
 
@@ -162,7 +162,9 @@ export function TracingQueue({ request, users, apiKeys }: Props) {
               {error
                 ? t("The live queue is unavailable.")
                 : `${t("Refreshes every {seconds} s", { seconds: QUEUE_POLL_MS / 1_000 })}${
-                    updatedAt ? ` · ${t("Last update")} ${new Date(updatedAt).toLocaleTimeString()}` : ""
+                    updatedAt
+                      ? ` · ${t("Last update")} ${new Date(updatedAt).toLocaleTimeString(activeLocale())}`
+                      : ""
                   }`}
             </p>
           </div>
@@ -171,7 +173,7 @@ export function TracingQueue({ request, users, apiKeys }: Props) {
               <strong>{waiting.length}</strong> {t("Waiting for a slot")}
             </span>
             <span>
-              <strong>{formatWait(longestWait)}</strong> {t("Longest wait")}
+              <strong>{waiting.length ? formatWait(longestWait) : "—"}</strong> {t("Longest wait")}
             </span>
             <span>
               <strong>{jobs.length}</strong> {t("Deferred jobs")}
