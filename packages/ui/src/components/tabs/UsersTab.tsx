@@ -592,7 +592,9 @@ export function UsersTab({ api, readOnly = false, onSession, onViewAnalytics }: 
           quota: quotaPayload(editQuota),
           plan: planPayload(editPlan),
           allowedModels: editAllowedModels,
-          maxConcurrentRequests: editConcurrency.trim() ? Number(editConcurrency) : null,
+          maxConcurrentRequests: editConcurrency.trim()
+            ? Math.trunc(Number(editConcurrency))
+            : null,
           ...(editPassword ? { password: editPassword } : {}),
         }),
       });
@@ -1281,22 +1283,25 @@ export function UsersTab({ api, readOnly = false, onSession, onViewAnalytics }: 
                       onChange={(event) => setEditQuota((current) => ({ ...current, maxRequests: event.target.value }))}
                     />
                   </label>
-                  <label className="control-field">
-                    <span className="control-label">{tr("Concurrent requests")}</span>
-                    <input
-                      type="number"
-                      min="1"
-                      step="1"
-                      value={editConcurrency}
-                      disabled={readOnly || busy}
-                      placeholder={tr("Unlimited")}
-                      onChange={(event) => setEditConcurrency(event.target.value)}
-                    />
-                  </label>
                 </div>
+              </div>
+              <div>
+                <h3>{tr("Concurrency")}</h3>
                 <p className="muted">
-                  {tr("Requests beyond this cap wait for a free slot instead of failing.")}
+                  {tr("Requests beyond this cap wait for a free slot instead of failing. It is not a per-period quota.")}
                 </p>
+                <label className="control-field" style={{ maxWidth: 260 }}>
+                  <span className="control-label">{tr("Concurrent requests")}</span>
+                  <input
+                    type="number"
+                    min="1"
+                    step="1"
+                    value={editConcurrency}
+                    disabled={readOnly || busy}
+                    placeholder={tr("Unlimited")}
+                    onChange={(event) => setEditConcurrency(event.target.value)}
+                  />
+                </label>
               </div>
               <div>
                 <h3>{tr("Billing")}</h3>

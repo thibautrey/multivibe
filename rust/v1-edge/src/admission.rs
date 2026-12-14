@@ -58,6 +58,13 @@ pub const DEFAULT_USER_CONCURRENCY_WAIT_MS: u64 = 10 * 60 * 1_000;
 /// far more likely to be a typo than an intention.
 pub const MAX_USER_CONCURRENCY: u32 = 1_024;
 
+/// Most requests one member may have queued for a concurrency slot.
+///
+/// Past this the request is refused instead of parked: each holds a connection
+/// and its parsed body, and a client that keeps retrying must not turn its own
+/// burst into memory pressure for the whole instance.
+pub const USER_QUEUE_MAX_DEPTH: usize = 64;
+
 /// Grace is only offered to a session that started while the account was
 /// comfortably below saturation. A conversation that began during a spike is
 /// not "already running" in the sense the promise means.

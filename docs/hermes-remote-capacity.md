@@ -54,9 +54,12 @@ The optional per-member `maxConcurrentRequests` cap sits outside these four
 layers: it applies whether or not the admission policy is enabled, counts one
 member's requests across all of their API keys, and queues the surplus in a FIFO
 instead of refusing it. A request that waits past `USER_CONCURRENCY_MAX_WAIT_MS`
-(ten minutes by default) is refused with `429 user_concurrency_timeout`. Its
-counters are in-memory like the rest of admission, so a multi-replica deployment
-must read the per-process limit accordingly. Behind Cloudflare the queued
+(ten minutes by default) is refused with `429 user_concurrency_timeout`, and a
+member may queue at most 64 requests. Its counters are in-memory like the rest
+of admission, so a multi-replica deployment must read the per-process limit
+accordingly. With `DYNAMIC_FAIR_SHARE=true` that static cap becomes a ceiling on
+a share computed from the runtime's reported headroom; see
+[Dynamic capacity](dynamic-capacity.md). Behind Cloudflare the queued
 request is still subject to the proxy's 100-second idle timeout, so a wait longer
 than that may be closed by the proxy even while the edge keeps its place in the
 queue.

@@ -173,12 +173,26 @@ A member can also carry an optional **concurrency cap**
 Requests beyond the cap are queued rather than refused: each waits for a free
 slot in arrival order and runs as soon as one frees, so several agents on one
 account slow down instead of failing. The cap is per member across all of their
-API keys, a blank value means no cap, and the wait is bounded by
-`USER_CONCURRENCY_MAX_WAIT_MS` (ten minutes by default; `0` waits until a slot
-frees or the client disconnects). Only a request that reaches that ceiling is
-refused, with `429 user_concurrency_timeout` and `Retry-After`. Like the other
-admission counters, the cap is counted per edge process; a deployment that runs
-several edge replicas sees the sum of their independent counts.
+API keys, and a blank value means no cap. A client may shorten its own wait with
+`X-MultiVibe-Max-Wait-Ms` (`0` means fail fast); at most 64 requests wait per
+member, after which the edge answers `429 user_concurrency_queue_full`. A wait
+that reaches `USER_CONCURRENCY_MAX_WAIT_MS` (ten minutes by default; `0` means no
+ceiling) ends in `429 user_concurrency_timeout` with `Retry-After`. The queue
+place is kept until a slot is obtained or that ceiling elapses, because an HTTP
+client that disconnects does not cancel the handler. Like the other admission
+counters, the cap is counted per edge process; a deployment that runs several
+edge replicas sees the sum of their independent counts.
+
+When several members share a runtime, `DYNAMIC_FAIR_SHARE=true` divides what the
+runtime reports as free instead of giving each member a fixed number. The edge
+polls each account's `capacityProfile.metricsUrl` (JSON, or Prometheus with the
+standard `vllm:num_requests_running` and `vllm:num_requests_waiting` series) and
+gives each active member
+`(ceiling - inFlight - queued) / active members`, with any static cap applied on
+top. A runtime that reports a full queue admits nobody new until it drains, and
+only shared accounts take part. `CAPACITY_PROBE_INTERVAL_MS` sets the cadence
+(30 s by default; a few seconds for a responsive share). See
+[docs/dynamic-capacity.md](docs/dynamic-capacity.md).
 
 A user can also hold a **prepaid balance** (`walletUsd`), credited by an admin
 from the **Users** tab or by a card through the **Credit** tab. Members can also

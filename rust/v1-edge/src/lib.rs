@@ -240,6 +240,18 @@ pub struct EdgeConfig {
     /// `USER_CONCURRENCY_MAX_WAIT_MS`; `0` disables the ceiling and waits until
     /// a slot frees or the client disconnects.
     pub user_concurrency_max_wait: Duration,
+    /// Divide a shared runtime's measured headroom between the members active
+    /// right now, instead of giving each a fixed cap.
+    ///
+    /// Off by default: it changes how much of a shared account one member may
+    /// hold, and that is an operator decision. Enable with `DYNAMIC_FAIR_SHARE`.
+    pub dynamic_fair_share: bool,
+    /// How often the capacity probe reads each runtime's metrics endpoint.
+    ///
+    /// The default stays the coarse 30 s gate; a dynamic deployment sets
+    /// `CAPACITY_PROBE_INTERVAL_MS` to a few seconds so the share follows the
+    /// runtime's queue. The floor is one second.
+    pub capacity_probe_interval: Duration,
     /// How many edge processes serve this deployment.
     ///
     /// Admission counts in memory, so every limit is per-process. Declaring the
@@ -350,6 +362,8 @@ impl Default for EdgeConfig {
             user_concurrency_max_wait: Duration::from_millis(
                 admission::DEFAULT_USER_CONCURRENCY_WAIT_MS,
             ),
+            dynamic_fair_share: false,
+            capacity_probe_interval: capacity::PROBE_INTERVAL,
             edge_replicas: 1,
             admission_grace: admission::GracePolicy::default(),
             admin_token: String::new(),
@@ -607,6 +621,12 @@ impl EdgeConfig {
                 .and_then(|value| value.parse::<u64>().ok())
                 .map(Duration::from_millis)
                 .unwrap_or(defaults.user_concurrency_max_wait),
+            dynamic_fair_share: env("DYNAMIC_FAIR_SHARE")
+                .is_some_and(|value| value.eq_ignore_ascii_case("true")),
+            capacity_probe_interval: env("CAPACITY_PROBE_INTERVAL_MS")
+                .and_then(|value| value.parse::<u64>().ok())
+                .map(|value| Duration::from_millis(value.max(1_000)))
+                .unwrap_or(defaults.capacity_probe_interval),
             edge_replicas: env("EDGE_REPLICAS")
                 .and_then(|value| value.parse::<u32>().ok())
                 .unwrap_or(1)
@@ -1737,33 +1757,41 @@ fn user_concurrency_limit(users: &[Value], user_id: &str) -> Option<u32> {
 /// How long a request may wait for its member's concurrency slot.
 ///
 /// The operator's `USER_CONCURRENCY_MAX_WAIT_MS` sets the default; `0` means
-/// "wait until a slot frees or the client disconnects". A client that states
-/// its own `X-MultiVibe-Max-Wait-Ms` keeps that bound, including `0`, so a
-/// caller that would rather fail fast can ask for it.
+/// "wait until a slot frees". A client that states its own
+/// `X-MultiVibe-Max-Wait-Ms` shortens that bound, including `0` for "fail
+/// fast"; the client value is clamped to the operator's bound when there is
+/// one. It is deliberately not clamped to the 55 s inline admission budget:
+/// this wait is server-side queueing, not an upstream call.
 fn user_concurrency_wait(headers: &HeaderMap, configured: Duration) -> Option<Duration> {
-    let client_bound = header_value(headers, "x-multivibe-max-wait-ms")
-        .is_some_and(|raw| !raw.trim().is_empty());
-    if client_bound {
-        // A malformed value was already refused by `validate_routing_headers`;
-        // if one reaches here anyway, refuse immediately rather than park the
-        // request for the operator's longer default.
-        return Some(admission_wait(headers).unwrap_or(Duration::ZERO));
-    }
-    if configured.is_zero() {
-        None
+    let Some(raw) = header_value(headers, "x-multivibe-max-wait-ms")
+        .filter(|raw| !raw.trim().is_empty())
+    else {
+        return (!configured.is_zero()).then_some(configured);
+    };
+    let Ok(milliseconds) = raw.trim().parse::<u64>() else {
+        // Already refused by `validate_routing_headers`; if one reaches here,
+        // refuse immediately rather than park the request.
+        return Some(Duration::ZERO);
+    };
+    let requested = Duration::from_millis(milliseconds);
+    Some(if configured.is_zero() {
+        requested
     } else {
-        Some(configured)
-    }
+        requested.min(configured)
+    })
 }
 
-fn user_concurrency_timeout_response(limit: u32, waited: Option<Duration>) -> Response {
-    let waited_text = waited
-        .map(|wait| format!("{} s", wait.as_secs().max(1)))
-        .unwrap_or_else(|| "the configured wait".to_owned());
+fn user_concurrency_timeout_response(waited: Option<Duration>) -> Response {
+    let waited_text = match waited {
+        Some(wait) if wait.is_zero() => "no inline wait was requested".to_owned(),
+        Some(wait) if wait.as_secs() >= 60 => format!("{} min", wait.as_secs() / 60),
+        Some(wait) => format!("{} s", wait.as_secs().max(1)),
+        None => "until the request deadline".to_owned(),
+    };
     let mut response = error_response(
         StatusCode::TOO_MANY_REQUESTS,
         format!(
-            "This account already has {limit} request(s) in flight. This request waited {waited_text} without a free slot; retry shortly."
+            "This account already has as many inference requests in flight as its concurrency limit allows. The request waited {waited_text} without a free slot; retry shortly."
         ),
         "user_concurrency_timeout",
     );
@@ -1771,6 +1799,40 @@ fn user_concurrency_timeout_response(limit: u32, waited: Option<Duration>) -> Re
         response.headers_mut().insert(header::RETRY_AFTER, value);
     }
     response
+}
+
+fn user_concurrency_queue_full_response() -> Response {
+    let mut response = error_response(
+        StatusCode::TOO_MANY_REQUESTS,
+        "This account already has the maximum number of requests waiting for a concurrency slot. Retry when one completes.",
+        "user_concurrency_queue_full",
+    );
+    if let Ok(value) = HeaderValue::from_str("5") {
+        response.headers_mut().insert(header::RETRY_AFTER, value);
+    }
+    response
+}
+
+/// Shared provider accounts a route can reach.
+///
+/// Only shared accounts participate in the dynamic share: a member's own
+/// provider account is not a pool, and dividing its capacity with peers would
+/// route around the operator's isolation rules.
+fn shared_route_accounts(store: &StoreFile, routes: &[RouteCandidate]) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    for route in routes {
+        for id in &route.account_ids {
+            if ids.iter().any(|known| known == id) {
+                continue;
+            }
+            if store.accounts.iter().any(|account| {
+                &account.id == id && account.enabled && account.owner_id.is_none()
+            }) {
+                ids.push(id.clone());
+            }
+        }
+    }
+    ids
 }
 
 fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
@@ -6385,6 +6447,10 @@ struct AdmissionCounters {
     /// when the member declares `maxConcurrentRequests`; members without a cap
     /// never appear here and never queue.
     active_by_user: HashMap<String, u32>,
+    /// Members holding a slot under the dynamic share. Kept apart from
+    /// `active_by_user` so a member working on their own provider account does
+    /// not dilute the share of the members on a shared runtime.
+    dynamic_active_by_user: HashMap<String, u32>,
     /// FIFO order of requests waiting for a member's concurrency slot. The id
     /// at the head is the only one allowed to take a freed slot, so a burst
     /// cannot overtake a request that arrived first.
@@ -6397,6 +6463,56 @@ struct AdmissionController {
     changed: Notify,
     version: Arc<AtomicU64>,
     grace: StdMutex<admission::GraceRegistry>,
+}
+
+/// Why a member's request did not get a slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UserSlotError {
+    /// The queue wait ceiling elapsed.
+    Timeout,
+    /// This member already had the maximum number of queued requests.
+    QueueFull,
+}
+
+/// Capacity a dynamic fair share may divide, resolved per request.
+///
+/// Only shared accounts are listed: a member's own provider account is not a
+/// pool to be shared, and dividing its capacity with other members would be
+/// wrong. The registry is read under a standard lock so the limit can be
+/// recomputed on every wake without an async borrow.
+struct FairShare {
+    capacity: Arc<StdMutex<capacity::CapacityRegistry>>,
+    account_ids: Vec<String>,
+}
+
+impl FairShare {
+    /// Headroom left across the candidate accounts, or `None` when no account
+    /// has a fresh measurement (the static cap, if any, still applies).
+    fn headroom(&self) -> Option<u32> {
+        let registry = self
+            .capacity
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let now = now_ms();
+        let mut total = 0_u32;
+        let mut measured = false;
+        for account_id in &self.account_ids {
+            match registry.headroom(account_id, now) {
+                Some(headroom) => {
+                    measured = true;
+                    total = total.saturating_add(headroom);
+                }
+                // No fresh load: the ceiling is still a usable bound, and
+                // treating the account as absent would silently widen the gate.
+                None => {
+                    if let Some(ceiling) = registry.ceiling(account_id) {
+                        total = total.saturating_add(ceiling);
+                    }
+                }
+            }
+        }
+        measured.then_some(total)
+    }
 }
 
 impl AdmissionController {
@@ -6832,6 +6948,35 @@ impl AdmissionController {
         }
     }
 
+    /// Resolve the slot count this member may use right now.
+    ///
+    /// `dynamic_headroom` is `Some` when the dynamic fair share is on and the
+    /// request targets a shared runtime. The share is the headroom divided by
+    /// the members actually active, so an idle member does not dilute the
+    /// others and a newcomer shrinks the share only when it starts working.
+    fn user_limit(
+        counters: &AdmissionCounters,
+        user_id: &str,
+        static_cap: Option<u32>,
+        dynamic_headroom: Option<u32>,
+    ) -> u32 {
+        let dynamic = dynamic_headroom.map(|headroom| {
+            let members = counters.dynamic_active_by_user.len()
+                + usize::from(!counters.dynamic_active_by_user.contains_key(user_id));
+            if headroom == 0 {
+                0
+            } else {
+                (headroom / members.max(1) as u32).max(1)
+            }
+        });
+        match (static_cap, dynamic) {
+            (Some(cap), Some(share)) => cap.min(share),
+            (Some(cap), None) => cap,
+            (None, Some(share)) => share,
+            (None, None) => u32::MAX,
+        }
+    }
+
     /// Whether the member is under its concurrency cap right now.
     ///
     /// The queue is checked too: a request that finds a free slot but a waiting
@@ -6840,7 +6985,9 @@ impl AdmissionController {
     fn try_acquire_user_slot(
         self: &Arc<Self>,
         user_id: &str,
-        limit: u32,
+        static_cap: Option<u32>,
+        dynamic_headroom: Option<u32>,
+        dynamic: bool,
     ) -> Option<UserConcurrencyLease> {
         let mut counters = self.counters();
         if counters
@@ -6855,35 +7002,54 @@ impl AdmissionController {
             .get(user_id)
             .copied()
             .unwrap_or_default();
+        let limit = Self::user_limit(&counters, user_id, static_cap, dynamic_headroom);
         if active >= limit {
             return None;
         }
         *counters.active_by_user.entry(user_id.to_owned()).or_default() += 1;
+        if dynamic {
+            *counters
+                .dynamic_active_by_user
+                .entry(user_id.to_owned())
+                .or_default() += 1;
+        }
         drop(counters);
         self.bump();
         Some(UserConcurrencyLease {
             controller: self.clone(),
             user_id: user_id.to_owned(),
+            dynamic,
         })
     }
 
     /// Wait for a member's concurrency slot, in arrival order.
     ///
     /// `max_wait` bounds the wait; `None` waits until a slot frees or the
-    /// caller is dropped (a disconnected client removes itself from the queue).
-    /// `Some(Duration::ZERO)` refuses immediately, which is what a client that
-    /// asked for no inline wait gets.
+    /// request is cancelled. A client that closes the socket does not cancel the
+    /// handler on HTTP/1.1, so the place is kept until a slot is obtained or the
+    /// ceiling elapses: that is why the ceiling defaults to ten minutes rather
+    /// than to nothing. `Some(Duration::ZERO)` refuses immediately.
     async fn acquire_user_slot(
         self: &Arc<Self>,
         user_id: &str,
-        limit: u32,
+        static_cap: Option<u32>,
+        fair: Option<&FairShare>,
         max_wait: Option<Duration>,
-    ) -> Option<UserConcurrencyLease> {
-        if let Some(lease) = self.try_acquire_user_slot(user_id, limit) {
-            return Some(lease);
+    ) -> Result<UserConcurrencyLease, UserSlotError> {
+        let dynamic = fair.is_some();
+        if let Some(lease) = self.try_acquire_user_slot(
+            user_id,
+            static_cap,
+            fair.and_then(FairShare::headroom),
+            dynamic,
+        ) {
+            return Ok(lease);
         }
         if max_wait.is_some_and(|wait| wait.is_zero()) {
-            return None;
+            return Err(UserSlotError::Timeout);
+        }
+        if self.user_queue_len(user_id) >= admission::USER_QUEUE_MAX_DEPTH {
+            return Err(UserSlotError::QueueFull);
         }
         let mut waiter = self.register_user_waiter(user_id);
         let deadline = max_wait.map(|wait| tokio::time::Instant::now() + wait);
@@ -6891,6 +7057,10 @@ impl AdmissionController {
             let notified = self.changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
+            // Read the runtime's load before taking the counter lock: the two
+            // locks are never nested, so a slow probe cannot stall admission and
+            // an admission cannot stall a probe.
+            let dynamic_headroom = fair.and_then(FairShare::headroom);
             {
                 let mut counters = self.counters();
                 let front = counters
@@ -6903,6 +7073,8 @@ impl AdmissionController {
                     .get(user_id)
                     .copied()
                     .unwrap_or_default();
+                let limit =
+                    Self::user_limit(&counters, user_id, static_cap, dynamic_headroom);
                 if front == waiter.id && active < limit {
                     let queue = counters
                         .user_waiters
@@ -6913,24 +7085,50 @@ impl AdmissionController {
                         counters.user_waiters.remove(user_id);
                     }
                     *counters.active_by_user.entry(user_id.to_owned()).or_default() += 1;
+                    if dynamic {
+                        *counters
+                            .dynamic_active_by_user
+                            .entry(user_id.to_owned())
+                            .or_default() += 1;
+                    }
                     waiter.disarm();
                     drop(counters);
                     self.bump();
-                    return Some(UserConcurrencyLease {
+                    // A member becoming active shrinks the others' share; wake
+                    // them so the new limit is applied rather than waiting for
+                    // the next release.
+                    self.changed.notify_waiters();
+                    return Ok(UserConcurrencyLease {
                         controller: self.clone(),
                         user_id: user_id.to_owned(),
+                        dynamic,
                     });
                 }
             }
             match deadline {
                 Some(deadline) => {
                     if tokio::time::timeout_at(deadline, notified).await.is_err() {
-                        return None;
+                        return Err(UserSlotError::Timeout);
                     }
                 }
                 None => notified.await,
             }
         }
+    }
+
+    fn user_queue_len(&self, user_id: &str) -> usize {
+        self.counters()
+            .user_waiters
+            .get(user_id)
+            .map_or(0, VecDeque::len)
+    }
+
+    /// Wake every waiter so it re-evaluates a limit that may have moved.
+    ///
+    /// The capacity probe calls this after each sample: a measurement that frees
+    /// headroom is otherwise invisible until some unrelated release happens.
+    fn wake(&self) {
+        self.changed.notify_waiters();
     }
 
     fn register_user_waiter(self: &Arc<Self>, user_id: &str) -> UserConcurrencyWaiter {
@@ -6973,8 +7171,16 @@ impl AdmissionController {
     }
 
     /// Return one member slot and wake the queue.
-    fn release_user(&self, user_id: &str) {
+    fn release_user(&self, user_id: &str, dynamic: bool) {
         let mut counters = self.counters();
+        if dynamic
+            && let Some(active) = counters.dynamic_active_by_user.get_mut(user_id)
+        {
+            *active = active.saturating_sub(1);
+            if *active == 0 {
+                counters.dynamic_active_by_user.remove(user_id);
+            }
+        }
         let released = if let Some(active) = counters.active_by_user.get_mut(user_id) {
             *active = active.saturating_sub(1);
             if *active == 0 {
@@ -7169,11 +7375,13 @@ impl Drop for UserConcurrencyWaiter {
 struct UserConcurrencyLease {
     controller: Arc<AdmissionController>,
     user_id: String,
+    /// Counted in the dynamic share's denominator.
+    dynamic: bool,
 }
 
 impl Drop for UserConcurrencyLease {
     fn drop(&mut self) {
-        self.controller.release_user(&self.user_id);
+        self.controller.release_user(&self.user_id, self.dynamic);
     }
 }
 
@@ -9046,7 +9254,7 @@ pub struct EdgeState {
     admission_metrics: Arc<AdmissionMetrics>,
     /// Measured ceilings per account. An unmeasured account falls back to its
     /// declared `maxConcurrent`, so a deployment without metrics is unchanged.
-    capacity: Arc<Mutex<capacity::CapacityRegistry>>,
+    capacity: Arc<StdMutex<capacity::CapacityRegistry>>,
     admission_leases: Arc<Mutex<lease::LeaseRegistry>>,
     enrollment: Arc<Mutex<enrollment::EnrollmentCodes>>,
     drain: DrainController,
@@ -9176,7 +9384,7 @@ impl EdgeState {
                 admission_grace.clone(),
             )),
             admission_metrics: Arc::new(AdmissionMetrics::default()),
-            capacity: Arc::new(Mutex::new(capacity::CapacityRegistry::new())),
+            capacity: Arc::new(StdMutex::new(capacity::CapacityRegistry::new())),
             admission_leases: Arc::new(Mutex::new(lease::LeaseRegistry::new(
                 lease::LeaseLimits::default(),
             ))),
@@ -9292,6 +9500,17 @@ impl EdgeState {
         Ok(status)
     }
 
+    /// Read the capacity registry without blocking the async runtime.
+    ///
+    /// Every access is a short read or one sample update, so a standard lock is
+    /// the right tool: the admission path needs the registry synchronously
+    /// while it computes a fair share.
+    fn capacity(&self) -> std::sync::MutexGuard<'_, capacity::CapacityRegistry> {
+        self.capacity
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     /// Start the capacity probe for this edge.
     ///
     /// Idempotent in effect: a second call would spawn a second loop, so this is
@@ -9329,7 +9548,7 @@ impl EdgeState {
         &self,
         accounts: &[A],
     ) -> HashMap<String, u32> {
-        let registry = self.capacity.lock().await;
+        let registry = self.capacity();
         accounts
             .iter()
             .filter_map(|account| {
@@ -10351,13 +10570,19 @@ async fn proxy_inference(
     activity_kind: Option<ActivityKind>,
     image_upload: Option<&Bytes>,
 ) -> Result<ProxyResult, Response> {
-    let activity_lease = match activity_kind {
-        Some(kind) => Some(state.drain.admit(kind).ok_or_else(draining_response)?),
-        None => None,
-    };
     let started_at = now_ms();
     let admission_started_at = Instant::now();
-    let max_admission_wait = admission_wait(headers)?;
+    let mut max_admission_wait = admission_wait(headers)?;
+    if max_admission_wait.is_zero() && state.config.dynamic_fair_share {
+        // Dynamic sharing already queues the member's surplus; letting the
+        // account admission give up instantly would turn a momentary race for
+        // the last slot into a 429. Wait inline, within the budget a proxied
+        // client can actually hold open.
+        max_admission_wait = state
+            .config
+            .user_concurrency_max_wait
+            .min(Duration::from_millis(admission::INLINE_MAX_WAIT_MS));
+    }
     let require_confidential = confidential_requested(&state.config, headers)?;
     if require_confidential && !confidential_path_supported(path) {
         return Err(privacy_error(
@@ -10425,22 +10650,6 @@ async fn proxy_inference(
             return Err(model_not_allowed_denied(path));
         }
     }
-    // Optional per-member concurrency cap. The surplus waits in a FIFO queue
-    // instead of failing, so a member running several clients at once is slower
-    // for a moment rather than erroring. No cap means no counter and no wait:
-    // an instance that never sets one keeps the exact previous behaviour.
-    let mut user_concurrency = match user_id
-        .and_then(|id| user_concurrency_limit(&store.users, id).map(|limit| (id, limit)))
-    {
-        Some((id, limit)) => {
-            let wait = user_concurrency_wait(headers, state.config.user_concurrency_max_wait);
-            match state.admission.acquire_user_slot(id, limit, wait).await {
-                Some(lease) => Some(lease),
-                None => return Err(user_concurrency_timeout_response(limit, wait)),
-            }
-        }
-        None => None,
-    };
     let mut routes = if routing_model.eq_ignore_ascii_case(VOICE_MODEL) {
         match voice_route_model(&store, body, catalog.as_slice(), &routing_model) {
             Some(chosen) => {
@@ -10467,6 +10676,48 @@ async fn proxy_inference(
         let model = first.model.clone();
         routes.retain(|route| route.model == model);
     }
+    // Optional per-member concurrency cap. The surplus waits in a FIFO queue
+    // instead of failing, so a member running several clients at once is slower
+    // for a moment rather than erroring. No cap and no dynamic share means no
+    // counter and no wait: an instance that never enables either keeps the
+    // exact previous behaviour.
+    //
+    // Job replay is exempt: it already runs behind the job scheduler's permit,
+    // and parking it here would hold that permit for the whole wait.
+    let dynamic_fair = state
+        .config
+        .dynamic_fair_share
+        .then(|| FairShare {
+            capacity: state.capacity.clone(),
+            account_ids: shared_route_accounts(&store, &routes),
+        })
+        .filter(|fair| !fair.account_ids.is_empty());
+    let static_cap = user_id.and_then(|id| user_concurrency_limit(&store.users, id));
+    let mut user_concurrency = match user_id.filter(|_| activity_kind.is_some()) {
+        Some(id) if static_cap.is_some() || dynamic_fair.is_some() => {
+            let wait = user_concurrency_wait(headers, state.config.user_concurrency_max_wait);
+            match state
+                .admission
+                .acquire_user_slot(id, static_cap, dynamic_fair.as_ref(), wait)
+                .await
+            {
+                Ok(lease) => Some(lease),
+                Err(UserSlotError::QueueFull) => {
+                    return Err(user_concurrency_queue_full_response());
+                }
+                Err(UserSlotError::Timeout) => {
+                    return Err(user_concurrency_timeout_response(wait));
+                }
+            }
+        }
+        _ => None,
+    };
+    // Acquired only once the member has a slot: a request parked in the queue
+    // must not count as activity that holds a draining edge open.
+    let activity_lease = match activity_kind {
+        Some(kind) => Some(state.drain.admit(kind).ok_or_else(draining_response)?),
+        None => None,
+    };
     let client_stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
     let session_id = request_session_id(headers);
     let codex_session_id = request_codex_session_id(headers);
@@ -14936,7 +15187,7 @@ async fn capacity_probe_once(state: &EdgeState) {
     for account in store.accounts.iter().filter(|account| account.enabled) {
         let declared = declared_max_concurrent(account);
         {
-            let mut registry = state.capacity.lock().await;
+            let mut registry = state.capacity();
             registry.declare(&account.id, declared);
         }
         let Some(url) = account
@@ -14964,20 +15215,26 @@ async fn capacity_probe_once(state: &EdgeState) {
         // Bound the body: this endpoint is ours, but an unbounded read is how a
         // proxy becomes an amplifier.
         let body = match response.bytes().await {
-            Ok(body) if body.len() <= 64 * 1024 => body,
+            Ok(body) if body.len() <= capacity::PROBE_BODY_LIMIT => body,
             _ => continue,
         };
-        let Ok(value) = serde_json::from_slice::<Value>(&body) else {
-            continue;
+        let sample = match serde_json::from_slice::<Value>(&body) {
+            Ok(value) => capacity::MetricSample::from_json(&value),
+            // Runtimes that publish load only as Prometheus text (vLLM and
+            // SGLang among them) should not need a JSON shim just to be seen.
+            Err(_) => capacity::MetricSample::from_prometheus(&String::from_utf8_lossy(&body)),
         };
-        let sample = capacity::MetricSample::from_json(&value);
         let before = {
-            let registry = state.capacity.lock().await;
+            let registry = state.capacity();
             registry.ceiling(&account.id)
         };
-        let outcome = state.capacity.lock().await.apply(&account.id, &sample, now);
+        let outcome = state.capacity().apply(&account.id, &sample, now);
+        // A sample can free or consume headroom without any request ending.
+        // Wake the member queues so the dynamic share is applied now rather
+        // than at the next unrelated release.
+        state.admission.wake();
         let after = {
-            let registry = state.capacity.lock().await;
+            let registry = state.capacity();
             registry.ceiling(&account.id)
         };
         if before != after {
@@ -15004,7 +15261,7 @@ async fn capacity_probe_loop(state: EdgeState) {
         // Subscribed once: a receiver per iteration would be a new channel each
         // time and would miss a shutdown that arrived in between.
         let mut shutdown = state.shutdown.subscribe();
-        let mut interval = tokio::time::interval(capacity::PROBE_INTERVAL);
+        let mut interval = tokio::time::interval(state.config.capacity_probe_interval);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             if state.drain.is_draining() {
@@ -18318,9 +18575,9 @@ async fn admission_state_handler(State(state): State<EdgeState>, req: Request<Bo
         })
         .collect::<Vec<_>>();
     let measured_view = {
-        let registry = state.capacity.lock().await;
+        let registry = state.capacity();
         json!({
-            "probeIntervalMs": capacity::PROBE_INTERVAL.as_millis() as u64,
+            "probeIntervalMs": state.config.capacity_probe_interval.as_millis() as u64,
             "rampUpAfterMs": capacity::RAMP_UP_AFTER_MS,
             "staleAfterMs": capacity::STALE_AFTER_MS,
             "accounts": accounts
@@ -18331,6 +18588,9 @@ async fn admission_state_handler(State(state): State<EdgeState>, req: Request<Bo
                         "ceiling": ceiling,
                         "declared": declared_max_concurrent(account),
                         "stale": registry.is_stale(&account.id, now),
+                        "inFlight": registry.in_flight(&account.id),
+                        "queued": registry.queued(&account.id),
+                        "headroom": registry.headroom(&account.id, now),
                         // Throughput the runtime reported, when it reports any.
                         "prefillTokensPerSecond":
                             registry.prefill_tokens_per_second(&account.id),
@@ -18381,6 +18641,10 @@ async fn admission_state_handler(State(state): State<EdgeState>, req: Request<Bo
                 "maxRenewals": admission::LEASE_MAX_RENEWALS,
             },
             "inlineMaxWaitMs": admission::INLINE_MAX_WAIT_MS,
+            "dynamicFairShare": {
+                "enabled": state.config.dynamic_fair_share,
+                "probeIntervalMs": state.config.capacity_probe_interval.as_millis() as u64,
+            },
             "userConcurrency": {
                 "maxWaitMs": state.config.user_concurrency_max_wait.as_millis() as u64,
                 "unboundedWait": state.config.user_concurrency_max_wait.is_zero(),
@@ -18656,7 +18920,7 @@ async fn capacity_handler(
     let capacity_of = |account_id: &str| measured.get(account_id).copied();
     let observed_count = measured.len();
     let stale_count = {
-        let registry = state.capacity.lock().await;
+        let registry = state.capacity();
         accounts
             .iter()
             .filter(|account| registry.is_stale(&account.id, now))
@@ -24896,7 +25160,7 @@ mod tests {
     async fn a_member_cap_queues_the_surplus_instead_of_failing_it() {
         let controller = Arc::new(AdmissionController::new(Arc::new(AtomicU64::new(1))));
         let first = controller
-            .try_acquire_user_slot("usr_1", 1)
+            .try_acquire_user_slot("usr_1", Some(1), None, false)
             .expect("the first request takes the slot");
         assert_eq!(controller.user_concurrency_counts("usr_1"), (1, 0));
 
@@ -24904,9 +25168,9 @@ mod tests {
             let controller = controller.clone();
             tokio::spawn(async move {
                 controller
-                    .acquire_user_slot("usr_1", 1, Some(Duration::from_secs(30)))
+                    .acquire_user_slot("usr_1", Some(1), None, Some(Duration::from_secs(30)))
                     .await
-                    .is_some()
+                    .is_ok()
             })
         };
         wait_until_queued(&controller, "usr_1", 1).await;
@@ -24929,7 +25193,7 @@ mod tests {
     async fn a_member_queue_serves_arrivals_in_order() {
         let controller = Arc::new(AdmissionController::new(Arc::new(AtomicU64::new(1))));
         let first = controller
-            .try_acquire_user_slot("usr_1", 1)
+            .try_acquire_user_slot("usr_1", Some(1), None, false)
             .expect("the first request takes the slot");
         let order = Arc::new(StdMutex::new(Vec::new()));
         let mut handles = Vec::new();
@@ -24938,9 +25202,9 @@ mod tests {
             let order = order.clone();
             handles.push(tokio::spawn(async move {
                 let lease = worker
-                    .acquire_user_slot("usr_1", 1, Some(Duration::from_secs(30)))
+                    .acquire_user_slot("usr_1", Some(1), None, Some(Duration::from_secs(30)))
                     .await;
-                if lease.is_some() {
+                if lease.is_ok() {
                     order.lock().unwrap().push(index);
                 }
                 lease
@@ -24965,13 +25229,13 @@ mod tests {
     async fn a_client_that_asked_for_no_wait_is_refused_and_leaves_no_trace() {
         let controller = Arc::new(AdmissionController::new(Arc::new(AtomicU64::new(1))));
         let first = controller
-            .try_acquire_user_slot("usr_1", 1)
+            .try_acquire_user_slot("usr_1", Some(1), None, false)
             .expect("the first request takes the slot");
         assert!(
             controller
-                .acquire_user_slot("usr_1", 1, Some(Duration::ZERO))
+                .acquire_user_slot("usr_1", Some(1), None, Some(Duration::ZERO))
                 .await
-                .is_none(),
+                .is_err(),
             "an explicit zero wait means fail fast, not park"
         );
         assert_eq!(
@@ -24983,15 +25247,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_member_queue_is_bounded() {
+        let controller = Arc::new(AdmissionController::new(Arc::new(AtomicU64::new(1))));
+        let first = controller
+            .try_acquire_user_slot("usr_1", Some(1), None, false)
+            .expect("the only slot is taken");
+        let waiters = (0..admission::USER_QUEUE_MAX_DEPTH)
+            .map(|_| controller.register_user_waiter("usr_1"))
+            .collect::<Vec<_>>();
+        let refused = controller
+            .acquire_user_slot("usr_1", Some(1), None, Some(Duration::from_secs(1)))
+            .await;
+        assert_eq!(refused.err(), Some(UserSlotError::QueueFull));
+        drop(waiters);
+        drop(first);
+    }
+
+    #[tokio::test]
     async fn a_member_cap_wait_is_bounded() {
         let controller = Arc::new(AdmissionController::new(Arc::new(AtomicU64::new(1))));
         let _first = controller
-            .try_acquire_user_slot("usr_1", 1)
+            .try_acquire_user_slot("usr_1", Some(1), None, false)
             .expect("the first request takes the slot");
         let admitted = controller
-            .acquire_user_slot("usr_1", 1, Some(Duration::from_millis(10)))
+            .acquire_user_slot("usr_1", Some(1), None, Some(Duration::from_millis(10)))
             .await;
-        assert!(admitted.is_none(), "the wait ceiling ends the queue");
+        assert!(admitted.is_err(), "the wait ceiling ends the queue");
         assert_eq!(
             controller.user_concurrency_counts("usr_1"),
             (1, 0),
@@ -25003,11 +25284,11 @@ mod tests {
     async fn a_cancelled_request_leaves_the_member_queue() {
         let controller = Arc::new(AdmissionController::new(Arc::new(AtomicU64::new(1))));
         let _first = controller
-            .try_acquire_user_slot("usr_1", 1)
+            .try_acquire_user_slot("usr_1", Some(1), None, false)
             .expect("the first request takes the slot");
         let waiting = tokio::time::timeout(
             Duration::from_millis(20),
-            controller.acquire_user_slot("usr_1", 1, Some(Duration::from_secs(30))),
+            controller.acquire_user_slot("usr_1", Some(1), None, Some(Duration::from_secs(30))),
         )
         .await;
         assert!(waiting.is_err(), "the request was still queued");
@@ -25018,12 +25299,323 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_client_wait_bound_never_widens_the_operator_bound() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(
+            user_concurrency_wait(&headers, Duration::from_secs(600)),
+            Some(Duration::from_secs(600)),
+            "no header keeps the operator default"
+        );
+        headers.insert(
+            "x-multivibe-max-wait-ms",
+            HeaderValue::from_static("0"),
+        );
+        assert_eq!(
+            user_concurrency_wait(&headers, Duration::from_secs(600)),
+            Some(Duration::ZERO),
+            "a client may ask to fail fast"
+        );
+        headers.insert(
+            "x-multivibe-max-wait-ms",
+            HeaderValue::from_static("900000"),
+        );
+        assert_eq!(
+            user_concurrency_wait(&headers, Duration::from_secs(600)),
+            Some(Duration::from_secs(600)),
+            "a client cannot exceed the configured ceiling"
+        );
+        headers.clear();
+        assert_eq!(
+            user_concurrency_wait(&headers, Duration::ZERO),
+            None,
+            "a configured zero means no ceiling"
+        );
+        headers.insert(
+            "x-multivibe-max-wait-ms",
+            HeaderValue::from_static("5000"),
+        );
+        assert_eq!(
+            user_concurrency_wait(&headers, Duration::ZERO),
+            Some(Duration::from_secs(5)),
+            "a client bound still applies when the operator has none"
+        );
+    }
+
+    #[test]
+    fn only_shared_enabled_accounts_take_part_in_the_dynamic_share() {
+        let mut store = StoreFile::default();
+        let mut shared = account("shared");
+        shared.enabled = true;
+        let mut private = account("private");
+        private.owner_id = Some("usr_1".to_owned());
+        let mut disabled = account("disabled");
+        disabled.enabled = false;
+        store.accounts = vec![shared, private, disabled];
+        let routes = vec![
+            RouteCandidate {
+                requested_model: "m".to_owned(),
+                model: "m".to_owned(),
+                provider: None,
+                account_ids: vec![
+                    "shared".to_owned(),
+                    "private".to_owned(),
+                    "disabled".to_owned(),
+                    "shared".to_owned(),
+                ],
+            },
+        ];
+        assert_eq!(shared_route_accounts(&store, &routes), vec!["shared".to_owned()]);
+    }
+
+    #[test]
+    fn the_dynamic_share_is_headroom_over_active_members() {
+        let mut counters = AdmissionCounters::default();
+        assert_eq!(
+            AdmissionController::user_limit(&counters, "usr_1", None, Some(12)),
+            12,
+            "one active member gets the whole headroom"
+        );
+        counters.active_by_user.insert("usr_1".to_owned(), 1);
+        counters.dynamic_active_by_user.insert("usr_1".to_owned(), 1);
+        assert_eq!(
+            AdmissionController::user_limit(&counters, "usr_2", None, Some(12)),
+            6,
+            "a second member halves it"
+        );
+        counters.active_by_user.insert("usr_2".to_owned(), 1);
+        counters.dynamic_active_by_user.insert("usr_2".to_owned(), 1);
+        assert_eq!(
+            AdmissionController::user_limit(&counters, "usr_3", None, Some(12)),
+            4,
+            "the share follows the members actually active"
+        );
+        assert_eq!(
+            AdmissionController::user_limit(&counters, "usr_1", Some(1), Some(12)),
+            1,
+            "a static cap still wins when it is smaller"
+        );
+        assert_eq!(
+            AdmissionController::user_limit(&counters, "usr_1", None, Some(0)),
+            0,
+            "a saturated runtime admits nobody new"
+        );
+    }
+
+    fn fair_share(max: u32, in_flight: u32, queued: u32) -> FairShare {
+        let mut registry = capacity::CapacityRegistry::new();
+        registry.declare("acct", max);
+        let sample = capacity::MetricSample {
+            max_concurrent: Some(max),
+            in_flight: Some(in_flight),
+            queued: Some(queued),
+            prefill_tokens_per_second: None,
+            decode_tokens_per_second: None,
+        };
+        registry.apply("acct", &sample, now_ms());
+        FairShare {
+            capacity: Arc::new(StdMutex::new(registry)),
+            account_ids: vec!["acct".to_owned()],
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dynamic_share_serves_active_members_from_the_runtime_headroom() {
+        let controller = Arc::new(AdmissionController::new(Arc::new(AtomicU64::new(1))));
+        // 16 slots, 4 running: 12 free.
+        let fair = fair_share(16, 4, 0);
+        let first = controller
+            .acquire_user_slot("usr_1", None, Some(&fair), Some(Duration::from_secs(1)))
+            .await
+            .expect("the first member gets the free headroom");
+        let second = controller
+            .acquire_user_slot("usr_2", None, Some(&fair), Some(Duration::from_secs(1)))
+            .await
+            .expect("a second member still gets a fair share");
+        assert_eq!(controller.user_concurrency_counts("usr_1"), (1, 0));
+        assert_eq!(controller.user_concurrency_counts("usr_2"), (1, 0));
+        drop(first);
+        drop(second);
+    }
+
+    #[tokio::test]
+    async fn a_saturated_runtime_holds_members_at_the_edge() {
+        let controller = Arc::new(AdmissionController::new(Arc::new(AtomicU64::new(1))));
+        // Everything the runtime can run is already running or queued.
+        let fair = fair_share(4, 4, 2);
+        let admitted = controller
+            .acquire_user_slot("usr_1", None, Some(&fair), Some(Duration::from_millis(10)))
+            .await;
+        assert!(admitted.is_err(), "no slot is invented when headroom is zero");
+        assert_eq!(
+            controller.user_concurrency_counts("usr_1"),
+            (0, 0),
+            "the refused request holds neither a slot nor a place"
+        );
+    }
+
     #[tokio::test]
     async fn a_member_without_a_cap_never_queues() {
         // The gate is only entered when a limit is declared. This is the
         // defence in depth for the parsing rule: no declared number, no gate.
         let users = vec![json!({"id": "usr_1"})];
         assert_eq!(user_concurrency_limit(&users, "usr_1"), None);
+    }
+
+    fn capped_member_store(limit: u32, extra_users: Vec<Value>) -> StoreFile {
+        let mut store = StoreFile::default();
+        store.accounts = vec![Account {
+            id: "shared".to_owned(),
+            provider: Some("openai-compatible".to_owned()),
+            access_token: "upstream-token".to_owned(),
+            enabled: true,
+            ..Default::default()
+        }];
+        let mut users = vec![json!({
+            "id": "usr_cap",
+            "status": "active",
+            "maxConcurrentRequests": limit,
+        })];
+        users.extend(extra_users);
+        store.users = users;
+        store.proxy_api_keys = vec![StoredProxyApiKey {
+            id: "key-member".to_owned(),
+            application: "member-app".to_owned(),
+            key: "member-key".to_owned(),
+            created_at: None,
+            cloudflare_access: None,
+            owner_id: Some("usr_cap".to_owned()),
+            principal: None,
+        }];
+        store
+    }
+
+    fn chat_upstream(delay: Duration) -> Router {
+        Router::new()
+            .route(
+                "/v1/models",
+                get(|| async { Json(json!({"data": [{"id": "chat-model"}]})) }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(move || async move {
+                    tokio::time::sleep(delay).await;
+                    Json(json!({
+                        "id": "chat-1",
+                        "object": "chat.completion",
+                        "created": 1,
+                        "model": "chat-model",
+                        "choices": [{
+                            "index": 0,
+                            "message": {"role": "assistant", "content": "ok"},
+                            "finish_reason": "stop"
+                        }],
+                        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+                    }))
+                }),
+            )
+    }
+
+    async fn start_capped_edge(
+        store: StoreFile,
+        label: &str,
+    ) -> (
+        String,
+        PathBuf,
+        PathBuf,
+        JoinHandle<()>,
+        JoinHandle<()>,
+    ) {
+        let (upstream_url, runtime_task) =
+            start_server(chat_upstream(Duration::from_millis(150))).await;
+        let mut account = store.accounts[0].clone();
+        account.base_url = Some(format!("{upstream_url}/v1"));
+        let mut store = store;
+        store.accounts[0] = account;
+        let store_path = temporary_path(&format!("{label}-store"));
+        let jobs_path = temporary_path(&format!("{label}-jobs"));
+        fs::write(&store_path, serde_json::to_vec(&store).unwrap())
+            .await
+            .unwrap();
+        let mut config = EdgeConfig::default();
+        config.store_path = store_path.clone();
+        config.jobs_path = jobs_path.clone();
+        let (url, edge_task) = start_server(build_router(EdgeState::new(config).await.unwrap())).await;
+        (url, store_path, jobs_path, edge_task, runtime_task)
+    }
+
+    #[tokio::test]
+    async fn a_capped_member_queues_the_second_request_and_both_succeed() {
+        let (url, store_path, jobs_path, edge_task, runtime_task) =
+            start_capped_edge(capped_member_store(1, Vec::new()), "cap-e2e").await;
+        let client = reqwest::Client::new();
+        let payload = json!({"model": "chat-model", "messages": [{"role": "user", "content": "Hello"}]});
+        let started = Instant::now();
+        let first = client
+            .post(format!("{url}/v1/chat/completions"))
+            .bearer_auth("member-key")
+            .json(&payload)
+            .send();
+        let second = client
+            .post(format!("{url}/v1/chat/completions"))
+            .bearer_auth("member-key")
+            .json(&payload)
+            .send();
+        let (first, second) = tokio::join!(first, second);
+        let first = first.unwrap();
+        let second = second.unwrap();
+        assert_eq!(first.status(), StatusCode::OK, "the first request is served");
+        assert_eq!(second.status(), StatusCode::OK, "the second request waits, then succeeds");
+        assert!(
+            started.elapsed() >= Duration::from_millis(280),
+            "one slot serialized the two requests, got {:?}",
+            started.elapsed()
+        );
+        edge_task.abort();
+        runtime_task.abort();
+        let _ = fs::remove_file(store_path).await;
+        let _ = fs::remove_file(jobs_path).await;
+    }
+
+    #[tokio::test]
+    async fn a_member_that_asks_for_no_wait_is_refused_instead_of_queued() {
+        let (url, store_path, jobs_path, edge_task, runtime_task) =
+            start_capped_edge(capped_member_store(1, Vec::new()), "cap-nowait").await;
+        let client = reqwest::Client::new();
+        let payload = json!({"model": "chat-model", "messages": [{"role": "user", "content": "Hello"}]});
+        let first = tokio::spawn({
+            let client = client.clone();
+            let url = url.clone();
+            let payload = payload.clone();
+            async move {
+                client
+                    .post(format!("{url}/v1/chat/completions"))
+                    .bearer_auth("member-key")
+                    .json(&payload)
+                    .send()
+                    .await
+                    .unwrap()
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let refused = client
+            .post(format!("{url}/v1/chat/completions"))
+            .bearer_auth("member-key")
+            .header("x-multivibe-max-wait-ms", "0")
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            refused.json::<Value>().await.unwrap()["error"]["code"],
+            "user_concurrency_timeout"
+        );
+        assert_eq!(first.await.unwrap().status(), StatusCode::OK);
+        edge_task.abort();
+        runtime_task.abort();
+        let _ = fs::remove_file(store_path).await;
+        let _ = fs::remove_file(jobs_path).await;
     }
 
     async fn wait_until_queued(
@@ -25809,7 +26401,7 @@ mod tests {
         let state = EdgeState::new(config).await.unwrap();
 
         capacity_probe_once(&state).await;
-        let registry = state.capacity.lock().await;
+        let registry = state.capacity();
         assert_eq!(registry.ceiling("dead-metrics"), Some(4));
         drop(registry);
 

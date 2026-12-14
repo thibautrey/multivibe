@@ -30,6 +30,8 @@ authoring checklist.
 - [`notifications/in-client.md`](notifications/in-client.md) — notification stream and the OpenCode plugin
 - [`security/`](security/) — security review notes
 - [`model-memory-compatibility.md`](model-memory-compatibility.md), [`model-memory-estimates.md`](model-memory-estimates.md) — model fit references
+- [`dynamic-capacity.md`](dynamic-capacity.md) — optional runtime capacity feed and fair sharing between members
+- [`hermes-remote-capacity.md`](hermes-remote-capacity.md) — admission layers, leases and remote capacity
 - [`trace-analytics.md`](trace-analytics.md) — trace fields, retention and exports
 - [`native-development.md`](native-development.md) — native edge and Host development
 - [`harness-compatibility.md`](harness-compatibility.md) — coding-agent compatibility
