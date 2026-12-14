@@ -85,6 +85,11 @@ test("remote config only emits provider fields OpenCode V2 reads", () => {
           max_output_tokens: 64000,
           supports_reasoning: true,
           supports_tools: true,
+          reasoning_options: [
+            { type: "effort", values: ["low", "high", "max"] },
+            { type: "toggle" },
+            { type: "budget_tokens", min: 1024, max: 8192 },
+          ],
           input_modalities: ["text", "image"],
           output_modalities: ["text"],
         },
@@ -111,7 +116,12 @@ test("remote config only emits provider fields OpenCode V2 reads", () => {
     name: "Claude Sonnet 4",
     limit: { context: 200000, output: 64000 },
     capabilities: {
-      reasoning: { supported: true },
+      reasoning: {
+        supported: true,
+        effort: ["low", "high", "max"],
+        toggle: true,
+        budget: { min: 1024, max: 8192 },
+      },
       input: ["text", "image"],
       output: ["text"],
     },

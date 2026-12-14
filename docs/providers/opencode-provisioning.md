@@ -69,7 +69,10 @@ and cannot trust a forwarded address for authentication-adjacent limits.
 - non-chat entries (embeddings, speech, rerankers) are dropped so the model
   picker stays usable;
 - context and output limits, reasoning support, tool support and modalities are
-  copied from the catalog metadata when the upstream account reports them.
+  copied from the catalog metadata when the upstream account reports them;
+- reasoning effort levels, toggle and thinking budgets are copied into OpenCode's
+  native reasoning capability, so OpenCode generates the selectable effort
+  variants instead of treating the model as reasoning-capable with no levels.
 
 The advertised origin follows the request: `X-Forwarded-Proto` when a proxy
 reports the scheme, `http` for a loopback host, and `https` for any public host,
