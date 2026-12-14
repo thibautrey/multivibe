@@ -1295,6 +1295,7 @@ export function UsersTab({ api, readOnly = false, onSession, onViewAnalytics }: 
                   <input
                     type="number"
                     min="1"
+                    max="1024"
                     step="1"
                     value={editConcurrency}
                     disabled={readOnly || busy}
@@ -1851,6 +1852,7 @@ export function UsersTab({ api, readOnly = false, onSession, onViewAnalytics }: 
                 <input
                   type="number"
                   min="1"
+                  max="1024"
                   step="1"
                   value={createDraft.maxConcurrentRequests}
                   disabled={readOnly || creating}

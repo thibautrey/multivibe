@@ -259,7 +259,19 @@ impl CapacityRegistry {
         if now.saturating_sub(observed.observed_at) > STALE_AFTER_MS {
             return None;
         }
-        let in_flight = observed.in_flight.unwrap_or(0);
+        self.headroom_any(account_id)
+    }
+
+    /// The last measured headroom, even when the sample is stale.
+    ///
+    /// Dynamic sharing uses this instead of the ceiling when a probe stops
+    /// answering: a stale sample is old, not evidence that the runtime emptied.
+    /// `None` when the observation never carried a load figure, so a runtime
+    /// that only publishes a ceiling is never confused with an idle one.
+    #[must_use]
+    pub fn headroom_any(&self, account_id: &str) -> Option<u32> {
+        let observed = self.observed.get(account_id)?;
+        let in_flight = observed.in_flight?;
         let queued = observed.queued.unwrap_or(0);
         Some(
             observed
@@ -281,6 +293,18 @@ impl CapacityRegistry {
         let declared = self.declared.get(account_id).copied();
         let previous = self.observed.get(account_id).cloned();
 
+        // A body that parsed but carries none of the three fields is not a
+        // measurement. Treating it as "idle" would widen the gate to the full
+        // ceiling on a misconfigured URL; keep the last good observation.
+        let no_load = sample.max_concurrent.is_none()
+            && sample.in_flight.is_none()
+            && sample.queued.is_none();
+        let no_throughput = sample.prefill_tokens_per_second.is_none()
+            && sample.decode_tokens_per_second.is_none();
+        if no_load && no_throughput {
+            return SampleOutcome::Ignored;
+        }
+
         // Seed with whatever we already trust: a prior observation, else the
         // declaration. An account with neither cannot be measured usefully.
         let base = previous
@@ -297,8 +321,13 @@ impl CapacityRegistry {
                 account_id.to_owned(),
                 Observed {
                     ceiling: base,
-                    in_flight: sample.in_flight,
-                    queued: sample.queued,
+                    // A throughput-only sample must not erase the last load.
+                    in_flight: sample
+                        .in_flight
+                        .or(previous.as_ref().and_then(|o| o.in_flight)),
+                    queued: sample
+                        .queued
+                        .or(previous.as_ref().and_then(|o| o.queued)),
                     prefill_tokens_per_second: sample
                         .prefill_tokens_per_second
                         .or(previous.as_ref().and_then(|o| o.prefill_tokens_per_second)),
@@ -395,7 +424,7 @@ pub const PROBE_INTERVAL: Duration = Duration::from_secs(30);
 /// A metrics endpoint that has not answered by this deadline is treated as
 /// absent for this cycle, never as "capacity unchanged".
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
-/// Largest metrics body the probe will read.
+/// Largest metrics body the probe will accept.
 ///
 /// A Prometheus exposition with per-request histograms is easily larger than a
 /// small JSON object: one production vLLM engine reports about 90 KiB. The
@@ -492,6 +521,48 @@ multivibe_max_concurrent 16
 
         // A stale sample says nothing about the current queue.
         assert_eq!(registry.headroom("acct", 2_000 + STALE_AFTER_MS + 1), None);
+    }
+
+    #[test]
+    fn a_body_with_no_recognised_field_is_not_a_measurement() {
+        let mut registry = CapacityRegistry::new();
+        registry.declare("acct", 16);
+        registry.apply("acct", &sample(Some(16), Some(4)), 1_000);
+
+        // A misconfigured URL that answers 200 with an unrelated body must not
+        // look like an idle runtime: keep the last good load.
+        for body in [
+            "{\"foo\":1}",
+            "<html>login</html>",
+            "vllm:num_requests_running_total 7",
+        ] {
+            let parsed = if body.starts_with('{') {
+                MetricSample::from_json(&serde_json::from_str(body).unwrap())
+            } else {
+                MetricSample::from_prometheus(body)
+            };
+            assert_eq!(registry.apply("acct", &parsed, 2_000), SampleOutcome::Ignored);
+        }
+        assert_eq!(registry.in_flight("acct"), Some(4), "last good load kept");
+        assert_eq!(registry.headroom("acct", 2_000), Some(12));
+    }
+
+    #[test]
+    fn a_stale_load_keeps_the_last_headroom() {
+        let mut registry = CapacityRegistry::new();
+        registry.declare("acct", 16);
+        registry.apply("acct", &sample(Some(16), Some(16)), 1_000);
+        assert_eq!(registry.headroom("acct", 1_000), Some(0));
+        assert_eq!(
+            registry.headroom("acct", 1_000 + STALE_AFTER_MS + 1),
+            None,
+            "the fresh accessor refuses a stale sample"
+        );
+        assert_eq!(
+            registry.headroom_any("acct"),
+            Some(0),
+            "but the last value survives for the dynamic share"
+        );
     }
 
     #[test]
