@@ -12,6 +12,11 @@ test("sessions keep their own endpoints and load nothing else", () => {
   assert.equal(activityDataNeed("sessions").usageReport, false);
 });
 
+test("the live queue polls admission state and skips the trace report", () => {
+  assert.deepEqual(activityDataNeed("queue"), { traceStats: false, traceList: false, usageReport: false });
+  assert.equal(activityViewLoadsOnOpen("queue"), false);
+});
+
 test("the usage view keeps the report but not the request page", () => {
   const need = activityDataNeed("usage");
   assert.equal(need.traceStats, true);

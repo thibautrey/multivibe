@@ -29,9 +29,15 @@ import { usePresence } from "../../lib/usePresence";
 import { TtftComparisonChart } from "../TtftComparisonChart";
 import { WidgetGrid } from "../WidgetGrid";
 import { TracingSessions } from "./TracingSessions";
+import { TracingQueue } from "./TracingQueue";
+import type { DashboardRequest } from "../../lib/api";
 import type { ActivityView, Account, DashboardUser, ProjectUsageStats, ProxyApiKey, SessionTurn, SessionsResponse, Trace, TracePagination, TraceRange, TraceStats } from "../../types";
 
 type Props = {
+  /** Dashboard transport, for views that poll their own endpoint. */
+  request: DashboardRequest;
+  /** The live queue reads an admin-only endpoint. */
+  canViewQueue?: boolean;
   accounts: Account[];
   traceStats: TraceStats;
   traceStatsLoading: boolean;
@@ -222,6 +228,8 @@ export function TracingTab(props: Props) {
 
 function TracingTabContent(props: Props) {
   const {
+    request,
+    canViewQueue = true,
     accounts,
     traceStats,
     traceStatsLoading,
@@ -297,6 +305,9 @@ function TracingTabContent(props: Props) {
         : t("All recorded time");
   const viewOptions = [
     { id: "overview" as const, label: t("Overview"), description: t("Health and routing") },
+    ...(canViewQueue
+      ? [{ id: "queue" as const, label: t("Queue"), description: t("Waiting requests") }]
+      : []),
     { id: "performance" as const, label: t("Performance"), description: t("Latency and TTFT") },
     { id: "sessions" as const, label: t("Sessions"), description: t("Contexts and cache") },
     { id: "usage" as const, label: t("Usage & cost"), description: t("Tokens and projects") },
@@ -308,7 +319,7 @@ function TracingTabContent(props: Props) {
 
   return (
     <>
-      <section className={`panel trace-workspace-header${activeView === "carbon" ? " trace-workspace-header-solo" : ""}`}>
+      <section className={`panel trace-workspace-header${activeView === "carbon" || activeView === "queue" ? " trace-workspace-header-solo" : ""}`}>
         <div className="trace-workspace-toolbar">
         <nav className="trace-view-tabs" role="tablist" aria-label={t("Tracing views")}>
           {viewOptions.map((view) => (
@@ -441,6 +452,12 @@ function TracingTabContent(props: Props) {
             </section>
           </section>
           <ExtensionImpact modules={traceStats.moduleAnalytics} />
+        </div>
+      )}
+
+      {activeView === "queue" && (
+        <div id="trace-view-queue" role="tabpanel" aria-labelledby="trace-tab-queue" className="trace-view-content">
+          <TracingQueue request={request} users={users} apiKeys={apiKeys} />
         </div>
       )}
 
