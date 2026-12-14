@@ -85,6 +85,7 @@ const catalog: Record<string, string> = {
   "Credit cap (USD)": "Plafond de crédit (USD)",
   "Token cap": "Plafond de jetons",
   "Request cap": "Plafond de requêtes",
+  "Concurrent requests": "Requêtes simultanées",
   "Unlimited": "Illimité",
   "Member": "Membre",
   "Admin": "Administrateur",
@@ -344,6 +345,8 @@ const catalog: Record<string, string> = {
   "Usage quota": "Quota d’utilisation",
   "Caps apply per period. Leave a cap blank for unlimited.":
     "Les plafonds s’appliquent par période. Laissez un plafond vide pour un usage illimité.",
+  "Requests beyond this cap wait for a free slot instead of failing.":
+    "Les requêtes au-delà de ce plafond attendent un créneau libre au lieu d’échouer.",
   "One-off credit added on top of the current period allowance.":
     "Crédit ponctuel ajouté en plus de l’allocation de la période en cours.",
   "No credit movements yet.": "Aucun mouvement de crédit pour l’instant.",

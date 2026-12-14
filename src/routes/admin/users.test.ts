@@ -570,8 +570,75 @@ test("creating an invited member sends the invitation email and keeps the link",
   );
 });
 
-test("a failing invitation email never blocks account creation", async () => {
-  const notifyUser: AdminUserNotifier = async () => {
+test("a member concurrency cap is optional, stored and cleared", async () => {
+  await withUsersServer(async (baseUrl, store) => {
+    const created = await json(
+      await fetch(`${baseUrl}/admin/users`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          email: "capped@example.com",
+          role: "member",
+          maxConcurrentRequests: 3,
+        }),
+      }),
+    );
+    assert.equal(created.status, 201);
+    assert.equal(created.body.user.maxConcurrentRequests, 3);
+    assert.equal((await store.findUser(created.body.user.id))?.maxConcurrentRequests, 3);
+
+    // A fractional value is floored, never stored as a queue length.
+    const patched = await json(
+      await fetch(`${baseUrl}/admin/users/${created.body.user.id}`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ maxConcurrentRequests: 2.9 }),
+      }),
+    );
+    assert.equal(patched.status, 200);
+    assert.equal(patched.body.user.maxConcurrentRequests, 2);
+
+    // `null`, an empty field and `0` all mean "no cap", and the field then
+    // disappears from the public user instead of reading as unlimited-by-zero.
+    for (const cleared of [null, "", 0]) {
+      const response = await json(
+        await fetch(`${baseUrl}/admin/users/${created.body.user.id}`, {
+          method: "PATCH",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ maxConcurrentRequests: cleared }),
+        }),
+      );
+      assert.equal(response.status, 200);
+      assert.equal(response.body.user.maxConcurrentRequests, undefined);
+      assert.equal(
+        (await store.findUser(created.body.user.id))?.maxConcurrentRequests,
+        undefined,
+      );
+    }
+
+    const negative = await fetch(`${baseUrl}/admin/users/${created.body.user.id}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ maxConcurrentRequests: -1 }),
+    });
+    assert.equal(negative.status, 400);
+    assert.equal((await negative.json()).error, "invalid_max_concurrent_requests");
+
+    const garbled = await fetch(`${baseUrl}/admin/users`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        email: "garbled@example.com",
+        role: "member",
+        maxConcurrentRequests: "many",
+      }),
+    });
+    assert.equal(garbled.status, 400);
+    assert.equal((await garbled.json()).error, "invalid_max_concurrent_requests");
+  });
+});
+
+test("a failing invitation email never blocks account creation", async () => {  const notifyUser: AdminUserNotifier = async () => {
     throw new Error("relay down");
   };
   await withUsersServer(

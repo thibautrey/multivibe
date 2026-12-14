@@ -50,6 +50,17 @@ Applied in order. Each layer only narrows the previous one.
 | 3. Session grace | Bound to `(application, session_id)`; requires ≥128 decoded tokens; TTL 20 min idle, 2 h absolute; borrowed slots capped at 25 % of the account, on top of the fair share | `admission::GraceRegistry` + `grace_slots_held` |
 | 4. Calendar | Share multiplied by 2 between 20:00 and 08:00 Europe/Paris and all weekend | `applicationPolicies[].shareWindows` |
 
+The optional per-member `maxConcurrentRequests` cap sits outside these four
+layers: it applies whether or not the admission policy is enabled, counts one
+member's requests across all of their API keys, and queues the surplus in a FIFO
+instead of refusing it. A request that waits past `USER_CONCURRENCY_MAX_WAIT_MS`
+(ten minutes by default) is refused with `429 user_concurrency_timeout`. Its
+counters are in-memory like the rest of admission, so a multi-replica deployment
+must read the per-process limit accordingly. Behind Cloudflare the queued
+request is still subject to the proxy's 100-second idle timeout, so a wait longer
+than that may be closed by the proxy even while the edge keeps its place in the
+queue.
+
 ### Phase 0 exists on purpose
 
 Turning the policy off answers "what happens without limits". It does not answer

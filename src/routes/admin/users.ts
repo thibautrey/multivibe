@@ -82,6 +82,21 @@ function cleanStatus(value: unknown): "active" | "suspended" | undefined {
   return value === "active" || value === "suspended" ? value : undefined;
 }
 
+/**
+ * Optional cap on a member's simultaneous inference requests.
+ *
+ * Empty, `null` and `0` all mean "no cap". Anything else must be a positive
+ * integer; the edge clamps to the same ceiling, so a value that slips past this
+ * helper can never become an unbounded number.
+ */
+function parseConcurrency(value: unknown): { value?: number } | { error: true } {
+  if (value === null || value === undefined || value === "") return {};
+  const numeric = Number(value);
+  if (!Number.isFinite(numeric) || numeric < 0) return { error: true };
+  if (numeric === 0) return {};
+  return { value: Math.min(1024, Math.floor(numeric)) };
+}
+
 function mergeQuota(existing: UserQuota, raw: Record<string, unknown>): UserQuota {
   const next: UserQuota = { ...existing };
   if (raw.period === "day" || raw.period === "month" || raw.period === "total") {
@@ -274,6 +289,10 @@ export function createAdminUsersRouter({
       return res.status(400).json({ error: "invalid_allowed_models" });
     }
     const allowedModels = cleanAllowedModels(body.allowedModels);
+    const concurrency = parseConcurrency(body.maxConcurrentRequests);
+    if ("error" in concurrency) {
+      return res.status(400).json({ error: "invalid_max_concurrent_requests" });
+    }
     const user: User = {
       id: crypto.randomUUID(),
       email,
@@ -284,6 +303,7 @@ export function createAdminUsersRouter({
       quota,
       ...(plan ? { plan } : {}),
       ...(allowedModels?.length ? { allowedModels } : {}),
+      ...(concurrency.value ? { maxConcurrentRequests: concurrency.value } : {}),
       usage: { periodStart: undefined, requests: 0, tokens: 0, costUsd: 0, updatedAt: now },
       createdAt: now,
       updatedAt: now,
@@ -386,6 +406,13 @@ export function createAdminUsersRouter({
       const allowedModels = cleanAllowedModels(body.allowedModels);
       if (!allowedModels) return res.status(400).json({ error: "invalid_allowed_models" });
       patch.allowedModels = allowedModels.length ? allowedModels : undefined;
+    }
+    if ("maxConcurrentRequests" in body) {
+      const concurrency = parseConcurrency(body.maxConcurrentRequests);
+      if ("error" in concurrency) {
+        return res.status(400).json({ error: "invalid_max_concurrent_requests" });
+      }
+      patch.maxConcurrentRequests = concurrency.value;
     }
     // Credential and authority changes invalidate every existing cookie for
     // this user, including one an attacker may have stolen.

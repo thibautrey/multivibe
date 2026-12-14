@@ -75,6 +75,7 @@ const EMPTY_DRAFT = {
   role: "member" as DashboardUserRole,
   password: "",
   allowedModels: [] as string[],
+  maxConcurrentRequests: "",
   quota: { period: "month", creditUsd: "", maxTokens: "", maxRequests: "" } as QuotaDraft,
   plan: DEFAULT_PLAN,
 };
@@ -400,6 +401,7 @@ export function UsersTab({ api, readOnly = false, onSession, onViewAnalytics }: 
   const [editQuota, setEditQuota] = useState<QuotaDraft>({ period: "month", creditUsd: "", maxTokens: "", maxRequests: "" });
   const [editPlan, setEditPlan] = useState<PlanDraft>(DEFAULT_PLAN);
   const [editAllowedModels, setEditAllowedModels] = useState<string[]>([]);
+  const [editConcurrency, setEditConcurrency] = useState("");
   const [creditAmount, setCreditAmount] = useState("");
   const [walletAmount, setWalletAmount] = useState("");
   const [walletNote, setWalletNote] = useState("");
@@ -485,6 +487,9 @@ export function UsersTab({ api, readOnly = false, onSession, onViewAnalytics }: 
     setEditQuota(quotaDraft(selected.quota));
     setEditPlan(planDraft(selected.plan));
     setEditAllowedModels(selected.allowedModels ?? []);
+    setEditConcurrency(
+      selected.maxConcurrentRequests === undefined ? "" : String(selected.maxConcurrentRequests),
+    );
     setCreditAmount("");
     setWalletAmount("");
     setWalletNote("");
@@ -544,6 +549,9 @@ export function UsersTab({ api, readOnly = false, onSession, onViewAnalytics }: 
           quota: quotaPayload(createDraft.quota),
           plan: planPayload(createDraft.plan),
           allowedModels: createDraft.allowedModels,
+          maxConcurrentRequests: createDraft.maxConcurrentRequests.trim()
+            ? Number(createDraft.maxConcurrentRequests)
+            : null,
         }),
       });
       setCreateDraft(EMPTY_DRAFT);
@@ -584,6 +592,7 @@ export function UsersTab({ api, readOnly = false, onSession, onViewAnalytics }: 
           quota: quotaPayload(editQuota),
           plan: planPayload(editPlan),
           allowedModels: editAllowedModels,
+          maxConcurrentRequests: editConcurrency.trim() ? Number(editConcurrency) : null,
           ...(editPassword ? { password: editPassword } : {}),
         }),
       });
@@ -1272,7 +1281,22 @@ export function UsersTab({ api, readOnly = false, onSession, onViewAnalytics }: 
                       onChange={(event) => setEditQuota((current) => ({ ...current, maxRequests: event.target.value }))}
                     />
                   </label>
+                  <label className="control-field">
+                    <span className="control-label">{tr("Concurrent requests")}</span>
+                    <input
+                      type="number"
+                      min="1"
+                      step="1"
+                      value={editConcurrency}
+                      disabled={readOnly || busy}
+                      placeholder={tr("Unlimited")}
+                      onChange={(event) => setEditConcurrency(event.target.value)}
+                    />
+                  </label>
                 </div>
+                <p className="muted">
+                  {tr("Requests beyond this cap wait for a free slot instead of failing.")}
+                </p>
               </div>
               <div>
                 <h3>{tr("Billing")}</h3>
@@ -1813,6 +1837,23 @@ export function UsersTab({ api, readOnly = false, onSession, onViewAnalytics }: 
                     setCreateDraft((current) => ({
                       ...current,
                       quota: { ...current.quota, maxRequests: event.target.value },
+                    }))
+                  }
+                />
+              </label>
+              <label className="control-field">
+                <span className="control-label">{tr("Concurrent requests")}</span>
+                <input
+                  type="number"
+                  min="1"
+                  step="1"
+                  value={createDraft.maxConcurrentRequests}
+                  disabled={readOnly || creating}
+                  placeholder={tr("Unlimited")}
+                  onChange={(event) =>
+                    setCreateDraft((current) => ({
+                      ...current,
+                      maxConcurrentRequests: event.target.value,
                     }))
                   }
                 />
