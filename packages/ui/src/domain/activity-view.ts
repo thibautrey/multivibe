@@ -23,6 +23,8 @@ const FULL_TRACE_DATA: ActivityDataNeed = { traceStats: true, traceList: true, u
 
 export function activityDataNeed(view: ActivityView): ActivityDataNeed {
   switch (view) {
+    // Live queue: reads `admission/state` on its own fast cadence.
+    case "queue":
     // Hosted in the tab but fed by `carbon/*` alone.
     case "carbon":
     // Sessions read `stats/sessions` and `stats/sessions/:key/turns` only.

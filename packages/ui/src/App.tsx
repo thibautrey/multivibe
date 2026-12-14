@@ -125,7 +125,8 @@ function activityViewFromSearch(search: string): ActivityView {
   const params = new URLSearchParams(search);
   const requestedView = params.get("view");
   if (params.get("tab") === "carbon") return "carbon";
-  return requestedView === "performance" ||
+  return requestedView === "queue" ||
+    requestedView === "performance" ||
     requestedView === "sessions" ||
     requestedView === "usage" ||
     requestedView === "carbon" ||
@@ -2536,6 +2537,8 @@ export default function App({ pages = [], pageOverrides = {}, pageAddons = {}, a
 
         {tab === "tracing" && (
           <TracingTab
+            request={api}
+            canViewQueue={sessionRole === "admin"}
             traceStatsLoading={traceStatsLoading}
             accounts={accounts}
             traceStats={filteredTraceStats}
