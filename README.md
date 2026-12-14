@@ -190,9 +190,11 @@ standard `vllm:num_requests_running` and `vllm:num_requests_waiting` series) and
 gives each active member
 `(ceiling - inFlight - queued) / active members`, with any static cap applied on
 top. A runtime that reports a full queue admits nobody new until it drains, and
-only shared accounts take part. `CAPACITY_PROBE_INTERVAL_MS` sets the cadence
-(30 s by default; a few seconds for a responsive share). See
-[docs/dynamic-capacity.md](docs/dynamic-capacity.md).
+only shared accounts take part. Administrator accounts and host keys bypass the
+member share, and members may use `MEMBER_CAPACITY_SHARE` of the headroom (half
+by default), the rest being the administrator reserve.
+`CAPACITY_PROBE_INTERVAL_MS` sets the cadence (30 s by default; a few seconds for
+a responsive share). See [docs/dynamic-capacity.md](docs/dynamic-capacity.md).
 
 A user can also hold a **prepaid balance** (`walletUsd`), credited by an admin
 from the **Users** tab or by a card through the **Credit** tab. Members can also

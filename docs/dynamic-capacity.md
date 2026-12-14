@@ -105,6 +105,23 @@ failing. They are served as soon as a slot frees; the capacity probe wakes every
 waiter after each sample, so a sample that frees headroom takes effect without
 waiting for an unrelated request to end.
 
+### Administrator priority
+
+An administrator's requests are the priority class. They are exempt from the
+member share and from the per-application fair share: they are never counted in
+the denominator, never wait behind a member slot, and a static cap set on the
+administrator's own account is ignored. They remain subject to the runtime's
+physical capacity, because no policy can invent a slot.
+
+Members collectively may use `MEMBER_CAPACITY_SHARE` of the measured headroom
+(half by default). The remainder is the administrator's reserve. It stays unused
+while no administrator is working, which is the price of guaranteeing it at all
+times: a share that could be borrowed back would not be a reserve. Set the share
+to `1.0` to disable the reservation, or to `0` to keep the runtime entirely for
+administrators.
+
+Host keys carry no member identity and are already in the priority class.
+
 ### Worked example
 
 A shared runtime declares 16 slots, reports 4 running and no queue, and three
@@ -129,6 +146,7 @@ zero and every new request waits at the edge until the runtime drains.
 | `DYNAMIC_FAIR_SHARE` | environment | `false` | Enables the calculation above. |
 | `CAPACITY_PROBE_INTERVAL_MS` | environment | `30000` | Probe cadence, minimum `1000`. Set it to a few seconds for a responsive share. |
 | `USER_CONCURRENCY_MAX_WAIT_MS` | environment | `600000` | How long a queued request waits before a `429`. `0` waits until a slot frees. |
+| `MEMBER_CAPACITY_SHARE` | environment | `0.5` | Fraction of the headroom members may use; the rest is the administrator reserve. `1.0` disables it. |
 
 A request may shorten its own wait with `X-MultiVibe-Max-Wait-Ms`, including
 `0` to fail fast; the value never exceeds the operator's bound. That same header
@@ -166,7 +184,11 @@ than silently widened.
 - **Host keys.** A request authenticated by an environment or host key carries
   no member identity, so it is not divided: the runtime still counts it in
   `inFlight` and `queued`, which means it reduces everyone's headroom but is not
-  itself throttled by the share.
+  itself throttled by the share. Dashboard users with the `admin` role are in
+  the same priority class by role, not by key.
+- **Reserved capacity is idle when no administrator works.** Members are capped
+  at their share even then; the alternative would be a reserve that disappears
+  exactly when it is most useful.
 - **Cloudflare.** A proxied client cannot hold a connection open forever: an
   idle response is closed after about 100 seconds. A queue longer than that may
   be cut by the proxy, not by the edge.

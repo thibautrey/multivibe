@@ -252,6 +252,14 @@ pub struct EdgeConfig {
     /// `CAPACITY_PROBE_INTERVAL_MS` to a few seconds so the share follows the
     /// runtime's queue. The floor is one second.
     pub capacity_probe_interval: Duration,
+    /// Fraction of a shared runtime's headroom that members may use when the
+    /// dynamic fair share is on. The rest is reserved for administrators and
+    /// host keys, which are never throttled by the member share.
+    ///
+    /// `0.5` leaves an administrator half the runtime at all times while still
+    /// letting members use the other half. Override with
+    /// `MEMBER_CAPACITY_SHARE`; `0` reserves everything for administrators.
+    pub member_capacity_share: f64,
     /// How many edge processes serve this deployment.
     ///
     /// Admission counts in memory, so every limit is per-process. Declaring the
@@ -364,6 +372,7 @@ impl Default for EdgeConfig {
             ),
             dynamic_fair_share: false,
             capacity_probe_interval: capacity::PROBE_INTERVAL,
+            member_capacity_share: 0.5,
             edge_replicas: 1,
             admission_grace: admission::GracePolicy::default(),
             admin_token: String::new(),
@@ -627,6 +636,11 @@ impl EdgeConfig {
                 .and_then(|value| value.parse::<u64>().ok())
                 .map(|value| Duration::from_millis(value.max(1_000)))
                 .unwrap_or(defaults.capacity_probe_interval),
+            member_capacity_share: env("MEMBER_CAPACITY_SHARE")
+                .and_then(|value| value.parse::<f64>().ok())
+                .filter(|value| value.is_finite())
+                .map(|value| value.clamp(0.0, 1.0))
+                .unwrap_or(defaults.member_capacity_share),
             edge_replicas: env("EDGE_REPLICAS")
                 .and_then(|value| value.parse::<u32>().ok())
                 .unwrap_or(1)
@@ -1752,6 +1766,18 @@ fn user_concurrency_limit(users: &[Value], user_id: &str) -> Option<u32> {
         return None;
     }
     Some(limit.min(f64::from(admission::MAX_USER_CONCURRENCY)).floor() as u32)
+}
+
+/// Whether this dashboard user has the administrator role.
+///
+/// Administrators are exempt from the member share: their requests still
+/// consume the runtime, but they are never queued behind it, and the member
+/// share is what remains for everyone else.
+fn user_is_admin(users: &[Value], user_id: &str) -> bool {
+    user_value(users, user_id)
+        .and_then(|user| user.get("role"))
+        .and_then(Value::as_str)
+        == Some("admin")
 }
 
 /// How long a request may wait for its member's concurrency slot.
@@ -6483,6 +6509,11 @@ enum UserSlotError {
 struct FairShare {
     capacity: Arc<StdMutex<capacity::CapacityRegistry>>,
     account_ids: Vec<String>,
+    /// Fraction of the measured headroom members may use. The remainder is
+    /// what an administrator can always claim, and it is not taken away when
+    /// members are idle: an idle reservation costs nothing, an overrun costs an
+    /// administrator its runtime.
+    member_share: f64,
 }
 
 impl FairShare {
@@ -6511,7 +6542,19 @@ impl FairShare {
                 }
             }
         }
-        measured.then_some(total)
+        measured.then(|| {
+            let share = self.member_share.clamp(0.0, 1.0);
+            if share <= 0.0 {
+                0
+            } else if total == 0 {
+                0
+            } else {
+                // A positive share always leaves room for one member; rounding
+                // a small runtime down to zero would turn a documented share
+                // into a total block.
+                ((f64::from(total) * share).floor() as u32).max(1)
+            }
+        })
     }
 }
 
@@ -10684,15 +10727,20 @@ async fn proxy_inference(
     //
     // Job replay is exempt: it already runs behind the job scheduler's permit,
     // and parking it here would hold that permit for the whole wait.
-    let dynamic_fair = state
-        .config
-        .dynamic_fair_share
+    // Administrators are the priority class: their requests are not counted
+    // against the member share and never wait for a member slot. A host key
+    // already carries no member identity, so it is in the same class.
+    let admin = user_id.is_some_and(|id| user_is_admin(&store.users, id));
+    let dynamic_fair = (state.config.dynamic_fair_share && !admin)
         .then(|| FairShare {
             capacity: state.capacity.clone(),
             account_ids: shared_route_accounts(&store, &routes),
+            member_share: state.config.member_capacity_share,
         })
         .filter(|fair| !fair.account_ids.is_empty());
-    let static_cap = user_id.and_then(|id| user_concurrency_limit(&store.users, id));
+    let static_cap = (!admin)
+        .then(|| user_id.and_then(|id| user_concurrency_limit(&store.users, id)))
+        .flatten();
     let mut user_concurrency = match user_id.filter(|_| activity_kind.is_some()) {
         Some(id) if static_cap.is_some() || dynamic_fair.is_some() => {
             let wait = user_concurrency_wait(headers, state.config.user_concurrency_max_wait);
@@ -10831,9 +10879,7 @@ async fn proxy_inference(
                 // Layered admission applies only when the operator enabled the
                 // policy and this application has an explicit policy. Otherwise
                 // the request keeps the original physical-capacity behaviour.
-                let admission_share = state
-                    .config
-                    .admission_policy_enabled
+                let admission_share = (state.config.admission_policy_enabled && !admin)
                     .then(|| application_share(&store, application))
                     .flatten();
                 // A measured ceiling replaces the declaration; an account with
@@ -18644,6 +18690,7 @@ async fn admission_state_handler(State(state): State<EdgeState>, req: Request<Bo
             "dynamicFairShare": {
                 "enabled": state.config.dynamic_fair_share,
                 "probeIntervalMs": state.config.capacity_probe_interval.as_millis() as u64,
+                "memberCapacityShare": state.config.member_capacity_share,
             },
             "userConcurrency": {
                 "maxWaitMs": state.config.user_concurrency_max_wait.as_millis() as u64,
@@ -25416,7 +25463,14 @@ mod tests {
         FairShare {
             capacity: Arc::new(StdMutex::new(registry)),
             account_ids: vec!["acct".to_owned()],
+            member_share: 1.0,
         }
+    }
+
+    fn fair_share_for_members(max: u32, in_flight: u32, member_share: f64) -> FairShare {
+        let mut fair = fair_share(max, in_flight, 0);
+        fair.member_share = member_share;
+        fair
     }
 
     #[tokio::test]
@@ -25469,6 +25523,12 @@ mod tests {
             provider: Some("openai-compatible".to_owned()),
             access_token: "upstream-token".to_owned(),
             enabled: true,
+            // Four physical slots so the member cap, not the runtime, is what
+            // serializes the two requests in these tests.
+            capacity_profile: Some(CapacityProfile {
+                max_concurrent: Some(4),
+                ..Default::default()
+            }),
             ..Default::default()
         }];
         let mut users = vec![json!({
@@ -25519,6 +25579,7 @@ mod tests {
     async fn start_capped_edge(
         store: StoreFile,
         label: &str,
+        delay: Duration,
     ) -> (
         String,
         PathBuf,
@@ -25526,8 +25587,7 @@ mod tests {
         JoinHandle<()>,
         JoinHandle<()>,
     ) {
-        let (upstream_url, runtime_task) =
-            start_server(chat_upstream(Duration::from_millis(150))).await;
+        let (upstream_url, runtime_task) = start_server(chat_upstream(delay)).await;
         let mut account = store.accounts[0].clone();
         account.base_url = Some(format!("{upstream_url}/v1"));
         let mut store = store;
@@ -25547,7 +25607,12 @@ mod tests {
     #[tokio::test]
     async fn a_capped_member_queues_the_second_request_and_both_succeed() {
         let (url, store_path, jobs_path, edge_task, runtime_task) =
-            start_capped_edge(capped_member_store(1, Vec::new()), "cap-e2e").await;
+            start_capped_edge(
+                capped_member_store(1, Vec::new()),
+                "cap-e2e",
+                Duration::from_millis(150),
+            )
+            .await;
         let client = reqwest::Client::new();
         let payload = json!({"model": "chat-model", "messages": [{"role": "user", "content": "Hello"}]});
         let started = Instant::now();
@@ -25580,7 +25645,12 @@ mod tests {
     #[tokio::test]
     async fn a_member_that_asks_for_no_wait_is_refused_instead_of_queued() {
         let (url, store_path, jobs_path, edge_task, runtime_task) =
-            start_capped_edge(capped_member_store(1, Vec::new()), "cap-nowait").await;
+            start_capped_edge(
+                capped_member_store(1, Vec::new()),
+                "cap-nowait",
+                Duration::from_millis(150),
+            )
+            .await;
         let client = reqwest::Client::new();
         let payload = json!({"model": "chat-model", "messages": [{"role": "user", "content": "Hello"}]});
         let first = tokio::spawn({
@@ -25612,6 +25682,74 @@ mod tests {
             "user_concurrency_timeout"
         );
         assert_eq!(first.await.unwrap().status(), StatusCode::OK);
+        edge_task.abort();
+        runtime_task.abort();
+        let _ = fs::remove_file(store_path).await;
+        let _ = fs::remove_file(jobs_path).await;
+    }
+
+    #[test]
+    fn only_administrators_are_admins() {
+        let users = vec![
+            json!({"id": "usr_admin", "role": "admin"}),
+            json!({"id": "usr_member", "role": "member"}),
+            json!({"id": "usr_missing"}),
+        ];
+        assert!(user_is_admin(&users, "usr_admin"));
+        assert!(!user_is_admin(&users, "usr_member"));
+        assert!(!user_is_admin(&users, "usr_missing"));
+        assert!(!user_is_admin(&users, "ghost"));
+    }
+
+    #[test]
+    fn the_member_share_leaves_the_rest_of_the_runtime_for_administrators() {
+        // 16 slots, 4 running: 12 free. Members may use half of it.
+        let half = fair_share_for_members(16, 4, 0.5);
+        assert_eq!(half.headroom(), Some(6));
+        let all = fair_share_for_members(16, 4, 1.0);
+        assert_eq!(all.headroom(), Some(12), "12 free, not the raw ceiling");
+        let none = fair_share_for_members(16, 4, 0.0);
+        assert_eq!(
+            none.headroom(),
+            Some(0),
+            "a zero share reserves the whole runtime for administrators"
+        );
+        // Even a small runtime keeps one usable slot for members.
+        let tiny = fair_share_for_members(2, 0, 0.25);
+        assert_eq!(tiny.headroom(), Some(1));
+    }
+
+    #[tokio::test]
+    async fn an_administrator_is_not_limited_by_the_member_cap() {
+        let mut store = capped_member_store(1, Vec::new());
+        store.users[0]["role"] = json!("admin");
+        let (url, store_path, jobs_path, edge_task, runtime_task) = start_capped_edge(
+            store,
+            "admin-priority",
+            Duration::from_millis(200),
+        )
+        .await;
+        let client = reqwest::Client::new();
+        let payload = json!({"model": "chat-model", "messages": [{"role": "user", "content": "Hello"}]});
+        let started = Instant::now();
+        let first = client
+            .post(format!("{url}/v1/chat/completions"))
+            .bearer_auth("member-key")
+            .json(&payload)
+            .send();
+        let second = client
+            .post(format!("{url}/v1/chat/completions"))
+            .bearer_auth("member-key")
+            .json(&payload)
+            .send();
+        let (first, second) = tokio::join!(first, second);
+        assert_eq!(first.unwrap().status(), StatusCode::OK);
+        assert_eq!(second.unwrap().status(), StatusCode::OK);
+        assert!(
+            started.elapsed() < Duration::from_millis(350),
+            "the administrator cap of 1 must not serialize the requests, got {:?}",
+            started.elapsed()
+        );
         edge_task.abort();
         runtime_task.abort();
         let _ = fs::remove_file(store_path).await;
