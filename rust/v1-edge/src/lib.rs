@@ -6306,8 +6306,33 @@ struct AdmissionCounters {
     /// eight of eight in the reproduction, starving every other tenant. A
     /// session that holds three turns has borrowed three slots.
     grace_slots_held: HashMap<String, u32>,
-    waiters: HashMap<u64, HashSet<String>>,
+    waiters: HashMap<u64, AdmissionWaiterEntry>,
     next_waiter_id: u64,
+}
+
+/// Who is waiting, not just on which accounts.
+///
+/// The admission queue used to record only account ids, so the dashboard could
+/// report a depth but never attribute a wait: an operator saw "3 waiting" with
+/// no way to tell which application or API key caused it. The identity is
+/// captured when the wait starts and dropped with the waiter, so it never
+/// outlives the request it describes.
+#[derive(Clone, Debug, Default)]
+struct AdmissionWaiterInfo {
+    application: Option<String>,
+    api_key_id: Option<String>,
+    api_key_preview: Option<String>,
+    user_id: Option<String>,
+    model: Option<String>,
+    route: Option<String>,
+    session: Option<String>,
+    max_wait_ms: u64,
+    started_at: u64,
+}
+
+struct AdmissionWaiterEntry {
+    accounts: HashSet<String>,
+    info: AdmissionWaiterInfo,
 }
 
 struct AdmissionController {
@@ -6691,16 +6716,27 @@ impl AdmissionController {
             .observe(application, session, account_id, decoded_tokens, now);
     }
 
-    fn register_waiter<A: Borrow<Account>>(self: &Arc<Self>, accounts: &[A]) -> AdmissionWaiter {
+    fn register_waiter<A: Borrow<Account>>(
+        self: &Arc<Self>,
+        accounts: &[A],
+        info: AdmissionWaiterInfo,
+    ) -> AdmissionWaiter {
         let mut counters = self.counters();
         counters.next_waiter_id = counters.next_waiter_id.wrapping_add(1).max(1);
         let id = counters.next_waiter_id;
+        let info = AdmissionWaiterInfo {
+            started_at: now_ms(),
+            ..info
+        };
         counters.waiters.insert(
             id,
-            accounts
-                .iter()
-                .map(|account| account.borrow().id.clone())
-                .collect(),
+            AdmissionWaiterEntry {
+                accounts: accounts
+                    .iter()
+                    .map(|account| account.borrow().id.clone())
+                    .collect(),
+                info,
+            },
         );
         drop(counters);
         self.bump();
@@ -6708,6 +6744,34 @@ impl AdmissionController {
             controller: self.clone(),
             id: Some(id),
         }
+    }
+
+    /// Live admission waiters, oldest first. Read-only and content-free: it
+    /// names the requesting application, key and member so a queue can be
+    /// attributed, but never a prompt, a token or a raw API key.
+    fn waiters_snapshot(&self, now: u64) -> Vec<Value> {
+        let counters = self.counters();
+        let mut entries = counters.waiters.iter().collect::<Vec<_>>();
+        entries.sort_by_key(|(id, _)| **id);
+        entries
+            .into_iter()
+            .enumerate()
+            .map(|(index, (id, entry))| {
+                json!({
+                    "id": id,
+                    "position": index + 1,
+                    "application": entry.info.application,
+                    "apiKeyId": entry.info.api_key_id,
+                    "apiKeyPreview": entry.info.api_key_preview,
+                    "userId": entry.info.user_id,
+                    "model": entry.info.model,
+                    "route": entry.info.route,
+                    "session": entry.info.session,
+                    "waitedMs": now.saturating_sub(entry.info.started_at),
+                    "maxWaitMs": entry.info.max_wait_ms,
+                })
+            })
+            .collect()
     }
 
     fn has_capacity<A: Borrow<Account>>(&self, accounts: &[A]) -> bool {
@@ -6727,6 +6791,7 @@ impl AdmissionController {
         self: &Arc<Self>,
         accounts: &[A],
         max_wait: Duration,
+        info: AdmissionWaiterInfo,
     ) -> bool {
         if self.has_capacity(accounts) {
             return true;
@@ -6735,7 +6800,11 @@ impl AdmissionController {
             return false;
         }
 
-        let _waiter = self.register_waiter(accounts);
+        let info = AdmissionWaiterInfo {
+            max_wait_ms: max_wait.as_millis().try_into().unwrap_or(u64::MAX),
+            ..info
+        };
+        let _waiter = self.register_waiter(accounts, info);
         let deadline = tokio::time::Instant::now() + max_wait;
         loop {
             let notified = self.changed.notified();
@@ -6775,8 +6844,9 @@ impl AdmissionController {
         let queue_depth = counters
             .waiters
             .values()
-            .filter(|waiter_accounts| {
-                waiter_accounts
+            .filter(|waiter| {
+                waiter
+                    .accounts
                     .iter()
                     .any(|account_id| account_ids.contains(account_id.as_str()))
             })
@@ -6800,7 +6870,7 @@ impl AdmissionController {
         let ahead = counters
             .waiters
             .values()
-            .filter(|account_ids| account_ids.iter().any(|id| wanted.contains(id.as_str())))
+            .filter(|waiter| waiter.accounts.iter().any(|id| wanted.contains(id.as_str())))
             .count();
         ahead.try_into().unwrap_or(u32::MAX)
     }
@@ -10158,6 +10228,23 @@ async fn proxy_inference(
     let session_id = request_session_id(headers);
     let codex_session_id = request_codex_session_id(headers);
     let prompt_cache_session_id = session_id.clone().or_else(|| codex_session_id.clone());
+    // Captured once, before the admission loop: a blocked request must be
+    // attributable to the application and key that sent it, not just to the
+    // pool it is waiting on. Content-free by construction.
+    let waiter_info = AdmissionWaiterInfo {
+        application: Some(application.to_owned()),
+        api_key_id: api_key.map(|key| key.id.clone()),
+        api_key_preview: api_key.map(|key| key.preview.clone()),
+        user_id: user_id.map(str::to_owned),
+        model: Some(if requested_model.trim().is_empty() {
+            routing_model.clone()
+        } else {
+            requested_model.clone()
+        }),
+        route: Some(path.to_owned()),
+        session: prompt_cache_session_id.clone(),
+        ..Default::default()
+    };
     let mut last_status = StatusCode::SERVICE_UNAVAILABLE;
     let mut last_error = "no eligible account configured".to_owned();
     let mut attempted = 0_usize;
@@ -11089,7 +11176,7 @@ async fn proxy_inference(
             let waited_before = admission_started_at.elapsed();
             if state
                 .admission
-                .wait_for_capacity(&saturated_accounts, remaining_wait)
+                .wait_for_capacity(&saturated_accounts, remaining_wait, waiter_info.clone())
                 .await
             {
                 // Charged only when the client really blocked and then got a
@@ -14289,6 +14376,38 @@ impl JobManager {
         } else {
             Ok(None)
         }
+    }
+
+    /// Deferred jobs that exist but are not answering yet, oldest first.
+    /// Operator-facing and content-free: the request body and headers stay in
+    /// the store, only the attribution fields are projected.
+    async fn queue_snapshot(&self, now: u64) -> Vec<Value> {
+        let state = self.state.lock().await;
+        let mut jobs = state
+            .jobs
+            .values()
+            .filter(|job| matches!(job.status.as_str(), "queued" | "retry" | "running"))
+            .collect::<Vec<_>>();
+        jobs.sort_by_key(|job| (job.not_before, job.created_at, job.id.clone()));
+        jobs.into_iter()
+            .map(|job| {
+                json!({
+                    "id": job.id,
+                    "application": job.application,
+                    "apiKeyId": job.api_key_id,
+                    "apiKeyPreview": job.api_key_preview,
+                    "userId": job.user_id,
+                    "model": job.model,
+                    "status": job.status,
+                    "priority": job.priority,
+                    "attempts": job.attempts,
+                    "maxAttempts": job.max_attempts,
+                    "createdAt": job.created_at,
+                    "notBefore": job.not_before,
+                    "queuedMs": now.saturating_sub(job.created_at),
+                })
+            })
+            .collect()
     }
 
     async fn pending_webhook_deliveries(&self, now: u64) -> Vec<(Job, WebhookDelivery)> {
@@ -18025,11 +18144,21 @@ async fn admission_state_handler(State(state): State<EdgeState>, req: Request<Bo
                 .collect::<Vec<_>>(),
         })
     };
+    // Live queue: inline waiters are in memory and disappear with the request;
+    // deferred jobs are persisted until they run. Both are read together so the
+    // dashboard shows one queue rather than two half-pictures.
+    let queue_waiters = state.admission.waiters_snapshot(now);
+    let queue_jobs = state.jobs.queue_snapshot(now).await;
     json_response(
         StatusCode::OK,
         json!({
             "object": "multivibe.admission.state",
             "enabled": state.config.admission_policy_enabled,
+            "queue": {
+                "generatedAt": now,
+                "admission": queue_waiters,
+                "jobs": queue_jobs,
+            },
             "grace": {
                 "ttlMs": grace_policy.ttl.as_millis() as u64,
                 "maxAgeMs": grace_policy.max_age.as_millis() as u64,
@@ -24354,7 +24483,11 @@ mod tests {
         let waiter = tokio::spawn(async move {
             let accounts = [waiting_target];
             if waiting_admission
-                .wait_for_capacity(&accounts, Duration::from_secs(1))
+                .wait_for_capacity(
+                    &accounts,
+                    Duration::from_secs(1),
+                    AdmissionWaiterInfo::default(),
+                )
                 .await
             {
                 waiting_admission
@@ -24385,7 +24518,11 @@ mod tests {
 
         let (_, held_lease) = admission.acquire_any(&[target.clone()]).unwrap();
         let timed_out = admission
-            .wait_for_capacity(&[target.clone()], Duration::from_millis(10))
+            .wait_for_capacity(
+                &[target.clone()],
+                Duration::from_millis(10),
+                AdmissionWaiterInfo::default(),
+            )
             .await;
         assert!(!timed_out);
         assert_eq!(admission.snapshot(&[target.clone()]), (0, 0));
@@ -24511,8 +24648,8 @@ mod tests {
         let accounts = [share_account("acct", 2)];
         assert_eq!(controller.queue_position(&accounts), 0, "nothing waiting");
 
-        let first = controller.register_waiter(&accounts);
-        let second = controller.register_waiter(&accounts);
+        let first = controller.register_waiter(&accounts, AdmissionWaiterInfo::default());
+        let second = controller.register_waiter(&accounts, AdmissionWaiterInfo::default());
         assert_eq!(controller.queue_position(&accounts), 2, "two are ahead");
         drop(first);
         assert_eq!(controller.queue_position(&accounts), 1, "one left the queue");
@@ -24526,6 +24663,43 @@ mod tests {
         );
         drop(second);
         assert_eq!(controller.queue_position(&accounts), 0);
+    }
+
+    #[test]
+    fn the_queue_snapshot_attributes_a_wait_to_its_application_key_and_member() {
+        // "3 waiting" is not actionable. The operator needs the application and
+        // the key behind each wait, but the snapshot must stay content-free and
+        // must not outlive the request: the entry disappears with the waiter.
+        let controller = Arc::new(AdmissionController::new(Arc::new(AtomicU64::new(1))));
+        let accounts = [share_account("acct", 1)];
+        let waiter = controller.register_waiter(
+            &accounts,
+            AdmissionWaiterInfo {
+                application: Some("hermes".to_owned()),
+                api_key_id: Some("key-1".to_owned()),
+                api_key_preview: Some("sk-1234••••abcd".to_owned()),
+                user_id: Some("user-1".to_owned()),
+                model: Some("gpt-5".to_owned()),
+                route: Some("/v1/responses".to_owned()),
+                session: Some("session-1".to_owned()),
+                max_wait_ms: 30_000,
+                ..Default::default()
+            },
+        );
+
+        let snapshot = controller.waiters_snapshot(now_ms());
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(snapshot[0]["application"], "hermes");
+        assert_eq!(snapshot[0]["apiKeyId"], "key-1");
+        assert_eq!(snapshot[0]["apiKeyPreview"], "sk-1234••••abcd");
+        assert_eq!(snapshot[0]["userId"], "user-1");
+        assert_eq!(snapshot[0]["model"], "gpt-5");
+        assert_eq!(snapshot[0]["route"], "/v1/responses");
+        assert_eq!(snapshot[0]["position"], 1);
+        assert_eq!(snapshot[0]["maxWaitMs"], 30_000);
+
+        drop(waiter);
+        assert!(controller.waiters_snapshot(now_ms()).is_empty());
     }
 
     #[test]

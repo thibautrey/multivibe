@@ -25,6 +25,23 @@ Session reports are stored for up to four filter windows. New events mark their 
 
 The worker bounds its query cache and the client shares identical in-flight requests. Dashboard polling runs only for the visible activity view, pauses in hidden browser tabs, prevents overlap, and discards obsolete range responses. Turn details are displayed one page at a time.
 
+## Live queue
+
+The Activity page has a **Queue** view for requests the runtime has accepted but
+not answered yet. It polls `GET /admin/admission/state` every two seconds and
+reads the `queue` object added to that operator view:
+
+- `queue.admission` lists the in-memory waiters blocked by the admission
+  policy, oldest first, with `application`, `apiKeyId`, `apiKeyPreview`,
+  `userId`, `model`, `route`, `waitedMs` and `maxWaitMs`.
+- `queue.jobs` lists deferred jobs that are `queued`, `retry` or `running`, with
+  the same attribution fields plus `status`, `priority` and `attempts`.
+
+Both lists are content-free: no prompt, response, token or raw API key is
+recorded. A waiter exists only for the duration of the blocked request, so the
+view is a snapshot rather than a history. Attribution is captured when the wait
+starts, which is the only moment the edge still knows who is blocked.
+
 ## Retention
 
 `entries` and the rollup tables are pruned by a background sweep on the existing
