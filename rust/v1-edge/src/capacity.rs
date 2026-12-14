@@ -31,6 +31,10 @@ pub const STALE_AFTER_MS: u64 = 90 * 1_000;
 pub struct MetricSample {
     pub max_concurrent: Option<u32>,
     pub in_flight: Option<u32>,
+    /// Requests the runtime has accepted but not started. Distinct from
+    /// `in_flight`: a runtime with a queue is already saturated, and admitting
+    /// more work only lengthens a queue the edge does not control.
+    pub queued: Option<u32>,
     pub prefill_tokens_per_second: Option<f64>,
     pub decode_tokens_per_second: Option<f64>,
 }
@@ -54,7 +58,19 @@ impl MetricSample {
         };
         Self {
             max_concurrent: count(&["maxConcurrent", "max_concurrent"]),
-            in_flight: count(&["inFlight", "in_flight", "queueDepth", "queue_depth"]),
+            in_flight: count(&[
+                "inFlight",
+                "in_flight",
+                "requestsRunning",
+                "requests_running",
+            ]),
+            queued: count(&[
+                "queued",
+                "queueDepth",
+                "queue_depth",
+                "requestsWaiting",
+                "requests_waiting",
+            ]),
             prefill_tokens_per_second: number(&[
                 "prefillTokensPerSecond",
                 "prefill_tokens_per_second",
@@ -65,12 +81,80 @@ impl MetricSample {
             ]),
         }
     }
+
+    /// Parse a Prometheus text exposition into a sample.
+    ///
+    /// A growing number of runtimes publish load only as Prometheus text (vLLM
+    /// and SGLang among them). Requiring an operator to run a JSON shim just to
+    /// report two counters would make the feature usable only where someone
+    /// wrote that shim, so the edge understands the two names it needs.
+    ///
+    /// Recognised names, summed across labels:
+    /// - in flight: `multivibe_in_flight`, `multivibe_requests_running`,
+    ///   `vllm:num_requests_running`, `sglang:num_running_reqs`
+    /// - queued: `multivibe_queued`, `multivibe_requests_waiting`,
+    ///   `vllm:num_requests_waiting`, `sglang:num_queue_reqs`
+    /// - ceiling: `multivibe_max_concurrent`
+    ///
+    /// Summing is deliberate: one process may expose one series per engine or
+    /// model, and the gate is about the whole endpoint, not one series.
+    pub fn from_prometheus(text: &str) -> Self {
+        let mut in_flight: Option<f64> = None;
+        let mut queued: Option<f64> = None;
+        let mut max_concurrent: Option<f64> = None;
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let mut fields = line.split_whitespace();
+            let Some(series) = fields.next() else {
+                continue;
+            };
+            let Some(value) = fields.next().and_then(|value| value.parse::<f64>().ok()) else {
+                continue;
+            };
+            if !value.is_finite() || value < 0.0 {
+                continue;
+            }
+            let name = series.split('{').next().unwrap_or(series).trim();
+            let target = match name {
+                "multivibe_in_flight"
+                | "multivibe_requests_running"
+                | "vllm:num_requests_running"
+                | "sglang:num_running_reqs" => &mut in_flight,
+                "multivibe_queued"
+                | "multivibe_requests_waiting"
+                | "vllm:num_requests_waiting"
+                | "sglang:num_queue_reqs" => &mut queued,
+                "multivibe_max_concurrent" => &mut max_concurrent,
+                _ => continue,
+            };
+            *target = Some(target.unwrap_or(0.0) + value);
+        }
+        let count = |value: Option<f64>| {
+            value
+                .filter(|value| value.fract() == 0.0 && *value <= f64::from(u32::MAX))
+                .map(|value| value as u32)
+        };
+        Self {
+            max_concurrent: count(max_concurrent),
+            in_flight: count(in_flight),
+            queued: count(queued),
+            prefill_tokens_per_second: None,
+            decode_tokens_per_second: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
 struct Observed {
     /// The ceiling in force. Starts at the declared value.
     ceiling: u32,
+    /// Load reported alongside the ceiling. Kept even when the ceiling does not
+    /// move: the dynamic fair share reads it on every sample.
+    in_flight: Option<u32>,
+    queued: Option<u32>,
     prefill_tokens_per_second: Option<f64>,
     decode_tokens_per_second: Option<f64>,
     observed_at: u64,
@@ -150,6 +234,41 @@ impl CapacityRegistry {
         }
     }
 
+    /// Requests the runtime reported as running in the last sample.
+    #[must_use]
+    pub fn in_flight(&self, account_id: &str) -> Option<u32> {
+        self.observed.get(account_id).and_then(|observed| observed.in_flight)
+    }
+
+    /// Requests the runtime reported as accepted but not started.
+    #[must_use]
+    pub fn queued(&self, account_id: &str) -> Option<u32> {
+        self.observed.get(account_id).and_then(|observed| observed.queued)
+    }
+
+    /// Capacity a dynamic scheduler may still use, from the last sample.
+    ///
+    /// `None` when there is no sample or it is stale: a stale load says nothing
+    /// about the runtime's queue, and the caller falls back to the ceiling. A
+    /// request already waiting in the runtime counts against the ceiling: the
+    /// runtime accepted it, and adding to that queue is what turns one caller's
+    /// burst into everybody's latency.
+    #[must_use]
+    pub fn headroom(&self, account_id: &str, now: u64) -> Option<u32> {
+        let observed = self.observed.get(account_id)?;
+        if now.saturating_sub(observed.observed_at) > STALE_AFTER_MS {
+            return None;
+        }
+        let in_flight = observed.in_flight.unwrap_or(0);
+        let queued = observed.queued.unwrap_or(0);
+        Some(
+            observed
+                .ceiling
+                .saturating_sub(in_flight)
+                .saturating_sub(queued),
+        )
+    }
+
     /// Apply one sample. `None` for `max_concurrent` means the runtime did not
     /// report a ceiling; the observation is still refreshed for the throughput
     /// figures, but the gate does not move.
@@ -178,6 +297,8 @@ impl CapacityRegistry {
                 account_id.to_owned(),
                 Observed {
                     ceiling: base,
+                    in_flight: sample.in_flight,
+                    queued: sample.queued,
                     prefill_tokens_per_second: sample
                         .prefill_tokens_per_second
                         .or(previous.as_ref().and_then(|o| o.prefill_tokens_per_second)),
@@ -200,6 +321,8 @@ impl CapacityRegistry {
                 account_id.to_owned(),
                 Observed {
                     ceiling: reported,
+                    in_flight: sample.in_flight,
+                    queued: sample.queued,
                     prefill_tokens_per_second: sample.prefill_tokens_per_second,
                     decode_tokens_per_second: sample.decode_tokens_per_second,
                     observed_at: now,
@@ -229,6 +352,8 @@ impl CapacityRegistry {
                 account_id.to_owned(),
                 Observed {
                     ceiling,
+                    in_flight: sample.in_flight,
+                    queued: sample.queued,
                     prefill_tokens_per_second: sample.prefill_tokens_per_second,
                     decode_tokens_per_second: sample.decode_tokens_per_second,
                     observed_at: now,
@@ -246,6 +371,8 @@ impl CapacityRegistry {
             account_id.to_owned(),
             Observed {
                 ceiling: base,
+                in_flight: sample.in_flight,
+                queued: sample.queued,
                 prefill_tokens_per_second: sample.prefill_tokens_per_second,
                 decode_tokens_per_second: sample.decode_tokens_per_second,
                 observed_at: now,
@@ -268,6 +395,12 @@ pub const PROBE_INTERVAL: Duration = Duration::from_secs(30);
 /// A metrics endpoint that has not answered by this deadline is treated as
 /// absent for this cycle, never as "capacity unchanged".
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+/// Largest metrics body the probe will read.
+///
+/// A Prometheus exposition with per-request histograms is easily larger than a
+/// small JSON object: one production vLLM engine reports about 90 KiB. The
+/// bound stays explicit so the probe cannot become an unbounded reader.
+pub const PROBE_BODY_LIMIT: usize = 1024 * 1024;
 
 #[cfg(test)]
 mod tests {
@@ -278,6 +411,7 @@ mod tests {
         MetricSample {
             max_concurrent: max,
             in_flight,
+            queued: None,
             prefill_tokens_per_second: None,
             decode_tokens_per_second: None,
         }
@@ -303,6 +437,61 @@ mod tests {
         assert_eq!(MetricSample::from_json(&json!({"maxConcurrent": 2.5})).max_concurrent, None);
         assert_eq!(MetricSample::from_json(&json!({"maxConcurrent": -1})).max_concurrent, None);
         assert_eq!(MetricSample::from_json(&json!({"maxConcurrent": "8"})).max_concurrent, None);
+    }
+
+    #[test]
+    fn a_queue_is_not_an_in_flight_count() {
+        // The two numbers answer different questions. `queueDepth` used to be
+        // read as in-flight, which made a runtime with a queue look busy but
+        // idle enough to keep admitting work.
+        let sample = MetricSample::from_json(&json!({
+            "maxConcurrent": 16, "inFlight": 3, "queueDepth": 9
+        }));
+        assert_eq!(sample.in_flight, Some(3));
+        assert_eq!(sample.queued, Some(9));
+    }
+
+    #[test]
+    fn prometheus_metrics_are_summed_across_engines() {
+        let text = r#"
+# HELP vllm:num_requests_running Running requests.
+vllm:num_requests_running{engine="0",model_name="model"} 3.0
+vllm:num_requests_running{engine="1",model_name="model"} 2.0
+vllm:num_requests_waiting{engine="0",model_name="model"} 4.0
+vllm:num_requests_waiting{engine="1",model_name="model"} 1.0
+multivibe_max_concurrent 16
+"#;
+        let sample = MetricSample::from_prometheus(text);
+        assert_eq!(sample.in_flight, Some(5));
+        assert_eq!(sample.queued, Some(5));
+        assert_eq!(sample.max_concurrent, Some(16));
+    }
+
+    #[test]
+    fn a_generic_prometheus_feed_is_understood() {
+        let text = "multivibe_in_flight 2\nmultivibe_queued 1\n";
+        let sample = MetricSample::from_prometheus(text);
+        assert_eq!(sample.in_flight, Some(2));
+        assert_eq!(sample.queued, Some(1));
+    }
+
+    #[test]
+    fn headroom_counts_the_runtime_queue_and_expires() {
+        let mut registry = CapacityRegistry::new();
+        registry.declare("acct", 16);
+        let mut first = sample(Some(16), Some(5));
+        first.queued = Some(3);
+        registry.apply("acct", &first, 1_000);
+        assert_eq!(registry.headroom("acct", 1_000), Some(8));
+
+        // Saturated: the runtime queue already fills the ceiling.
+        let mut busy = sample(Some(16), Some(16));
+        busy.queued = Some(2);
+        registry.apply("acct", &busy, 2_000);
+        assert_eq!(registry.headroom("acct", 2_000), Some(0));
+
+        // A stale sample says nothing about the current queue.
+        assert_eq!(registry.headroom("acct", 2_000 + STALE_AFTER_MS + 1), None);
     }
 
     #[test]
@@ -394,6 +583,7 @@ mod tests {
             &MetricSample {
                 max_concurrent: None,
                 in_flight: None,
+                queued: None,
                 prefill_tokens_per_second: Some(150.0),
                 decode_tokens_per_second: Some(45.0),
             },

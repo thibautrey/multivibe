@@ -91,10 +91,16 @@ function cleanStatus(value: unknown): "active" | "suspended" | undefined {
  */
 function parseConcurrency(value: unknown): { value?: number } | { error: true } {
   if (value === null || value === undefined || value === "") return {};
-  const numeric = Number(value);
-  if (!Number.isFinite(numeric) || numeric < 0) return { error: true };
-  if (numeric === 0) return {};
-  return { value: Math.min(1024, Math.floor(numeric)) };
+  if (
+    typeof value !== "number" ||
+    !Number.isInteger(value) ||
+    value < 0 ||
+    value > 1024
+  ) {
+    return { error: true };
+  }
+  if (value === 0) return {};
+  return { value };
 }
 
 function mergeQuota(existing: UserQuota, raw: Record<string, unknown>): UserQuota {

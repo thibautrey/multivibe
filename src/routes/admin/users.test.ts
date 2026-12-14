@@ -587,16 +587,36 @@ test("a member concurrency cap is optional, stored and cleared", async () => {
     assert.equal(created.body.user.maxConcurrentRequests, 3);
     assert.equal((await store.findUser(created.body.user.id))?.maxConcurrentRequests, 3);
 
-    // A fractional value is floored, never stored as a queue length.
     const patched = await json(
       await fetch(`${baseUrl}/admin/users/${created.body.user.id}`, {
         method: "PATCH",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ maxConcurrentRequests: 2.9 }),
+        body: JSON.stringify({ maxConcurrentRequests: 2 }),
       }),
     );
     assert.equal(patched.status, 200);
     assert.equal(patched.body.user.maxConcurrentRequests, 2);
+
+    // Another edit never clears or rewrites the cap.
+    const renamed = await json(
+      await fetch(`${baseUrl}/admin/users/${created.body.user.id}`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ name: "Renamed" }),
+      }),
+    );
+    assert.equal(renamed.status, 200);
+    assert.equal(renamed.body.user.maxConcurrentRequests, 2);
+
+    // A fractional or oversized value is refused rather than silently changed.
+    for (const invalid of [2.9, 1025, "3", true]) {
+      const response = await fetch(`${baseUrl}/admin/users/${created.body.user.id}`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ maxConcurrentRequests: invalid }),
+      });
+      assert.equal(response.status, 400, `refuses ${JSON.stringify(invalid)}`);
+    }
 
     // `null`, an empty field and `0` all mean "no cap", and the field then
     // disappears from the public user instead of reading as unlimited-by-zero.
@@ -638,7 +658,8 @@ test("a member concurrency cap is optional, stored and cleared", async () => {
   });
 });
 
-test("a failing invitation email never blocks account creation", async () => {  const notifyUser: AdminUserNotifier = async () => {
+test("a failing invitation email never blocks account creation", async () => {
+  const notifyUser: AdminUserNotifier = async () => {
     throw new Error("relay down");
   };
   await withUsersServer(
