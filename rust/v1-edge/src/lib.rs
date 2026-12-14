@@ -6546,13 +6546,10 @@ impl FairShare {
             let share = self.member_share.clamp(0.0, 1.0);
             if share <= 0.0 {
                 0
-            } else if total == 0 {
-                0
             } else {
-                // A positive share always leaves room for one member; rounding
-                // a small runtime down to zero would turn a documented share
-                // into a total block.
-                ((f64::from(total) * share).floor() as u32).max(1)
+                // Rounded down, never up: rounding the last slot to the members
+                // would take it from the reserve it is supposed to protect.
+                (f64::from(total) * share).floor() as u32
             }
         })
     }
@@ -25714,9 +25711,9 @@ mod tests {
             Some(0),
             "a zero share reserves the whole runtime for administrators"
         );
-        // Even a small runtime keeps one usable slot for members.
+        // A small runtime rounds in favour of the reserve, not the members.
         let tiny = fair_share_for_members(2, 0, 0.25);
-        assert_eq!(tiny.headroom(), Some(1));
+        assert_eq!(tiny.headroom(), Some(0));
     }
 
     #[tokio::test]

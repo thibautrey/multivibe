@@ -114,7 +114,9 @@ administrator's own account is ignored. They remain subject to the runtime's
 physical capacity, because no policy can invent a slot.
 
 Members collectively may use `MEMBER_CAPACITY_SHARE` of the measured headroom
-(half by default). The remainder is the administrator's reserve. It stays unused
+(half by default), rounded down: on a runtime small enough that the reserve is
+the whole remainder, members get no slot rather than a slot taken from the
+reserve. The remainder is the administrator's reserve. It stays unused
 while no administrator is working, which is the price of guaranteeing it at all
 times: a share that could be borrowed back would not be a reserve. Set the share
 to `1.0` to disable the reservation, or to `0` to keep the runtime entirely for
