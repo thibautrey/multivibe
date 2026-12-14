@@ -47,6 +47,17 @@ pub const DEFAULT_MAX_CONCURRENT_SHARE: f64 = 0.25;
 /// Additional slots granted only when no other application is using the account.
 pub const DEFAULT_BURST: u32 = 1;
 
+/// How long a request waits for its member's concurrency slot by default.
+///
+/// The cap is a queue: the request is served when a slot frees, so this value
+/// only bounds how long it can sit behind a long-running request. Ten minutes
+/// absorbs a burst of agents without turning a short overlap into a failure.
+pub const DEFAULT_USER_CONCURRENCY_WAIT_MS: u64 = 10 * 60 * 1_000;
+/// Highest per-member concurrency a store entry can declare. A member who needs
+/// more than this is a load generator, not a person, and an enormous value is
+/// far more likely to be a typo than an intention.
+pub const MAX_USER_CONCURRENCY: u32 = 1_024;
+
 /// Grace is only offered to a session that started while the account was
 /// comfortably below saturation. A conversation that began during a spike is
 /// not "already running" in the sense the promise means.

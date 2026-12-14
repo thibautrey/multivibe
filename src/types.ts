@@ -883,6 +883,11 @@ export type User = {
   plan?: UserPlan;
   /** Model ids this member may call. Absent or empty means every exposed model. */
   allowedModels?: string[];
+  /**
+   * Optional cap on this member's simultaneous inference requests. The surplus
+   * waits in a queue instead of failing. Absent means no cap.
+   */
+  maxConcurrentRequests?: number;
   windowUsage?: Record<string, UserWindowUsage>;
   /**
    * Unspent monthly allowance carried into the current period by the
@@ -943,6 +948,8 @@ export type PublicUser = {
   plan?: UserPlan;
   allowedModels?: string[];
   quotaWindows?: PublicUserQuotaWindow[];
+  /** Optional cap on simultaneous inference requests; absent means no cap. */
+  maxConcurrentRequests?: number;
   invitePending?: boolean;
   inviteExpiresAt?: number;
   /** False when the member opted out of onboarding product tips. */

@@ -792,6 +792,8 @@ export type DashboardUser = {
   carryUsd?: number;
   plan?: DashboardUserPlan;
   allowedModels?: string[];
+  /** Optional cap on simultaneous inference requests; absent means no cap. */
+  maxConcurrentRequests?: number;
   quotaWindows?: DashboardUserQuotaWindowState[];
   invitePending?: boolean;
   inviteExpiresAt?: number;

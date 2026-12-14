@@ -516,6 +516,9 @@ export function publicUser(user: User): PublicUser {
       : {}),
     ...(user.plan ? { plan: structuredClonePlan(user.plan) } : {}),
     ...(user.allowedModels?.length ? { allowedModels: [...user.allowedModels] } : {}),
+    ...(typeof user.maxConcurrentRequests === "number" && user.maxConcurrentRequests >= 1
+      ? { maxConcurrentRequests: user.maxConcurrentRequests }
+      : {}),
     ...(quotaStateValue.windows.length ? { quotaWindows: quotaStateValue.windows } : {}),
     ...(user.invite
       ? { invitePending: true, inviteExpiresAt: user.invite.expiresAt }

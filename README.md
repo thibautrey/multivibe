@@ -168,6 +168,18 @@ optional 5-hour and/or weekly caps. Picking a saved plan in **Users** copies
 its windows onto the member, where the same reset and enforcement apply; custom
 windows remain available.
 
+A member can also carry an optional **concurrency cap**
+(`maxConcurrentRequests`) that bounds how many inference requests run at once.
+Requests beyond the cap are queued rather than refused: each waits for a free
+slot in arrival order and runs as soon as one frees, so several agents on one
+account slow down instead of failing. The cap is per member across all of their
+API keys, a blank value means no cap, and the wait is bounded by
+`USER_CONCURRENCY_MAX_WAIT_MS` (ten minutes by default; `0` waits until a slot
+frees or the client disconnects). Only a request that reaches that ceiling is
+refused, with `429 user_concurrency_timeout` and `Retry-After`. Like the other
+admission counters, the cap is counted per edge process; a deployment that runs
+several edge replicas sees the sum of their independent counts.
+
 A user can also hold a **prepaid balance** (`walletUsd`), credited by an admin
 from the **Users** tab or by a card through the **Credit** tab. Members can also
 schedule an automatic top-up: when their available credit reaches the threshold
