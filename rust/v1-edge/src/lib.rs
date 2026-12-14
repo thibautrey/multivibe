@@ -6528,18 +6528,14 @@ impl FairShare {
         let mut total = 0_u32;
         let mut measured = false;
         for account_id in &self.account_ids {
-            match registry.headroom(account_id, now) {
-                Some(headroom) => {
-                    measured = true;
-                    total = total.saturating_add(headroom);
-                }
-                // No fresh load: the ceiling is still a usable bound, and
-                // treating the account as absent would silently widen the gate.
-                None => {
-                    if let Some(ceiling) = registry.ceiling(account_id) {
-                        total = total.saturating_add(ceiling);
-                    }
-                }
+            // A stale load keeps the last known headroom; it never falls back to
+            // the full ceiling, which would treat silence as an idle runtime.
+            if let Some(headroom) = registry
+                .headroom(account_id, now)
+                .or_else(|| registry.headroom_any(account_id))
+            {
+                measured = true;
+                total = total.saturating_add(headroom);
             }
         }
         measured.then(|| {
@@ -10612,16 +10608,22 @@ async fn proxy_inference(
 ) -> Result<ProxyResult, Response> {
     let started_at = now_ms();
     let admission_started_at = Instant::now();
+    let client_wait = header_value(headers, "x-multivibe-max-wait-ms")
+        .is_some_and(|value| !value.trim().is_empty());
     let mut max_admission_wait = admission_wait(headers)?;
-    if max_admission_wait.is_zero() && state.config.dynamic_fair_share {
+    if state.config.dynamic_fair_share && !client_wait {
         // Dynamic sharing already queues the member's surplus; letting the
         // account admission give up instantly would turn a momentary race for
         // the last slot into a 429. Wait inline, within the budget a proxied
-        // client can actually hold open.
-        max_admission_wait = state
-            .config
-            .user_concurrency_max_wait
-            .min(Duration::from_millis(admission::INLINE_MAX_WAIT_MS));
+        // client can actually hold open. An explicit header still wins,
+        // including `0` for "fail fast"; a configured `0` (no member ceiling)
+        // cannot mean "no account wait", so it uses the inline budget.
+        let inline = Duration::from_millis(admission::INLINE_MAX_WAIT_MS);
+        max_admission_wait = if state.config.user_concurrency_max_wait.is_zero() {
+            inline
+        } else {
+            state.config.user_concurrency_max_wait.min(inline)
+        };
     }
     let require_confidential = confidential_requested(&state.config, headers)?;
     if require_confidential && !confidential_path_supported(path) {
@@ -15226,7 +15228,6 @@ async fn capacity_probe_once(state: &EdgeState) {
         Ok(store) => store,
         Err(_) => return,
     };
-    let now = now_ms();
     for account in store.accounts.iter().filter(|account| account.enabled) {
         let declared = declared_max_concurrent(account);
         {
@@ -15261,6 +15262,9 @@ async fn capacity_probe_once(state: &EdgeState) {
             Ok(body) if body.len() <= capacity::PROBE_BODY_LIMIT => body,
             _ => continue,
         };
+        // Read the clock per account: a sequential pass over several runtime
+        // endpoints can take longer than the freshness window itself.
+        let now = now_ms();
         let sample = match serde_json::from_slice::<Value>(&body) {
             Ok(value) => capacity::MetricSample::from_json(&value),
             // Runtimes that publish load only as Prometheus text (vLLM and
@@ -25464,6 +25468,28 @@ mod tests {
         }
     }
 
+    fn fair_share_stale(max: u32, in_flight: u32) -> FairShare {
+        let mut registry = capacity::CapacityRegistry::new();
+        registry.declare("acct", max);
+        let sample = capacity::MetricSample {
+            max_concurrent: Some(max),
+            in_flight: Some(in_flight),
+            queued: Some(0),
+            prefill_tokens_per_second: None,
+            decode_tokens_per_second: None,
+        };
+        registry.apply(
+            "acct",
+            &sample,
+            now_ms().saturating_sub(capacity::STALE_AFTER_MS + 1),
+        );
+        FairShare {
+            capacity: Arc::new(StdMutex::new(registry)),
+            account_ids: vec!["acct".to_owned()],
+            member_share: 1.0,
+        }
+    }
+
     fn fair_share_for_members(max: u32, in_flight: u32, member_share: f64) -> FairShare {
         let mut fair = fair_share(max, in_flight, 0);
         fair.member_share = member_share;
@@ -25683,6 +25709,22 @@ mod tests {
         runtime_task.abort();
         let _ = fs::remove_file(store_path).await;
         let _ = fs::remove_file(jobs_path).await;
+    }
+
+    #[test]
+    fn a_stale_measurement_does_not_reopen_the_gate() {
+        // The runtime was saturated when last seen, then stopped answering.
+        // Silence is not an empty runtime: the share stays at zero.
+        let stale = fair_share_stale(16, 16);
+        assert_eq!(stale.headroom(), Some(0));
+        // Never measured at all: the dynamic share does not apply, and the
+        // static cap/declared ceiling remain the only bounds.
+        let unmeasured = FairShare {
+            capacity: Arc::new(StdMutex::new(capacity::CapacityRegistry::new())),
+            account_ids: vec!["acct".to_owned()],
+            member_share: 1.0,
+        };
+        assert_eq!(unmeasured.headroom(), None);
     }
 
     #[test]

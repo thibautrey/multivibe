@@ -47,9 +47,11 @@ vllm:num_requests_running{engine="0",model_name="model"} 4.0
 vllm:num_requests_waiting{engine="0",model_name="model"} 0.0
 ```
 
-A probe that fails, times out or returns an unusable body changes nothing: the
-last observation keeps its ceiling and its load is treated as stale. Silence is
-not evidence of free capacity.
+A probe that fails, times out or returns a body with none of the fields above
+changes nothing: the last observation keeps its ceiling and its load. A body
+with a load figure but no ceiling keeps the declared ceiling and refreshes the
+load, so a throughput-only sample never erases what is known about the queue.
+Silence is not evidence of free capacity.
 
 An account that already serves an OpenAI-compatible runtime usually only needs
 its metrics URL pointed at the endpoint that runtime exposes:
@@ -80,6 +82,11 @@ active members  = members with an in-flight request  (plus this one if new)
 member limit    = max(1, headroom / active members)   if headroom > 0
 member limit    = 0                                   otherwise
 ```
+
+`inFlight` and `queued` come from the last sample. When a sample is stale, the
+last measured headroom is kept: a probe that stops answering does not mean the
+runtime emptied. An account that never reported a load figure contributes
+nothing to the share, so the mode stays inert instead of guessing.
 
 A member's static `maxConcurrentRequests`, when set, is applied as a ceiling on
 top of the dynamic share: `min(static cap, dynamic share)`. A member with no
@@ -171,18 +178,19 @@ bodies. The cap is per edge process, like every other admission counter.
 - per account: `ceiling`, `inFlight`, `queued`, `headroom` and `stale`;
 - per capped member: `limit`, `active` and `waiting`.
 
-The capacity probe also exposes the same numbers through its Prometheus
-endpoint naming, and an account whose measurement is stale is flagged rather
-than silently widened.
+An account whose measurement is stale is flagged rather than silently widened.
 
 ## Boundaries
 
 - **Per process.** Like the rest of admission, the share is computed in memory
   by each edge process. A deployment with several replicas must account for the
   fact that each one divides the runtime independently.
-- **Per request.** The share is resolved against the accounts the request can
-  reach. A host that routes different models to different runtimes gives each
-  request the capacity of its own route set.
+- **Per request.** The share is resolved against the shared accounts the route
+  can reach. A host that routes different models to different runtimes gives
+  each request the capacity of its own route set. If a model is reachable
+  through both the shared pool and a member's own account, the request is still
+  accounted against the shared pool: the edge does not know which account wins
+  until it selects one.
 - **Host keys.** A request authenticated by an environment or host key carries
   no member identity, so it is not divided: the runtime still counts it in
   `inFlight` and `queued`, which means it reduces everyone's headroom but is not
