@@ -20,6 +20,7 @@ mod images;
 mod model_billing;
 mod model_pricing;
 mod model_metadata;
+mod reasoning_auto;
 mod realtime_voice;
 mod systemone;
 mod token_refresh;
@@ -983,6 +984,11 @@ pub struct StoreSettings {
     /// "upstreamModel", "questionTypes", "maxQuestions"}}}`.
     #[serde(default, rename = "systemOne")]
     pub systemone: Option<Value>,
+    /// Optional classifier model used to resolve `reasoning_effort: "auto"`
+    /// on models that advertise it. Shape: `{"classifierModel": "<alias>",
+    /// "timeoutMs": 10000}`. Kept opaque so control-plane rewrites round-trip it.
+    #[serde(default)]
+    pub auto_reasoning: Option<Value>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
@@ -9352,6 +9358,7 @@ pub struct EdgeState {
     model_catalog: Arc<Mutex<ModelCatalogCache>>,
     model_catalog_refresh: Arc<Mutex<()>>,
     session_affinity: Arc<Mutex<SessionAffinityCache>>,
+    auto_reasoning_cache: Arc<Mutex<reasoning_auto::AutoReasoningCache>>,
     token_refresh: token_refresh::TokenRefreshManager,
     pub jobs: Arc<JobManager>,
     trace: Arc<TraceSink>,
@@ -9484,6 +9491,9 @@ impl EdgeState {
             model_catalog: Arc::new(Mutex::new(ModelCatalogCache::default())),
             model_catalog_refresh: Arc::new(Mutex::new(())),
             session_affinity: Arc::new(Mutex::new(session_affinity)),
+            auto_reasoning_cache: Arc::new(Mutex::new(
+                reasoning_auto::AutoReasoningCache::default(),
+            )),
             token_refresh: token_refresh::TokenRefreshManager::default(),
             admission: Arc::new(AdmissionController::with_grace(
                 capacity_version.clone(),
@@ -10664,6 +10674,78 @@ impl ProxyContract {
     }
 }
 
+async fn resolve_auto_reasoning(
+    state: &EdgeState,
+    store: &StoreFile,
+    headers: &HeaderMap,
+    model: &str,
+    body: &Value,
+    application: &str,
+    offer: &reasoning_auto::AutoEffortOffer,
+) -> String {
+    let fallback = offer.fallback.clone();
+    let Some(config) = reasoning_auto::config_from_value(store.settings.auto_reasoning.as_ref())
+    else {
+        return fallback;
+    };
+    let Some(prompt) = reasoning_auto::latest_user_prompt(body) else {
+        return fallback;
+    };
+    // The decision depends only on the classifier, model vocabulary and latest
+    // user message, so a missing session header still shares a cache entry
+    // across tool-loop continuations carrying the same user text.
+    let session = request_session_id(headers)
+        .or_else(|| request_codex_session_id(headers))
+        .unwrap_or_default();
+    let key = reasoning_auto::cache_key(
+        application,
+        &session,
+        model,
+        &prompt,
+        &config.classifier_model,
+        offer,
+    );
+    let now = now_ms();
+    if let Some(level) = state.auto_reasoning_cache.lock().await.get(&key, now) {
+        return level;
+    }
+    let classifier_body =
+        reasoning_auto::classifier_body(&config.classifier_model, &prompt, offer);
+    let classifier_headers = HeaderMap::new();
+    let call = Box::pin(proxy_inference(
+        state,
+        "/v1/decisions",
+        ProxyContract::Decisions,
+        &classifier_headers,
+        &classifier_body,
+        application,
+        None,
+        None,
+        None,
+        None,
+    ));
+    let level = match tokio::time::timeout(
+        Duration::from_millis(config.timeout_ms),
+        call,
+    )
+    .await
+    {
+        Ok(Ok(ProxyResult::Buffered(reply))) if reply.status.is_success() => {
+            serde_json::from_slice::<Value>(&reply.body)
+                .ok()
+                .and_then(|payload| reasoning_auto::parse_choice(&payload, &offer.targets))
+                .unwrap_or_else(|| fallback.clone())
+        }
+        Ok(Ok(_)) | Ok(Err(_)) | Err(_) => fallback.clone(),
+    };
+    state
+        .auto_reasoning_cache
+        .lock()
+        .await
+        .insert(key, level.clone(), now_ms());
+    level
+}
+
 async fn proxy_inference(
     state: &EdgeState,
     path: &str,
@@ -10788,6 +10870,49 @@ async fn proxy_inference(
         let model = first.model.clone();
         routes.retain(|route| route.model == model);
     }
+    // Models that advertise the `auto` effort choice delegate the concrete tier
+    // to the configured classifier before the upstream payload is built. The
+    // classifier runs through the same edge pipeline, bounded by its own
+    // timeout, and any failure leaves the declared default effort in place.
+    let mut auto_request_body: Option<Value> = None;
+    if !decisions_route
+        && !systemone_route
+        && !embeddings_route
+        && !image_route
+        && !routing_model.eq_ignore_ascii_case(VOICE_MODEL)
+        && !path.ends_with("/messages")
+        && !path.ends_with("/responses/compact")
+        && let Some(carrier) = reasoning_auto::auto_effort_carrier(body)
+    {
+        let model_key = if routing_model.trim().is_empty() {
+            default_model
+        } else {
+            routing_model.as_str()
+        };
+        if let Some(offer) = catalog_model(catalog.as_slice(), model_key)
+            .and_then(|entry| entry.get("metadata"))
+            .and_then(reasoning_auto::auto_offer)
+        {
+            let level = if require_confidential {
+                offer.fallback.clone()
+            } else {
+                resolve_auto_reasoning(
+                    state,
+                    &store,
+                    headers,
+                    model_key,
+                    body,
+                    application,
+                    &offer,
+                )
+                .await
+            };
+            let mut patched = body.clone();
+            reasoning_auto::set_effort(&mut patched, carrier, &level);
+            auto_request_body = Some(patched);
+        }
+    }
+    let body: &Value = auto_request_body.as_ref().unwrap_or(body);
     // Optional per-member concurrency cap. The surplus waits in a FIFO queue
     // instead of failing, so a member running several clients at once is slower
     // for a moment rather than erroring. No cap and no dynamic share means no
@@ -22728,7 +22853,7 @@ mod tests {
         )
     }
 
-    fn temporary_path(label: &str) -> PathBuf {
+    pub(super) fn temporary_path(label: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
             "multivibe-v1-edge-{label}-{}",
             Uuid::new_v4().simple()
@@ -22799,7 +22924,7 @@ mod tests {
     }
 
 
-    fn account(id: &str) -> Account {
+    pub(super) fn account(id: &str) -> Account {
         Account {
             id: id.to_owned(),
             provider: Some("openai".to_owned()),
@@ -22813,7 +22938,7 @@ mod tests {
         model_entry_from_upstream(id, provider, account_id, &json!({}))
     }
 
-    fn alias(id: &str, target: &str) -> ModelAlias {
+    pub(super) fn alias(id: &str, target: &str) -> ModelAlias {
         ModelAlias {
             id: id.to_owned(),
             enabled: true,
@@ -23629,14 +23754,14 @@ mod tests {
         }
     }
 
-    fn store_with_accounts(accounts: Vec<Account>) -> StoreFile {
+    pub(super) fn store_with_accounts(accounts: Vec<Account>) -> StoreFile {
         StoreFile {
             accounts,
             ..Default::default()
         }
     }
 
-    async fn start_server(router: Router) -> (String, JoinHandle<()>) {
+    pub(super) async fn start_server(router: Router) -> (String, JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let task = tokio::spawn(async move {
@@ -34440,7 +34565,8 @@ mod voice_router_tests {
     fn control_plane_billing_and_off_peak_settings_survive_an_edge_rewrite() {
         let settings: StoreSettings = serde_json::from_value(serde_json::json!({
             "modelBilling": {"gpt-5.4": {"inputPer1M": 3, "outputPer1M": 18}},
-            "offPeak": {"enabled": true, "timezone": "Europe/Paris", "days": {"mon": [{"start": "22:00", "end": "06:00"}]}}
+            "offPeak": {"enabled": true, "timezone": "Europe/Paris", "days": {"mon": [{"start": "22:00", "end": "06:00"}]}},
+            "autoReasoning": {"classifierModel": "bigmama-decision", "timeoutMs": 8000}
         }))
         .expect("settings");
         assert!(settings.model_billing.is_some());
@@ -34448,6 +34574,221 @@ mod voice_router_tests {
         let rewritten = serde_json::to_value(&settings).expect("serialize");
         assert_eq!(rewritten["offPeak"]["timezone"], "Europe/Paris");
         assert_eq!(rewritten["modelBilling"]["gpt-5.4"]["outputPer1M"], 18);
+        assert_eq!(
+            rewritten["autoReasoning"]["classifierModel"],
+            "bigmama-decision"
+        );
+    }
+
+    #[tokio::test]
+    async fn auto_reasoning_exposes_auto_classifies_caches_and_falls_back() {
+        use crate::tests::{account, alias, start_server, store_with_accounts, temporary_path};
+        let main_requests: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let classifier_requests: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let classifier_answer: Arc<Mutex<String>> = Arc::new(Mutex::new("high".to_owned()));
+        let main_store = main_requests.clone();
+        let classifier_store = classifier_requests.clone();
+        let answer_state = classifier_answer.clone();
+        let runtime = Router::new()
+            .route(
+                "/v1/models",
+                get(|| async {
+                    Json(json!({"data": [
+                        {"id": "deepseek-v4.1-flash"},
+                        {"id": "deepseek-v4.1-flash-decision"}
+                    ]}))
+                }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(move |Json(body): Json<Value>| {
+                    let main_store = main_store.clone();
+                    async move {
+                        main_store.lock().await.push(body);
+                        Json(json!({
+                            "id": "chatcmpl-auto",
+                            "object": "chat.completion",
+                            "created": 0,
+                            "model": "deepseek-v4.1-flash",
+                            "choices": [{
+                                "index": 0,
+                                "message": {"role": "assistant", "content": "ok"},
+                                "finish_reason": "stop"
+                            }],
+                            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/v1/decisions",
+                post(move |Json(body): Json<Value>| {
+                    let classifier_store = classifier_store.clone();
+                    let answer_state = answer_state.clone();
+                    async move {
+                        classifier_store.lock().await.push(body);
+                        let choice = answer_state.lock().await.clone();
+                        Json(json!({
+                            "id": "dec_auto",
+                            "object": "decision",
+                            "model": "deepseek-v4.1-flash-decision",
+                            "answers": [{
+                                "type": "choice",
+                                "name": "effort",
+                                "choice": choice,
+                                "confidence": 0.9,
+                                "probabilities": [{"value": choice, "probability": 1.0}]
+                            }],
+                            "usage": {"input_tokens": 10, "output_tokens": 0}
+                        }))
+                    }
+                }),
+            );
+        let (runtime_url, runtime_task) = start_server(runtime).await;
+
+        let mut api = account("main");
+        api.provider = Some("openai-compatible".to_owned());
+        api.base_url = Some(format!("{runtime_url}/v1"));
+        let mut store = store_with_accounts(vec![api]);
+        let mut main_alias = alias("bigmama", "deepseek-v4.1-flash");
+        main_alias.rules[0].candidates[0].provider = Some("openai-compatible".to_owned());
+        main_alias.rules[0].candidates[0].account_ids = vec!["main".to_owned()];
+        main_alias.defaults = Some(json!({
+            "capabilities": {
+                "reasoning_options": [{
+                    "type": "effort",
+                    "values": ["auto", "none", "low", "medium", "high", "max"]
+                }],
+                "default_reasoning_level": "high"
+            }
+        }));
+        let mut decision_alias = alias("bigmama-decision", "deepseek-v4.1-flash-decision");
+        decision_alias.rules[0].candidates[0].provider = Some("openai-compatible".to_owned());
+        decision_alias.rules[0].candidates[0].account_ids = vec!["main".to_owned()];
+        store.model_aliases = vec![main_alias, decision_alias];
+        store.settings.auto_reasoning = Some(json!({
+            "classifierModel": "bigmama-decision",
+            "timeoutMs": 5000
+        }));
+        let store_path = temporary_path("auto-reasoning-store");
+        let jobs_path = temporary_path("auto-reasoning-jobs");
+        fs::write(&store_path, serde_json::to_vec(&store).unwrap()).await.unwrap();
+        let mut config = EdgeConfig::default();
+        config.store_path = store_path.clone();
+        config.jobs_path = jobs_path.clone();
+        config.configured_api_keys = vec![("test".to_owned(), "secret".to_owned())];
+        let (url, edge_task) = start_server(build_router(EdgeState::new(config).await.unwrap())).await;
+        let client = reqwest::Client::new();
+
+        // The alias metadata advertises `auto` to OpenAI and Codex clients.
+        let models: Value = client
+            .get(format!("{url}/v1/models"))
+            .bearer_auth("secret")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let entry = models["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["id"] == "bigmama")
+            .expect("bigmama alias entry");
+        assert_eq!(
+            entry["metadata"]["reasoning_options"][0]["values"],
+            json!(["auto", "none", "low", "medium", "high", "max"])
+        );
+        let codex_entry = models["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["slug"] == "bigmama")
+            .expect("bigmama codex entry");
+        assert_eq!(
+            codex_entry["supported_reasoning_levels"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|level| level["effort"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["auto", "none", "low", "medium", "high", "max"]
+        );
+
+        let chat = |prompt: &'static str| {
+            client
+                .post(format!("{url}/v1/chat/completions"))
+                .bearer_auth("secret")
+                .header("session_id", "auto-session")
+                .json(&json!({
+                    "model": "bigmama",
+                    "messages": [{"role": "user", "content": prompt}],
+                    "reasoning_effort": "auto",
+                    "stream": false
+                }))
+        };
+        let response = chat("Diagnostique ce bug complexe").send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(classifier_requests.lock().await.len(), 1);
+        let classifier_body = classifier_requests.lock().await[0].clone();
+        assert_eq!(classifier_body["model"], "deepseek-v4.1-flash-decision");
+        assert_eq!(classifier_body["input"], "Diagnostique ce bug complexe");
+        assert_eq!(classifier_body["questions"][0]["name"], "effort");
+        assert_eq!(
+            classifier_body["questions"][0]["choices"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|choice| choice["value"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["none", "low", "medium", "high", "max"]
+        );
+        assert_eq!(main_requests.lock().await[0]["reasoning_effort"], "high");
+
+        // The same latest user message in the same session reuses the decision.
+        *classifier_answer.lock().await = "low".to_owned();
+        let response = chat("Diagnostique ce bug complexe").send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(classifier_requests.lock().await.len(), 1);
+        assert_eq!(main_requests.lock().await[1]["reasoning_effort"], "high");
+
+        // A new question is classified again and reaches the upstream model.
+        let response = chat("Analyse ce document").send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(classifier_requests.lock().await.len(), 2);
+        assert_eq!(main_requests.lock().await[2]["reasoning_effort"], "low");
+
+        // Responses carries the effort under reasoning.effort.
+        *classifier_answer.lock().await = "medium".to_owned();
+        let response = client
+            .post(format!("{url}/v1/responses"))
+            .bearer_auth("secret")
+            .header("session_id", "responses-session")
+            .json(&json!({
+                "model": "bigmama",
+                "input": "Compare deux architectures",
+                "reasoning": {"effort": "auto"},
+                "stream": false
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(classifier_requests.lock().await.len(), 3);
+        assert_eq!(main_requests.lock().await[3]["reasoning_effort"], "medium");
+
+        // A malformed classifier answer falls back to the declared default.
+        *classifier_answer.lock().await = "not-a-level".to_owned();
+        let response = chat("Un autre sujet").send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(classifier_requests.lock().await.len(), 4);
+        assert_eq!(main_requests.lock().await[4]["reasoning_effort"], "high");
+
+        runtime_task.abort();
+        edge_task.abort();
+        let _ = fs::remove_file(store_path).await;
+        let _ = fs::remove_file(jobs_path).await;
     }
 
     #[test]

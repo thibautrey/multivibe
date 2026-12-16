@@ -24,6 +24,30 @@ test("legacy effort aliases migrate to ordered v2 rules", () => {
   assert.deepEqual(validateSmartAlias(alias), []);
 });
 
+test("alias reasoning capabilities accept the auto effort alongside concrete levels", () => {
+  const alias: ModelAlias = {
+    schemaVersion: 2,
+    id: "auto-model",
+    enabled: true,
+    rules: [{ id: "primary", candidates: [{ model: "upstream-model" }] }],
+    defaults: {
+      capabilities: {
+        reasoning_options: [
+          { type: "effort", values: ["auto", "none", "low", "medium", "high"] },
+        ],
+        default_reasoning_level: "high",
+      },
+    },
+  };
+  assert.deepEqual(validateSmartAlias(alias), []);
+  assert.ok(
+    validateSmartAlias({
+      ...alias,
+      defaults: { capabilities: { default_reasoning_level: "auto" } },
+    }).includes("alias capability default_reasoning_level is not a known effort"),
+  );
+});
+
 test("routing headers preserve legacy sync and apply priority presets on opt-in", () => {
   const legacy = parseRoutingHeaders({}, "app", 1);
   assert.equal(legacy.executionMode, "sync");
