@@ -37,6 +37,10 @@ its mapping are in [Codex quota compatibility](codex-quota-compatibility.md).
 OpenCode clients can also discover the instance and configure themselves: see
 [OpenCode plug-and-play provider](opencode-provisioning.md).
 
+Models and aliases can publish an automatic `auto` reasoning level that lets the
+edge pick a concrete tier with a classifier: see
+[Automatic reasoning effort](reasoning-auto.md).
+
 The implementation is verified with mocked transports and source-based fixtures, plus API/web builds and repository tests. No authenticated customer inference or quota requests were made. Copilot and Qwen quota endpoints are internal interfaces; MiniMax and Mammouth response schemas partly rely on public client implementations. Account entitlements and those contracts require a live refresh after connecting.
 
 ## Additional gateways, inference services and cloud platforms

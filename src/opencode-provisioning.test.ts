@@ -132,6 +132,35 @@ test("remote config only emits provider fields OpenCode V2 reads", () => {
   assert.equal(JSON.stringify(config).includes("plugins"), false);
 });
 
+test("auto reasoning effort is exposed to OpenCode as a native variant", () => {
+  const models = openCodeModelsFromEdge({
+    data: [
+      {
+        id: "auto-model",
+        metadata: {
+          display_name: "Auto model",
+          supports_reasoning: true,
+          reasoning_options: [
+            { type: "effort", values: ["auto", "none", "low", "medium", "high"] },
+          ],
+        },
+      },
+    ],
+  });
+  assert.deepEqual(models[0]?.reasoning, {
+    effort: ["auto", "none", "low", "medium", "high"],
+  });
+  const config = buildOpenCodeConfig({ baseUrl: "https://api.example.com", models });
+  const provider = config.providers.multivibe as any;
+  assert.deepEqual(provider.models["auto-model"].capabilities.reasoning.effort, [
+    "auto",
+    "none",
+    "low",
+    "medium",
+    "high",
+  ]);
+});
+
 test("device authorization is approved once and then refuses replay", () => {
   let clock = NOW;
   const devices = new OpenCodeDeviceAuthorizations({

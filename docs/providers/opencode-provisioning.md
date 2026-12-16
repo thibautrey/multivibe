@@ -73,6 +73,8 @@ and cannot trust a forwarded address for authentication-adjacent limits.
 - reasoning effort levels, toggle and thinking budgets are copied into OpenCode's
   native reasoning capability, so OpenCode generates the selectable effort
   variants instead of treating the model as reasoning-capable with no levels.
+  This includes a model or alias's `auto` level when it advertises one; see
+  [Automatic reasoning effort](reasoning-auto.md).
 
 The advertised origin follows the request: `X-Forwarded-Proto` when a proxy
 reports the scheme, `http` for a loopback host, and `https` for any public host,
