@@ -9,6 +9,7 @@ import { adminTokenLoginState, hasUsableAdminAccount } from "../../admin-token-l
 import { notifyUserEvent } from "../../notifications/service.js";
 import type { NotificationEvent, NotificationResult } from "../../notifications/types.js";
 import { issuePasswordReset, type IssuedPasswordReset } from "../../password-reset.js";
+import { parseMonthlyCreditUpdate } from "../../monthly-credit.js";
 import {
   hashPassword,
   isValidEmail,
@@ -299,6 +300,12 @@ export function createAdminUsersRouter({
     if ("error" in concurrency) {
       return res.status(400).json({ error: "invalid_max_concurrent_requests" });
     }
+    const monthlyCredit = "monthlyCredit" in body
+      ? parseMonthlyCreditUpdate(body.monthlyCredit)
+      : undefined;
+    if (monthlyCredit && !monthlyCredit.ok) {
+      return res.status(400).json({ error: "invalid_monthly_credit" });
+    }
     const user: User = {
       id: crypto.randomUUID(),
       email,
@@ -310,6 +317,9 @@ export function createAdminUsersRouter({
       ...(plan ? { plan } : {}),
       ...(allowedModels?.length ? { allowedModels } : {}),
       ...(concurrency.value ? { maxConcurrentRequests: concurrency.value } : {}),
+      ...(monthlyCredit?.ok && monthlyCredit.value
+        ? { monthlyCredit: monthlyCredit.value }
+        : {}),
       usage: { periodStart: undefined, requests: 0, tokens: 0, costUsd: 0, updatedAt: now },
       createdAt: now,
       updatedAt: now,
@@ -324,9 +334,13 @@ export function createAdminUsersRouter({
         : {}),
     };
     await store.addUser(user);
-    const inviteEmail = invite ? await sendInvite(req, user, invite) : undefined;
+    const settled = monthlyCredit?.ok && monthlyCredit.value?.enabled
+      ? await store.applyMonthlyCredit(user.id)
+      : undefined;
+    const created = settled?.user ?? user;
+    const inviteEmail = invite ? await sendInvite(req, created, invite) : undefined;
     res.status(201).json({
-      user: publicUser(user),
+      user: publicUser(created),
       ...(invite ? { invitePath: invitePath(invite.token), inviteToken: invite.token } : {}),
       ...(inviteEmail ? { inviteEmail } : {}),
     });
@@ -420,6 +434,11 @@ export function createAdminUsersRouter({
       }
       patch.maxConcurrentRequests = concurrency.value;
     }
+    if ("monthlyCredit" in body) {
+      const parsed = parseMonthlyCreditUpdate(body.monthlyCredit, before.monthlyCredit);
+      if (!parsed.ok) return res.status(400).json({ error: "invalid_monthly_credit" });
+      patch.monthlyCredit = parsed.value;
+    }
     // Credential and authority changes invalidate every existing cookie for
     // this user, including one an attacker may have stolen.
     if ("role" in body || "status" in body || "password" in body) {
@@ -431,9 +450,10 @@ export function createAdminUsersRouter({
     // A quota, plan or status edit can push the remaining credit below the
     // member's thresholds without moving the wallet, so re-evaluate both
     // balance reactions (alert email and automatic top-up).
+    const monthlyApplied = await store.applyMonthlyCredit(id);
     store.evaluateLowBalance(id);
     store.evaluateAutoRecharge(id);
-    res.json({ user: publicUser(updated) });
+    res.json({ user: publicUser(monthlyApplied?.user ?? updated) });
   });
 
   router.delete("/:id", async (req, res) => {

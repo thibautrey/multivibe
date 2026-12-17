@@ -751,6 +751,7 @@ export type DashboardUserUsage = {
 
 export type DashboardCreditEntryKind =
   | "allowance"
+  | "auto_recharge"
   | "topup"
   | "adjust"
   | "refund"
@@ -815,6 +816,13 @@ export type DashboardUser = {
     lastAttemptAt?: number;
     lastAttemptStatus?: "pending" | "succeeded" | "failed";
     lastAttemptPaymentId?: string;
+  };
+  /** Optional free monthly auto-recharge credited to the prepaid balance. */
+  monthlyCredit: {
+    enabled: boolean;
+    amountUsd?: number;
+    lastGrantedPeriod?: string;
+    lastGrantedAt?: number;
   };
 };
 

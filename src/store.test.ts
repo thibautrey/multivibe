@@ -1204,3 +1204,138 @@ test("a period rollover grants the carry-over the setting enables", async (t) =>
   assert.equal(user?.carryUsd, 3);
   assert.equal(user?.usage.costUsd, 0);
 });
+
+test("monthly auto-recharge credits the wallet once per UTC month", async (t) => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "multivibe-store-"));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  let now = new Date(Date.UTC(2026, 0, 15, 10, 0));
+  const store = new AccountStore(path.join(directory, "accounts.json"), () => now);
+  await store.init();
+  const grants: Array<{ userId: string; amountUsd: number; period: string }> = [];
+  store.setMonthlyCreditNotifier((grant) => grants.push(grant));
+  await store.addUser({
+    id: "usr_monthly",
+    email: "monthly@example.com",
+    role: "member",
+    status: "active",
+    quota: { period: "month" },
+    usage: { periodStart: undefined, requests: 0, tokens: 0, costUsd: 0 },
+    walletUsd: 2,
+    monthlyCredit: { enabled: true, amountUsd: 10 },
+    createdAt: 1,
+    updatedAt: 1,
+  });
+  await store.addUser({
+    id: "usr_suspended",
+    email: "suspended@example.com",
+    role: "member",
+    status: "suspended",
+    quota: { period: "month" },
+    usage: { periodStart: undefined, requests: 0, tokens: 0, costUsd: 0 },
+    monthlyCredit: { enabled: true, amountUsd: 10 },
+    createdAt: 1,
+    updatedAt: 1,
+  });
+  await store.addUser({
+    id: "usr_spender",
+    email: "spender@example.com",
+    role: "member",
+    status: "active",
+    quota: { period: "month" },
+    usage: { periodStart: undefined, requests: 0, tokens: 0, costUsd: 0 },
+    walletUsd: 0,
+    monthlyCredit: { enabled: true, amountUsd: 10 },
+    createdAt: 1,
+    updatedAt: 1,
+  });
+  await store.addUser({
+    id: "usr_disabled",
+    email: "disabled@example.com",
+    role: "member",
+    status: "active",
+    quota: { period: "month" },
+    usage: { periodStart: undefined, requests: 0, tokens: 0, costUsd: 0 },
+    walletUsd: 0,
+    monthlyCredit: { enabled: true, amountUsd: 10 },
+    createdAt: 1,
+    updatedAt: 1,
+  });
+  await store.addUser({
+    id: "usr_debt",
+    email: "debt@example.com",
+    role: "member",
+    status: "active",
+    quota: { period: "month" },
+    usage: { periodStart: undefined, requests: 0, tokens: 0, costUsd: 0 },
+    walletUsd: -3,
+    monthlyCredit: { enabled: true, amountUsd: 10 },
+    createdAt: 1,
+    updatedAt: 1,
+  });
+
+  const first = store.applyDueMonthlyCredits(now);
+  assert.equal(first.length, 4);
+  assert.equal(first[0]?.userId, "usr_monthly");
+  assert.equal(first[0]?.amountUsd, 10);
+  assert.equal(first[0]?.balanceUsd, 12);
+  assert.equal(first[0]?.period, "2026-01");
+  assert.deepEqual(grants.map((grant) => grant.period), [
+    "2026-01",
+    "2026-01",
+    "2026-01",
+    "2026-01",
+  ]);
+
+  let user = await store.findUser("usr_monthly");
+  assert.equal(user?.walletUsd, 12);
+  assert.equal(user?.monthlyCredit?.lastGrantedPeriod, "2026-01");
+  assert.equal(user?.monthlyCredit?.remainingUsd, 10);
+  assert.equal(user?.monthlyCredit?.remainingPeriod, "2026-01");
+  assert.equal(user?.creditLedger?.[0]?.kind, "auto_recharge");
+  assert.equal(user?.creditLedger?.[0]?.amountUsd, 10);
+  assert.equal(user?.creditLedger?.[0]?.balanceAfterUsd, 12);
+  assert.equal((await store.findUser("usr_suspended"))?.walletUsd, undefined);
+  // A negative wallet settles part of the grant first: only $7 is expiring free credit.
+  const debt = await store.findUser("usr_debt");
+  assert.equal(debt?.walletUsd, 7);
+  assert.equal(debt?.monthlyCredit?.remainingUsd, 7);
+
+  // Free credit is consumed first from the wallet so the unspent part expires.
+  store.recordUserUsage("usr_spender", { requests: 1, tokens: 10, costUsd: 4 });
+  const spent = await store.findUser("usr_spender");
+  assert.equal(spent?.walletUsd, 6);
+  assert.equal(spent?.monthlyCredit?.remainingUsd, 6);
+
+  // Repeated timer ticks, reads and a restart in the same month never double it.
+  assert.deepEqual(store.applyDueMonthlyCredits(now), []);
+  await store.flushIfDirty();
+  const reloaded = new AccountStore(path.join(directory, "accounts.json"), () => now);
+  await reloaded.init();
+  assert.deepEqual(reloaded.applyDueMonthlyCredits(now), []);
+
+  // Disabling the schedule stops future grants but the current month's free
+  // credit still expires at the month boundary.
+  const disabled = await reloaded.findUser("usr_disabled");
+  await reloaded.patchUser("usr_disabled", {
+    monthlyCredit: { ...disabled?.monthlyCredit, enabled: false },
+  });
+
+  // The next UTC month expires the unused part instead of stacking it.
+  now = new Date(Date.UTC(2026, 1, 1, 0, 0));
+  user = await reloaded.findUser("usr_monthly");
+  assert.equal(user?.walletUsd, 12);
+  assert.equal(user?.monthlyCredit?.lastGrantedPeriod, "2026-02");
+  assert.equal(user?.monthlyCredit?.remainingUsd, 10);
+  assert.equal(user?.monthlyCredit?.remainingPeriod, "2026-02");
+  assert.equal(user?.creditLedger?.filter((entry) => entry.kind === "auto_recharge").length, 2);
+
+  // The spender keeps their purchased $0 plus a fresh $10, not $6 carried over.
+  const spender = await reloaded.findUser("usr_spender");
+  assert.equal(spender?.walletUsd, 10);
+  assert.equal(spender?.monthlyCredit?.remainingUsd, 10);
+
+  const expiredDisabled = await reloaded.findUser("usr_disabled");
+  assert.equal(expiredDisabled?.walletUsd, 0);
+  assert.equal(expiredDisabled?.monthlyCredit?.remainingUsd, undefined);
+  assert.equal(expiredDisabled?.monthlyCredit?.lastGrantedPeriod, "2026-01");
+});

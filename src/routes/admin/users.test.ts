@@ -297,6 +297,98 @@ test("the prepaid wallet is credited, debited and audit-logged", async () => {
   });
 });
 
+test("administrators can schedule a free monthly auto-recharge credit", async () => {
+  await withUsersServer(async (baseUrl, store) => {
+    const grants: Array<{ userId: string; amountUsd: number; period: string }> = [];
+    store.setMonthlyCreditNotifier((grant) => grants.push(grant));
+    const created = await json(
+      await fetch(`${baseUrl}/admin/users`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          email: "monthly-route@example.com",
+          password: "secret12",
+          monthlyCredit: { enabled: true, amountUsd: 10 },
+        }),
+      }),
+    );
+    assert.equal(created.status, 201);
+    const id = created.body.user.id as string;
+    assert.equal(created.body.user.monthlyCredit.enabled, true);
+    assert.equal(created.body.user.monthlyCredit.amountUsd, 10);
+    assert.equal(created.body.user.walletUsd, 10);
+    assert.equal(created.body.user.usage.remainingCreditUsd, 10);
+    assert.match(created.body.user.monthlyCredit.lastGrantedPeriod, /^\d{4}-\d{2}$/);
+    assert.equal(grants.length, 1);
+    assert.equal(grants[0]?.userId, id);
+    assert.equal(grants[0]?.amountUsd, 10);
+
+    const ledger = await json(await fetch(`${baseUrl}/admin/users/${id}/credits`));
+    assert.equal(ledger.body.ledger[0].kind, "auto_recharge");
+    assert.equal(ledger.body.ledger[0].amountUsd, 10);
+    assert.equal(ledger.body.ledger[0].balanceAfterUsd, 10);
+
+    // Changing the amount mid-month applies from the next month: no double grant.
+    const patched = await json(
+      await fetch(`${baseUrl}/admin/users/${id}`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ monthlyCredit: { enabled: true, amountUsd: 25 } }),
+      }),
+    );
+    assert.equal(patched.status, 200);
+    assert.equal(patched.body.user.monthlyCredit.amountUsd, 25);
+    assert.equal(patched.body.user.walletUsd, 10);
+    assert.equal(grants.length, 1);
+
+    // Disabling then re-enabling in the same month keeps the idempotency marker.
+    const off = await json(
+      await fetch(`${baseUrl}/admin/users/${id}`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ monthlyCredit: { enabled: false, amountUsd: 25 } }),
+      }),
+    );
+    assert.equal(off.body.user.monthlyCredit.enabled, false);
+    const on = await json(
+      await fetch(`${baseUrl}/admin/users/${id}`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ monthlyCredit: { enabled: true, amountUsd: 25 } }),
+      }),
+    );
+    assert.equal(on.body.user.monthlyCredit.enabled, true);
+    assert.equal(on.body.user.walletUsd, 10);
+    assert.equal(grants.length, 1);
+
+    const invalid = await json(
+      await fetch(`${baseUrl}/admin/users/${id}`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ monthlyCredit: { enabled: true, amountUsd: 0 } }),
+      }),
+    );
+    assert.equal(invalid.status, 400);
+    assert.equal(invalid.body.error, "invalid_monthly_credit");
+
+    const disabled = await json(
+      await fetch(`${baseUrl}/admin/users`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          email: "monthly-off@example.com",
+          password: "secret12",
+          monthlyCredit: { enabled: false, amountUsd: 5 },
+        }),
+      }),
+    );
+    assert.equal(disabled.status, 201);
+    assert.equal(disabled.body.user.monthlyCredit.enabled, false);
+    assert.equal(disabled.body.user.monthlyCredit.amountUsd, 5);
+    assert.equal(disabled.body.user.walletUsd, undefined);
+  });
+});
+
 test("crediting a member emails them, unless the movement is a debit", async () => {
   const sent: Array<{ userId: string; event: NotificationEvent }> = [];
   const notifyUser: AdminUserNotifier = async (_store, userId, event) => {

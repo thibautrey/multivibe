@@ -464,6 +464,14 @@ const catalog: Record<string, string> = {
   "Low-balance alert saved.": "Alerte de solde faible enregistrée.",
   "Your low-balance alert could not be saved.": "Votre alerte de solde faible n’a pas pu être enregistrée.",
   "Enter a threshold between zero and 1,000,000.": "Saisissez un seuil entre zéro et 1 000 000.",
+  "Monthly auto-recharge": "Recharge automatique mensuelle",
+  "Adds a free credit to the member's prepaid balance automatically once per calendar month. Unused credit expires at the end of the month.": "Ajoute automatiquement un crédit gratuit au solde prépayé du membre une fois par mois calendaire. Le crédit non utilisé expire à la fin du mois.",
+  "Enable monthly auto-recharge": "Activer la recharge automatique mensuelle",
+  "Monthly credit (USD)": "Crédit mensuel (USD)",
+  "Last credited: {date}.": "Dernier crédit : {date}.",
+  "Auto-recharge": "Recharge automatique",
+  "Auto-recharge {amount}/month": "Recharge automatique {amount}/mois",
+  "Enter a positive monthly credit amount.": "Saisissez un montant de crédit mensuel positif.",
 };
 
 export default catalog;
