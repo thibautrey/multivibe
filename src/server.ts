@@ -1601,6 +1601,47 @@ store.setLowBalanceNotifier(({ userId, remainingUsd, thresholdUsd, notifiedAt })
 });
 
 /**
+ * Scheduled free monthly credit. The store owns the idempotent once-per-month
+ * grant; this sink announces the credit through the same account channels as
+ * an administrator top-up. A mail failure never blocks or undoes the credit.
+ */
+const monthlyCreditNotifications = createNotificationService({
+  deliveryLog: notificationDeliveryLog,
+  loadLocale: loadEmailLocale,
+  loadConfig: () =>
+    resolveMailConfig({
+      credentialsPath: NOTIFICATION_CREDENTIALS_PATH,
+      appUrl: PUBLIC_DASHBOARD_URL,
+      loadLocale: loadEmailLocale,
+    }),
+});
+store.setMonthlyCreditNotifier(({ userId, amountUsd, balanceUsd }) => {
+  const event = {
+    type: "credit_added",
+    data: {
+      amountUsd,
+      balanceUsd,
+      ...(PUBLIC_DASHBOARD_URL
+        ? { ctaUrl: `${PUBLIC_DASHBOARD_URL}/?tab=billing` }
+        : {}),
+    },
+  } as const;
+  void monthlyCreditNotifications
+    .notifyUserEvent(store, userId, event)
+    .catch(() => undefined);
+});
+const monthlyCreditBoot = setTimeout(() => {
+  store.applyDueMonthlyCredits();
+  void store.flushIfDirty().catch(() => undefined);
+}, 5_000);
+monthlyCreditBoot.unref();
+const monthlyCreditTimer = setInterval(() => {
+  store.applyDueMonthlyCredits();
+  void store.flushIfDirty().catch(() => undefined);
+}, 60_000);
+monthlyCreditTimer.unref();
+
+/**
  * The onboarding journey reads member state hourly and sends at most one tip
  * per member per run. It reuses the account-email transport, but resolves the
  * dashboard origin from this instance so the CTA opens the member's own

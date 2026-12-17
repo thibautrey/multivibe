@@ -20,6 +20,7 @@ import { inferAccountLocation, migrateModelAlias } from "./smart-routing.js";
 import { grantedCostOf, normalizeEmail, quotaState, rollUsagePeriod, rollUserWindows } from "./users.js";
 import { lowBalanceDecision } from "./low-balance.js";
 import { autoRechargeDecision } from "./auto-recharge.js";
+import { monthlyCreditDue, monthlyCreditPeriod } from "./monthly-credit.js";
 
 const DEFAULT_FILE: StoreFile = {
   accounts: [],
@@ -86,6 +87,16 @@ export type AutoRechargeOutcome = {
   status: "pending" | "succeeded" | "failed";
   paymentId?: string;
   reason?: string;
+};
+
+/** A scheduled free monthly credit the store just added to a wallet. */
+export type MonthlyCreditGrant = {
+  userId: string;
+  amountUsd: number;
+  balanceUsd: number;
+  /** UTC month key (`YYYY-MM`) of the grant. */
+  period: string;
+  grantedAt: number;
 };
 
 function appendCreditEntry(
@@ -242,6 +253,7 @@ export class AccountStore {
   private autoRechargeNotifier:
     | ((notice: AutoRechargeNotice) => Promise<AutoRechargeOutcome> | AutoRechargeOutcome)
     | undefined;
+  private monthlyCreditNotifier: ((grant: MonthlyCreditGrant) => void) | undefined;
   // Persistence writes use their own generation so a mutation that arrives
   // during a flush cannot be lost.
   private revision = 0;
@@ -906,16 +918,29 @@ export class AccountStore {
   }
 
   private rollUserPeriods(): void {
-    const now = new Date();
+    const now = this.clock();
     let changed = false;
+    const grants: MonthlyCreditGrant[] = [];
+    const monthlyTouched = new Set<string>();
     for (const user of this.inMemoryUsers) {
       if (rollUsagePeriod(user, now, { carryOver: this.carryOverEnabled() })) changed = true;
       if (rollUserWindows(user, now)) changed = true;
+      const monthly = this.rollUserMonthlyCredit(user, now);
+      if (monthly.changed) {
+        changed = true;
+        monthlyTouched.add(user.id);
+      }
+      if (monthly.grant) grants.push(monthly.grant);
     }
     if (!changed) return;
+    for (const userId of monthlyTouched) {
+      const user = this.userById.get(userId);
+      if (user) this.applyBalanceDecisions(user);
+    }
     this.dirty = true;
     this.revision += 1;
     this.scheduleFlush();
+    for (const grant of grants) this.emitMonthlyCredit(grant);
   }
 
   private rebuildUserIndexes(): void {
@@ -1111,8 +1136,11 @@ export class AccountStore {
     const user = this.userById.get(userId);
     if (!user) return false;
     if (traceId && !this.recordAccountedTrace(user, traceId)) return false;
-    const rolled = rollUsagePeriod(user, undefined, { carryOver: this.carryOverEnabled() }) || rollUserWindows(user);
-    if (rolled) {
+    const now = this.clock();
+    const rolled = rollUsagePeriod(user, now, { carryOver: this.carryOverEnabled() }) || rollUserWindows(user, now);
+    const monthly = this.rollUserMonthlyCredit(user, now);
+    const periodChanged = rolled || monthly.changed;
+    if (periodChanged) {
       // A new period re-arms both balance reactions: the allowance reset
       // changes what "low" means, so a drop in the new period must alert (and
       // may auto top up) even if the previous period ended low.
@@ -1162,11 +1190,11 @@ export class AccountStore {
           user.usage.grantedCostUsd = roundUsd(granted + covered);
           const uncovered = roundUsd(billable - covered);
           if (uncovered > 0 && hasWallet) {
-            user.walletUsd = roundUsd((user.walletUsd ?? 0) - uncovered);
+            this.debitUserWallet(user, uncovered);
           }
         } else if (hasWallet) {
           // Wallet-only billing: the balance is the sole credit source.
-          user.walletUsd = roundUsd((user.walletUsd ?? 0) - billable);
+          this.debitUserWallet(user, billable);
         } else {
           // Unlimited credit: keep the counter in sync with the total spend.
           user.usage.grantedCostUsd = roundUsd(granted + billable);
@@ -1208,6 +1236,7 @@ export class AccountStore {
     this.dirty = true;
     this.revision += 1;
     this.scheduleFlush();
+    if (monthly.grant) this.emitMonthlyCredit(monthly.grant);
     return true;
   }
 
@@ -1293,6 +1322,211 @@ export class AccountStore {
     this.dirty = true;
     this.revision += 1;
     this.scheduleFlush();
+  }
+
+  /**
+   * Register the sink for a scheduled free monthly credit. The server wires it
+   * to the account-email/in-app notification service; tests pass a spy.
+   */
+  setMonthlyCreditNotifier(
+    notifier: ((grant: MonthlyCreditGrant) => void) | undefined,
+  ): void {
+    this.monthlyCreditNotifier = notifier;
+  }
+
+  private emitMonthlyCredit(grant: MonthlyCreditGrant): void {
+    try {
+      this.monthlyCreditNotifier?.(grant);
+    } catch {
+      // A notification failure must never block a credit movement.
+    }
+  }
+
+  private clearMonthlyCreditRemaining(user: User): void {
+    const state = user.monthlyCredit;
+    if (!state) return;
+    delete state.remainingUsd;
+    delete state.remainingPeriod;
+    if (
+      state.enabled !== true &&
+      state.amountUsd === undefined &&
+      state.lastGrantedPeriod === undefined &&
+      state.lastGrantedAt === undefined
+    ) {
+      delete user.monthlyCredit;
+    }
+  }
+
+  /**
+   * Remove the unspent part of a previous month's free credit from the wallet
+   * before a new grant. Purchased credit is untouched.
+   */
+  private expireStaleMonthlyCredit(user: User, now: Date): boolean {
+    const state = user.monthlyCredit;
+    if (!state) return false;
+    const hasRemaining =
+      state.remainingUsd !== undefined || state.remainingPeriod !== undefined;
+    if (!hasRemaining) return false;
+    const remaining =
+      typeof state.remainingUsd === "number" &&
+      Number.isFinite(state.remainingUsd) &&
+      state.remainingUsd > 0
+        ? roundUsd(state.remainingUsd)
+        : 0;
+    if (remaining > 0 && state.remainingPeriod === monthlyCreditPeriod(now)) {
+      return false;
+    }
+    if (remaining > 0) {
+      const wallet =
+        typeof user.walletUsd === "number" && Number.isFinite(user.walletUsd)
+          ? user.walletUsd
+          : 0;
+      const removed = roundUsd(Math.min(remaining, Math.max(0, wallet)));
+      user.walletUsd = roundUsd(wallet - removed);
+    }
+    this.clearMonthlyCreditRemaining(user);
+    return true;
+  }
+
+  /**
+   * Reduce the tracked free monthly credit portion after a wallet debit, or
+   * clamp it to the wallet when `debitUsd` is zero. The wallet itself is
+   * updated by the caller.
+   */
+  private reduceMonthlyCreditRemaining(user: User, debitUsd = 0): void {
+    const state = user.monthlyCredit;
+    if (
+      !state ||
+      typeof state.remainingUsd !== "number" ||
+      !Number.isFinite(state.remainingUsd) ||
+      state.remainingUsd <= 0
+    ) {
+      return;
+    }
+    const wallet =
+      typeof user.walletUsd === "number" && Number.isFinite(user.walletUsd)
+        ? user.walletUsd
+        : 0;
+    const next = roundUsd(
+      Math.min(
+        Math.max(0, state.remainingUsd - Math.max(0, debitUsd)),
+        Math.max(0, wallet),
+      ),
+    );
+    if (next > 0) state.remainingUsd = next;
+    else this.clearMonthlyCreditRemaining(user);
+  }
+
+  /** Debit a member's prepaid balance and consume the free monthly part first. */
+  private debitUserWallet(user: User, amountUsd: number): void {
+    const debit = roundUsd(Math.max(0, amountUsd));
+    if (debit <= 0) return;
+    user.walletUsd = roundUsd((user.walletUsd ?? 0) - debit);
+    this.reduceMonthlyCreditRemaining(user, debit);
+  }
+
+  /**
+   * Add one member's scheduled monthly credit to their prepaid balance and
+   * stamp the idempotency marker. The caller persists the mutation.
+   */
+  private grantMonthlyCreditIfDue(
+    user: User,
+    now: Date,
+  ): MonthlyCreditGrant | undefined {
+    const due = monthlyCreditDue(user, now);
+    if (!due) return undefined;
+    const walletBefore =
+      typeof user.walletUsd === "number" && Number.isFinite(user.walletUsd)
+        ? user.walletUsd
+        : 0;
+    const walletAfter = roundUsd(walletBefore + due.amountUsd);
+    // Any negative balance is settled first: only the genuinely spendable part
+    // of the grant is tracked as expiring monthly free credit.
+    const remaining = roundUsd(Math.max(0, Math.min(due.amountUsd, walletAfter)));
+    user.walletUsd = walletAfter;
+    user.monthlyCredit = {
+      ...(user.monthlyCredit ?? {}),
+      lastGrantedPeriod: due.period,
+      lastGrantedAt: now.getTime(),
+      ...(remaining > 0
+        ? { remainingUsd: remaining, remainingPeriod: due.period }
+        : {}),
+    };
+    if (remaining <= 0) {
+      delete user.monthlyCredit.remainingUsd;
+      delete user.monthlyCredit.remainingPeriod;
+    }
+    user.updatedAt = now.getTime();
+    appendCreditEntry(user, {
+      kind: "auto_recharge",
+      amountUsd: due.amountUsd,
+      actor: "system",
+    });
+    return {
+      userId: user.id,
+      amountUsd: due.amountUsd,
+      balanceUsd: roundUsd(user.walletUsd ?? 0),
+      period: due.period,
+      grantedAt: now.getTime(),
+    };
+  }
+
+  private rollUserMonthlyCredit(
+    user: User,
+    now: Date,
+  ): { changed: boolean; grant?: MonthlyCreditGrant } {
+    let changed = this.expireStaleMonthlyCredit(user, now);
+    const grant = this.grantMonthlyCreditIfDue(user, now);
+    if (grant) changed = true;
+    return { changed, ...(grant ? { grant } : {}) };
+  }
+
+  /**
+   * Expire stale monthly free credit and grant every due auto-recharge in one
+   * pass. Safe to call from a timer or a request: the persisted month markers
+   * make it idempotent.
+   */
+  applyDueMonthlyCredits(now = this.clock()): MonthlyCreditGrant[] {
+    const grants: MonthlyCreditGrant[] = [];
+    const touched = new Set<string>();
+    for (const user of this.inMemoryUsers) {
+      const monthly = this.rollUserMonthlyCredit(user, now);
+      if (monthly.changed) touched.add(user.id);
+      if (monthly.grant) grants.push(monthly.grant);
+    }
+    if (!touched.size) return grants;
+    for (const userId of touched) {
+      const user = this.userById.get(userId);
+      if (user) this.applyBalanceDecisions(user);
+    }
+    this.dirty = true;
+    this.revision += 1;
+    this.scheduleFlush();
+    for (const grant of grants) this.emitMonthlyCredit(grant);
+    return grants;
+  }
+
+  /**
+   * Apply a newly enabled/changed monthly auto-recharge immediately. Returns
+   * without mutating when the current month was already credited.
+   */
+  async applyMonthlyCredit(
+    userId: string,
+    now = this.clock(),
+  ): Promise<{ user: User; granted?: MonthlyCreditGrant } | null> {
+    const user = this.userById.get(userId);
+    if (!user) return null;
+    const monthly = this.rollUserMonthlyCredit(user, now);
+    if (!monthly.changed) return { user: this.cloneUser(user) };
+    this.applyBalanceDecisions(user);
+    this.dirty = true;
+    this.revision += 1;
+    await this.flushIfDirty();
+    if (monthly.grant) this.emitMonthlyCredit(monthly.grant);
+    return {
+      user: this.cloneUser(user),
+      ...(monthly.grant ? { granted: monthly.grant } : {}),
+    };
   }
 
   /**
@@ -1473,6 +1707,7 @@ export class AccountStore {
       );
     }
     user.walletUsd = roundUsd((user.walletUsd ?? 0) + amount);
+    if (amount < 0) this.reduceMonthlyCreditRemaining(user, -amount);
     appendCreditEntry(user, {
       kind: options.kind ?? (amount > 0 ? "topup" : "debit"),
       amountUsd: amount,
@@ -1569,6 +1804,7 @@ export class AccountStore {
       user.usage.grantedCostUsd = roundUsd(grantedCostOf(user.usage, user.quota.creditUsd));
     }
     user.walletUsd = roundUsd((user.walletUsd ?? 0) - delta);
+    this.reduceMonthlyCreditRemaining(user);
     user.paymentAwards = {
       ...(user.paymentAwards ?? {}),
       [input.paymentId]: { ...award, refundedUsd: target },

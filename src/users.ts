@@ -13,6 +13,7 @@ import type {
 } from "./types.js";
 import { lowBalanceSettings } from "./low-balance.js";
 import { autoRechargeSettings } from "./auto-recharge.js";
+import { monthlyCreditSettings } from "./monthly-credit.js";
 
 /**
  * Dashboard users.
@@ -529,6 +530,7 @@ export function publicUser(user: User): PublicUser {
     allEmails: !user.emailPreferences?.optedOutAt,
     lowBalanceAlert: lowBalanceSettings(user),
     autoRecharge: publicAutoRecharge(user),
+    monthlyCredit: publicMonthlyCredit(user),
   };
 }
 
@@ -545,6 +547,17 @@ function publicAutoRecharge(user: User): PublicUser["autoRecharge"] {
     ...(state?.lastAttemptPaymentId
       ? { lastAttemptPaymentId: state.lastAttemptPaymentId }
       : {}),
+  };
+}
+
+/** Administrator-scheduled free monthly credit, as the dashboard reads it. */
+function publicMonthlyCredit(user: User): PublicUser["monthlyCredit"] {
+  const settings = monthlyCreditSettings(user);
+  return {
+    enabled: settings.enabled,
+    ...(settings.amountUsd !== undefined ? { amountUsd: settings.amountUsd } : {}),
+    ...(settings.lastGrantedPeriod ? { lastGrantedPeriod: settings.lastGrantedPeriod } : {}),
+    ...(settings.lastGrantedAt !== undefined ? { lastGrantedAt: settings.lastGrantedAt } : {}),
   };
 }
 

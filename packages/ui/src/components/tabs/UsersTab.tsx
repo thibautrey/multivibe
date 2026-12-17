@@ -54,6 +54,11 @@ type PlanDraft = {
   preset?: string;
 };
 
+type MonthlyCreditDraft = {
+  enabled: boolean;
+  amountUsd: string;
+};
+
 const DEFAULT_PLAN: PlanDraft = { mode: "usage", name: "", priceUsd: "", windows: [] };
 
 /** Offered as a one-click starting point when an admin enables a plan. */
@@ -78,6 +83,7 @@ const EMPTY_DRAFT = {
   maxConcurrentRequests: "",
   quota: { period: "month", creditUsd: "", maxTokens: "", maxRequests: "" } as QuotaDraft,
   plan: DEFAULT_PLAN,
+  monthlyCredit: { enabled: false, amountUsd: "" } as MonthlyCreditDraft,
 };
 
 const DETAIL_TABS = [
@@ -194,6 +200,23 @@ function planPayload(draft: PlanDraft) {
   };
 }
 
+function monthlyCreditDraft(
+  value: DashboardUser["monthlyCredit"] | undefined,
+): MonthlyCreditDraft {
+  return {
+    enabled: value?.enabled === true,
+    amountUsd: value?.amountUsd === undefined ? "" : String(value.amountUsd),
+  };
+}
+
+function monthlyCreditPayload(draft: MonthlyCreditDraft) {
+  const trimmed = draft.amountUsd.trim();
+  return {
+    enabled: draft.enabled,
+    amountUsd: trimmed === "" ? null : Number(trimmed),
+  };
+}
+
 function windowPeriodLabel(period: DashboardUserQuotaWindowPeriod): string {
   if (period === "5h") return t("5 hours");
   if (period === "day") return t("Daily");
@@ -212,6 +235,7 @@ function count(value: number | undefined): string {
 
 function creditKindLabel(tr: (key: string) => string, kind: DashboardCreditEntryKind): string {
   if (kind === "allowance") return tr("Allowance");
+  if (kind === "auto_recharge") return tr("Auto-recharge");
   if (kind === "topup") return tr("Top-up");
   if (kind === "refund") return tr("Refund");
   if (kind === "debit") return tr("Debit");
@@ -231,6 +255,7 @@ function errorMessage(error: unknown): string {
       admin_account_exists: t("An administrator account already exists."),
       session_already_linked: t("This session is already linked to a user account."),
       user_suspended: t("This account is suspended. Reactivate it before sending a password reset."),
+      invalid_monthly_credit: t("Enter a positive monthly credit amount."),
     };
     return map[String((error as any).code ?? error.message)] ?? error.message;
   }
@@ -400,6 +425,10 @@ export function UsersTab({ api, readOnly = false, onSession, onViewAnalytics }: 
   const [editPassword, setEditPassword] = useState("");
   const [editQuota, setEditQuota] = useState<QuotaDraft>({ period: "month", creditUsd: "", maxTokens: "", maxRequests: "" });
   const [editPlan, setEditPlan] = useState<PlanDraft>(DEFAULT_PLAN);
+  const [editMonthlyCredit, setEditMonthlyCredit] = useState<MonthlyCreditDraft>({
+    enabled: false,
+    amountUsd: "",
+  });
   const [editAllowedModels, setEditAllowedModels] = useState<string[]>([]);
   const [editConcurrency, setEditConcurrency] = useState("");
   const [creditAmount, setCreditAmount] = useState("");
@@ -486,6 +515,7 @@ export function UsersTab({ api, readOnly = false, onSession, onViewAnalytics }: 
     setEditPassword("");
     setEditQuota(quotaDraft(selected.quota));
     setEditPlan(planDraft(selected.plan));
+    setEditMonthlyCredit(monthlyCreditDraft(selected.monthlyCredit));
     setEditAllowedModels(selected.allowedModels ?? []);
     setEditConcurrency(
       selected.maxConcurrentRequests === undefined ? "" : String(selected.maxConcurrentRequests),
@@ -548,6 +578,7 @@ export function UsersTab({ api, readOnly = false, onSession, onViewAnalytics }: 
           password: createDraft.password || undefined,
           quota: quotaPayload(createDraft.quota),
           plan: planPayload(createDraft.plan),
+          monthlyCredit: monthlyCreditPayload(createDraft.monthlyCredit),
           allowedModels: createDraft.allowedModels,
           maxConcurrentRequests: createDraft.maxConcurrentRequests.trim()
             ? Number(createDraft.maxConcurrentRequests)
@@ -591,6 +622,7 @@ export function UsersTab({ api, readOnly = false, onSession, onViewAnalytics }: 
           status: editStatus,
           quota: quotaPayload(editQuota),
           plan: planPayload(editPlan),
+          monthlyCredit: monthlyCreditPayload(editMonthlyCredit),
           allowedModels: editAllowedModels,
           maxConcurrentRequests: editConcurrency.trim()
             ? Math.trunc(Number(editConcurrency))
@@ -929,6 +961,13 @@ export function UsersTab({ api, readOnly = false, onSession, onViewAnalytics }: 
                       {typeof user.walletUsd === "number" && (
                         <div className="muted">
                           {tr("{amount} prepaid", { amount: money(user.walletUsd) })}
+                        </div>
+                      )}
+                      {user.monthlyCredit?.enabled && user.monthlyCredit.amountUsd !== undefined && (
+                        <div className="muted">
+                          {tr("Auto-recharge {amount}/month", {
+                            amount: money(user.monthlyCredit.amountUsd),
+                          })}
                         </div>
                       )}
                     </td>
@@ -1547,6 +1586,52 @@ export function UsersTab({ api, readOnly = false, onSession, onViewAnalytics }: 
               style={{ marginTop: 15 }}
             >
               <div>
+                <h3>{tr("Monthly auto-recharge")}</h3>
+                <p className="muted">
+                  {tr("Adds a free credit to the member's prepaid balance automatically once per calendar month. Unused credit expires at the end of the month.")}
+                </p>
+                <div className="inline wrap">
+                  <label className="inline" style={{ gap: 8 }}>
+                    <input
+                      type="checkbox"
+                      checked={editMonthlyCredit.enabled}
+                      disabled={readOnly || busy}
+                      onChange={(event) =>
+                        setEditMonthlyCredit((current) => ({
+                          ...current,
+                          enabled: event.target.checked,
+                        }))
+                      }
+                    />
+                    <span>{tr("Enable monthly auto-recharge")}</span>
+                  </label>
+                  <label className="control-field" style={{ maxWidth: 220 }}>
+                    <span className="control-label">{tr("Monthly credit (USD)")}</span>
+                    <input
+                      type="number"
+                      min="0"
+                      step="0.01"
+                      value={editMonthlyCredit.amountUsd}
+                      disabled={readOnly || busy}
+                      placeholder="10"
+                      onChange={(event) =>
+                        setEditMonthlyCredit((current) => ({
+                          ...current,
+                          amountUsd: event.target.value,
+                        }))
+                      }
+                    />
+                  </label>
+                </div>
+                {selected.monthlyCredit?.lastGrantedAt !== undefined && (
+                  <p className="field-help">
+                    {tr("Last credited: {date}.", {
+                      date: new Date(selected.monthlyCredit.lastGrantedAt).toLocaleString(activeLocale()),
+                    })}
+                  </p>
+                )}
+              </div>
+              <div>
                 <h3>{tr("Allowance")}</h3>
                 <p className="muted">{tr("One-off credit added on top of the current period allowance.")}</p>
                 <div className="inline wrap">
@@ -1861,6 +1946,37 @@ export function UsersTab({ api, readOnly = false, onSession, onViewAnalytics }: 
                     setCreateDraft((current) => ({
                       ...current,
                       maxConcurrentRequests: event.target.value,
+                    }))
+                  }
+                />
+              </label>
+              <label className="control-field">
+                <span className="control-label">{tr("Enable monthly auto-recharge")}</span>
+                <input
+                  type="checkbox"
+                  checked={createDraft.monthlyCredit.enabled}
+                  disabled={readOnly || creating}
+                  onChange={(event) =>
+                    setCreateDraft((current) => ({
+                      ...current,
+                      monthlyCredit: { ...current.monthlyCredit, enabled: event.target.checked },
+                    }))
+                  }
+                />
+              </label>
+              <label className="control-field">
+                <span className="control-label">{tr("Monthly credit (USD)")}</span>
+                <input
+                  type="number"
+                  min="0"
+                  step="0.01"
+                  value={createDraft.monthlyCredit.amountUsd}
+                  disabled={readOnly || creating}
+                  placeholder="10"
+                  onChange={(event) =>
+                    setCreateDraft((current) => ({
+                      ...current,
+                      monthlyCredit: { ...current.monthlyCredit, amountUsd: event.target.value },
                     }))
                   }
                 />

@@ -473,6 +473,14 @@ else:
   only).
 - `POST /admin/users/:id/wallet` credits or debits the prepaid balance
   (goodwill gesture, refund), journaled, with an optional note.
+- `POST /admin/users` and `PATCH /admin/users/:id` accept an optional
+  `monthlyCredit: { enabled, amountUsd }` schedule. When enabled, the store adds
+  that free amount to the prepaid balance once per UTC calendar month (also on a
+  periodic server tick and lazily on member reads), journals an `auto_recharge`
+  entry and keeps a `lastGrantedPeriod` marker so restarts and toggles cannot
+  double-credit the same month. The unspent free part (`remainingUsd`) is removed
+  from the wallet at the next month rollover and never stacks; purchased credit
+  and manual top-ups are untouched.
 - `GET /admin/users/:id/credits` returns `{ walletUsd, ledger }` for the
   **Users** tab (balance, form, last eight movements).
 - Member **Credit** tab: `GET /admin/me` is enough, it already exposes

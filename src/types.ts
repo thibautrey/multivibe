@@ -632,6 +632,8 @@ export type UserUsage = {
 export type CreditEntryKind =
   /** Admin changed the period allowance (`quota.creditUsd`). */
   | "allowance"
+  /** Scheduled free monthly credit added to the prepaid balance. */
+  | "auto_recharge"
   /** Purchased or manually credited balance. */
   | "topup"
   /** Signed manual correction of the prepaid balance. */
@@ -868,6 +870,28 @@ export type UserAutoRecharge = {
   lastAttemptPaymentId?: string;
 };
 
+/**
+ * Administrator-scheduled free monthly credit.
+ *
+ * When enabled with a positive amount, the store adds that amount to the
+ * member's prepaid balance once per UTC calendar month. `lastGrantedPeriod`
+ * (`YYYY-MM`) is the idempotency marker; disabling keeps it so re-enabling in
+ * the same month does not grant a second time.
+ */
+export type UserMonthlyCredit = {
+  enabled?: boolean;
+  amountUsd?: number;
+  lastGrantedPeriod?: string;
+  lastGrantedAt?: number;
+  /**
+   * Unspent part of the last grant still inside `walletUsd`. It expires at the
+   * next UTC month rollover instead of accumulating.
+   */
+  remainingUsd?: number;
+  /** UTC month key (`YYYY-MM`) `remainingUsd` belongs to. */
+  remainingPeriod?: string;
+};
+
 export type User = {
   id: string;
   email: string;
@@ -927,6 +951,8 @@ export type User = {
   lowBalanceEmails?: UserLowBalanceEmails;
   /** Automatic top-up policy and attempt state; absent means disabled. */
   autoRecharge?: UserAutoRecharge;
+  /** Optional free monthly credit credited to the prepaid balance. */
+  monthlyCredit?: UserMonthlyCredit;
   /**
    * Bumped when credentials or authority change. Signed sessions carry the
    * value they were minted with, so an old cookie stops working immediately
@@ -986,6 +1012,13 @@ export type PublicUser = {
     lastAttemptAt?: number;
     lastAttemptStatus?: UserAutoRechargeStatus;
     lastAttemptPaymentId?: string;
+  };
+  /** Optional free monthly auto-recharge credited to the prepaid balance. */
+  monthlyCredit: {
+    enabled: boolean;
+    amountUsd?: number;
+    lastGrantedPeriod?: string;
+    lastGrantedAt?: number;
   };
 };
 

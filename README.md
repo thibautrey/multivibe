@@ -203,8 +203,14 @@ they chose, the instance charges the saved card for the credit pack they chose,
 at most once per drop. It never resets with the
 quota period: a request spends the period allowance first, then the prepaid
 balance, and the account is blocked once both are exhausted. Each movement is
-recorded in a bounded audit trail (allowance grant, top-up, adjustment, refund,
-debit) visible in the same panel. Members see their own balance, remaining
+recorded in a bounded audit trail (allowance grant, auto-recharge, top-up,
+adjustment, refund, debit) visible in the same panel. An administrator can also
+enable an optional free monthly auto-recharge per member from the **Users** tab:
+once per UTC calendar month the configured amount is added to that member's
+prepaid balance and journaled as an `auto_recharge` allowance movement. The
+unused part of that grant expires at the next month boundary instead of
+accumulating, so an inactive member cannot stack free credit; purchased credit
+is never expired. Members see their own balance, remaining
 credit and subscription windows in the **Credit** tab; with neither an
 allowance nor a balance they simply have unlimited credit, as on a plain
 self-hosted instance. A request that is already running is never cut off, so

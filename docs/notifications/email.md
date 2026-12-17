@@ -150,7 +150,8 @@ Amounts are rendered in USD with `Intl.NumberFormat("en-US", { style:
 `<MULTIVIBE_CLOUD_API_BASE_URL>/billing`.
 
 `credit_added` is emitted when an administrator grants an allowance or tops up
-a member's prepaid balance from **Users → Credit**. The call is fire-and-forget
+a member's prepaid balance from **Users → Credit**, and when the member's
+scheduled free monthly auto-recharge is credited. The call is fire-and-forget
 and its CTA opens the member's dashboard credit tab, using `MULTIVIBE_PUBLIC_URL`
 when configured and the request origin otherwise. Debits and direct quota edits
 send no credit email, but either can trip the low-balance alert described below
