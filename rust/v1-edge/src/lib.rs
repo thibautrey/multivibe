@@ -4541,6 +4541,19 @@ fn sanitize_generic_chat_payload(body: &Value) -> Value {
     if let Some(value) = payload.remove("max_completion_tokens") {
         payload.entry("max_tokens".to_owned()).or_insert(value);
     }
+    // DeepSeek's vLLM schema takes `thinking` as an object, while some clients
+    // send a boolean switch. Normalize it so a client convention does not turn
+    // into a 400 loop from the upstream runtime.
+    if let Some(thinking) = payload.remove("thinking") {
+        if let Some(enabled) = thinking.as_bool() {
+            payload.insert(
+                "thinking".to_owned(),
+                json!({"type": if enabled { "enabled" } else { "disabled" }}),
+            );
+        } else {
+            payload.insert("thinking".to_owned(), thinking);
+        }
+    }
     Value::Object(payload)
 }
 
@@ -34820,6 +34833,38 @@ mod voice_router_tests {
             config.exposure_problem(0).is_none(),
             "an explicit lab opt-in is honoured"
         );
+    }
+}
+
+#[cfg(test)]
+mod thinking_boolean_tests {
+    use super::*;
+
+    #[test]
+    fn generic_chat_payload_normalizes_boolean_thinking() {
+        let disabled = sanitize_generic_chat_payload(&json!({
+            "model": "deepseek-v4.1-flash",
+            "messages": [{"role": "user", "content": "hi"}],
+            "thinking": false
+        }));
+        assert_eq!(disabled["thinking"], json!({"type": "disabled"}));
+
+        let enabled = sanitize_generic_chat_payload(&json!({
+            "model": "deepseek-v4.1-flash",
+            "messages": [{"role": "user", "content": "hi"}],
+            "thinking": true
+        }));
+        assert_eq!(enabled["thinking"], json!({"type": "enabled"}));
+    }
+
+    #[test]
+    fn generic_chat_payload_keeps_structured_thinking() {
+        let payload = sanitize_generic_chat_payload(&json!({
+            "model": "deepseek-v4.1-flash",
+            "messages": [{"role": "user", "content": "hi"}],
+            "thinking": {"type": "disabled"}
+        }));
+        assert_eq!(payload["thinking"], json!({"type": "disabled"}));
     }
 }
 
