@@ -289,8 +289,13 @@ function accountScope(
   return store.accounts.filter((account) => {
     if (account.enabled === false) return false;
     if (account.localRuntime !== undefined || account.multivibeCloud === true) return false;
-    if (account.ownerId !== undefined && account.ownerId !== userId) return false;
-    return true;
+    // An unrestricted surface (pool view, no user) reads every live account.
+    // A member sees only the accounts that may actually serve them: their own
+    // and explicitly shared ones. An ownerless account is the operator pool
+    // and never appears in a member surface.
+    if (userId === undefined) return true;
+    if (account.sharedPool === true) return true;
+    return account.ownerId === userId;
   });
 }
 

@@ -137,6 +137,12 @@ export type Account = {
   id: string;
   /** Owning dashboard user. Absent means the admin-managed shared pool. */
   ownerId?: string;
+  /**
+   * Explicitly shared pool account: usable by every member alongside their own
+   * accounts. Absent means only the owner reaches it; an ownerless account is
+   * the operator pool and members never consume it.
+   */
+  sharedPool?: boolean;
   provider?: ProviderId;
   sdkProvider?: string;
   sdkModels?: string[];
