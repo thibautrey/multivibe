@@ -79,7 +79,7 @@ function account(id: string, overrides: Partial<Account> = {}): Account {
 
 test("member snapshot keeps the period allowance and the wallet distinct", () => {
   const store: QuotaSurfaceStore = {
-    accounts: [account("a1")],
+    accounts: [account("a1", { ownerId: "usr_member" })],
     users: [user()],
   };
   const surface = buildQuotaSurface(
@@ -114,10 +114,18 @@ test("a member surface never includes another member's balance or spend", () => 
   const store: QuotaSurfaceStore = {
     accounts: [
       account("shared", {
+        sharedPool: true,
         usage: {
           fetchedAt: NOW,
           balance: { remaining: 4, unit: "USD" },
           spend: { amount: 2, unit: "USD" },
+        },
+      }),
+      account("operator", {
+        usage: {
+          fetchedAt: NOW,
+          primary: { usedPercent: 100 },
+          balance: { remaining: 500, unit: "USD" },
         },
       }),
       account("other", {
@@ -195,10 +203,11 @@ test("pool snapshot takes the binding provider window across accounts", () => {
   );
 });
 
-test("member scope hides accounts owned by another member", () => {
+test("member scope hides the ownerless pool and other members' accounts", () => {
   const store: QuotaSurfaceStore = {
     accounts: [
-      account("shared"),
+      account("operator"),
+      account("shared", { sharedPool: true }),
       account("mine", { ownerId: "usr_member" }),
       account("other", {
         ownerId: "usr_other",
@@ -212,13 +221,35 @@ test("member scope hides accounts owned by another member", () => {
     { kind: "member", userId: "usr_member", application: "opencode" },
     NOW,
   );
+  // Only the explicitly shared account and the member's own one count; the
+  // ownerless operator account and the peer are invisible.
   assert.equal(surface.provider.fiveHour?.accounts, 2);
   assert.equal(surface.provider.fiveHour?.usedPercent, 80);
+
+  // The pool view (operator token) still reads every live account.
+  const pool = buildQuotaSurface(store, { kind: "pool", application: "default" }, NOW);
+  assert.equal(pool.provider.fiveHour?.accounts, 4);
+});
+
+test("a member with no own account sees no provider windows", () => {
+  const store: QuotaSurfaceStore = {
+    accounts: [
+      account("operator"),
+      account("mine", { ownerId: "usr_member" }),
+    ],
+    users: [user()],
+  };
+  const surface = buildQuotaSurface(
+    store,
+    { kind: "member", userId: "usr_member", application: "opencode" },
+    NOW,
+  );
+  assert.equal(surface.provider.fiveHour?.accounts, 1);
 });
 
 test("quota-v1 output only carries the adapter's accepted keys", () => {
   const surface = buildQuotaSurface(
-    { accounts: [account("a1")], users: [user()] },
+    { accounts: [account("a1", { ownerId: "usr_member" })], users: [user()] },
     { kind: "member", userId: "usr_member", application: "opencode" },
     NOW,
   );
@@ -432,7 +463,7 @@ test("OpenRouter key maps the quota period to the documented reset enum", () => 
 
 test("Codex WHAM shape reports both provider windows and credits", () => {
   const surface = buildQuotaSurface(
-    { accounts: [account("a1")], users: [user()] },
+    { accounts: [account("a1", { ownerId: "usr_member" })], users: [user()] },
     { kind: "member", userId: "usr_member", application: "opencode" },
     NOW,
   );
@@ -464,7 +495,7 @@ test("Anthropic OAuth shape reports utilization and ISO resets", () => {
 
 test("credit-oriented adapters expose balances without inventing a total", () => {
   const surface = buildQuotaSurface(
-    { accounts: [account("a1")], users: [user()] },
+    { accounts: [account("a1", { ownerId: "usr_member" })], users: [user()] },
     { kind: "member", userId: "usr_member", application: "opencode" },
     NOW,
   );
@@ -505,6 +536,7 @@ test("Gemini takes the tightest plan or provider window and its reset", () => {
     {
       accounts: [
         account("a1", {
+          ownerId: "usr_member",
           usage: {
             fetchedAt: NOW,
             secondary: { usedPercent: 40, resetAt: NOW + 5 * HOUR },
@@ -694,7 +726,7 @@ test("Codex provider usage ignores a spent window that is not the monthly cap", 
 
 test("Codex quota headers mirror the WHAM body window for window", () => {
   const surface = buildQuotaSurface(
-    { accounts: [account("a1")], users: [user()] },
+    { accounts: [account("a1", { ownerId: "usr_member" })], users: [user()] },
     { kind: "member", userId: "usr_member", application: "codex" },
     NOW,
   );

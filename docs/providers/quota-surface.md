@@ -165,10 +165,17 @@ wallet or provider credit.
   member's own upstream credentials, so it never debits their allowance or
   prepaid wallet.
 
-A member key is scoped to ownerless shared accounts plus accounts that member
-owns, because shared accounts are what the router can use for that member. The
-surface therefore reports the shared pool's windows and balances to every
-member, but never another member's owned account or plan.
+A member key is scoped to accounts that member owns plus accounts explicitly
+flagged `sharedPool: true`, because those are the accounts the router can use
+for that member. An ownerless account belongs to the operator pool: it serves
+environment keys, ownerless (admin) keys, admin sessions and internal jobs, and
+is never reported to a member key nor consumable by a member. The surface
+therefore never shows another member's owned account, an ownerless operator
+account, or the operator's plan to a member. The same rule governs inference:
+a member API key or member session only reaches its own and explicitly shared
+accounts, and a model with no such account for that caller answers
+`503 no_accounts` ("no eligible account configured") instead of silently
+spending someone else's quota.
 
 ## Inference headers
 

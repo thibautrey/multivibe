@@ -828,6 +828,11 @@ pub struct Account {
     /// Owning dashboard user; absent for the shared, admin-managed pool.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_id: Option<String>,
+    /// Explicitly shared pool account: usable by every caller, alongside the
+    /// ownerless pool and each member's own accounts. Absent means a member
+    /// only reaches it through ownership.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_pool: Option<bool>,
     pub provider: Option<String>,
     pub sdk_provider: Option<String>,
     pub sdk_models: Option<Vec<String>>,
@@ -1275,6 +1280,25 @@ pub struct AuthContext {
     /// Dashboard user behind this request. `None` for admin-token, anonymous
     /// and internal-job calls, which are not quota-accounted.
     pub user_id: Option<String>,
+    /// Whether this caller may consume the shared provider pool (ownerless
+    /// accounts and accounts flagged `sharedPool`) instead of only the
+    /// accounts it owns. Operators (admin token/session), environment keys,
+    /// internal jobs and ownerless keys are unrestricted; member API keys and
+    /// member sessions are not.
+    pub shared_pool: bool,
+}
+
+impl AuthContext {
+    /// The account owner scope for routing. `None` means the caller
+    /// is unrestricted (shared pool allowed); `Some(user_id)` restricts
+    /// selection to that member's own accounts.
+    pub fn account_scope(&self) -> Option<&str> {
+        if self.shared_pool {
+            None
+        } else {
+            self.user_id.as_deref()
+        }
+    }
 }
 
 pub(crate) fn proxy_api_key_preview(key: &str) -> String {
@@ -1858,7 +1882,10 @@ fn shared_route_accounts(store: &StoreFile, routes: &[RouteCandidate]) -> Vec<St
                 continue;
             }
             if store.accounts.iter().any(|account| {
-                &account.id == id && account.enabled && account.owner_id.is_none()
+                &account.id == id
+                    && account.enabled
+                    && account.shared_pool != Some(true)
+                    && account.owner_id.is_none()
             }) {
                 ids.push(id.clone());
             }
@@ -2015,6 +2042,7 @@ fn authorize_with_index(
                     }
                 }),
                 user_id: None,
+                shared_pool: true,
             });
         }
     }
@@ -2045,18 +2073,22 @@ fn authorize_with_index(
                     "unauthorized",
                 ));
             }
+            // A member never reaches the shared pool: only the provider
+            // accounts that member owns can serve the session.
             return Ok(AuthContext {
                 // Express lets an authenticated dashboard session use the normal
                 // default proxy scope; keep the native edge attribution identical.
                 application: "default".to_owned(),
                 api_key: None,
                 user_id: Some(user_id),
+                shared_pool: false,
             });
         }
         return Ok(AuthContext {
             application: "default".to_owned(),
             api_key: None,
             user_id: None,
+            shared_pool: true,
         });
     }
     if keys.is_empty() {
@@ -2064,6 +2096,7 @@ fn authorize_with_index(
             application: "default".to_owned(),
             api_key: None,
             user_id: None,
+            shared_pool: true,
         });
     }
     let token = bearer_or_api_key(headers);
@@ -2074,6 +2107,10 @@ fn authorize_with_index(
                     return Err(denied);
                 }
             }
+            // A dashboard key owned by a member is restricted to that member's
+            // own accounts; ownerless keys, environment keys and admin keys
+            // keep the shared pool.
+            let shared_pool = matched.owner_id.is_none();
             return Ok(AuthContext {
                 application: matched.application.clone(),
                 api_key: Some(ApiKeyIdentity {
@@ -2081,6 +2118,7 @@ fn authorize_with_index(
                     preview: matched.preview.clone(),
                 }),
                 user_id: matched.owner_id.clone(),
+                shared_pool,
             });
         }
     }
@@ -2613,13 +2651,14 @@ fn policy_account_scope(store: &StoreFile, owner_id: Option<&str>) -> Vec<String
         .collect()
 }
 
-/// The connections a direct model call may reach: the shared pool plus the
-/// caller's own accounts, never a peer's.
-fn callable_account_scope(store: &StoreFile, viewer: Option<&str>) -> Vec<String> {
+/// The connections a direct model call may reach, given the caller's routing
+/// scope (`None` = unrestricted shared pool; `Some(user_id)` = a member, who
+/// only reaches accounts they own or that are explicitly shared).
+fn callable_account_scope(store: &StoreFile, scope: Option<&str>) -> Vec<String> {
     store
         .accounts
         .iter()
-        .filter(|account| account.owner_id.is_none() || account.owner_id.as_deref() == viewer)
+        .filter(|account| account_in_caller_scope(account, scope))
         .map(|account| account.id.clone())
         .collect()
 }
@@ -2653,6 +2692,7 @@ fn route_uses_caller_owned_account(
         account.enabled
             && !is_retired_local_account(account)
             && account.owner_id.as_deref() == Some(viewer)
+            && account.shared_pool != Some(true)
             && normalize_provider(account) == provider
             && (route.account_ids.is_empty()
                 || route.account_ids.iter().any(|id| id == &account.id))
@@ -2773,12 +2813,31 @@ fn remaining_percent(value: Option<&UsageWindow>) -> Option<f64> {
     usage_percent(value).map(|used| 100.0 - used)
 }
 
-/// The accounts whose usage a member may see: the shared pool plus their own.
-fn account_in_scope(account: &Account, user_id: Option<&str>) -> bool {
+/// Whether an account may serve a caller with this routing scope.
+///
+/// `scope = None` is an unrestricted caller (operator, environment key,
+/// ownerless key, internal job): every account is reachable. `Some(user_id)`
+/// is a member: only accounts that member owns, plus accounts explicitly
+/// flagged `sharedPool`, may be consumed. Ownerless admin accounts and other
+/// members' accounts stay out of reach, so no member can spend a quota that
+/// is not theirs.
+fn account_in_caller_scope(account: &Account, scope: Option<&str>) -> bool {
+    match scope {
+        None => true,
+        Some(user_id) => account.shared_pool == Some(true) || account.owner_id.as_deref() == Some(user_id),
+    }
+}
+
+/// The accounts whose usage a member may see: the accounts that may actually
+/// serve that member (their own and explicitly shared ones) for a restricted
+/// member, and every live account for an unrestricted caller. An ownerless
+/// admin pool account the member can no longer consume is no longer reported
+/// in that member's quota headers.
+fn account_in_caller_usage_scope(account: &Account, user_id: Option<&str>, shared_pool: bool) -> bool {
     account.enabled
         && account.local_runtime.is_none()
         && account.multivibe_cloud != Some(true)
-        && (account.owner_id.is_none() || account.owner_id.as_deref() == user_id)
+        && (shared_pool || account.shared_pool == Some(true) || (user_id.is_some() && account.owner_id.as_deref() == user_id))
 }
 
 /// Remaining share of one provider window across the accounts this caller may
@@ -2786,12 +2845,13 @@ fn account_in_scope(account: &Account, user_id: Option<&str>) -> bool {
 fn quota_remaining_for(
     store: &StoreFile,
     user_id: Option<&str>,
+    shared_pool: bool,
     window: for<'a> fn(&'a UsageSnapshot) -> Option<&'a UsageWindow>,
 ) -> Option<(f64, Option<u64>)> {
     store
         .accounts
         .iter()
-        .filter(|account| account_in_scope(account, user_id))
+        .filter(|account| account_in_caller_usage_scope(account, user_id, shared_pool))
         .filter_map(|account| {
             let usage = account.usage.as_ref()?;
             let window = window(usage)?;
@@ -2806,13 +2866,14 @@ fn quota_remaining_for(
 fn codex_window_for(
     store: &StoreFile,
     user_id: Option<&str>,
+    shared_pool: bool,
     window: for<'a> fn(&'a UsageSnapshot) -> Option<&'a UsageWindow>,
     fallback_seconds: u64,
 ) -> Option<(f64, u64, Option<u64>)> {
     store
         .accounts
         .iter()
-        .filter(|account| account_in_scope(account, user_id))
+        .filter(|account| account_in_caller_usage_scope(account, user_id, shared_pool))
         .filter_map(|account| {
             let usage = account.usage.as_ref()?;
             let window = window(usage)?;
@@ -2827,11 +2888,11 @@ fn codex_window_for(
 }
 
 /// USD the caller can still spend: provider balances plus the prepaid wallet.
-fn codex_credit_balance_usd(store: &StoreFile, user_id: Option<&str>) -> f64 {
+fn codex_credit_balance_usd(store: &StoreFile, user_id: Option<&str>, shared_pool: bool) -> f64 {
     let provider: f64 = store
         .accounts
         .iter()
-        .filter(|account| account_in_scope(account, user_id))
+        .filter(|account| account_in_caller_usage_scope(account, user_id, shared_pool))
         .filter_map(|account| {
             let balance = account.usage.as_ref()?.balance.as_ref()?;
             let unit = balance.unit.as_deref()?.trim();
@@ -2863,6 +2924,7 @@ fn apply_quota_surface_headers(
     response: &mut Response,
     store: &StoreFile,
     user_id: Option<&str>,
+    shared_pool: bool,
 ) {
     // A provider response is copied verbatim by the transport. Remove any
     // header that could impersonate the accounting surface before inserting
@@ -2920,7 +2982,7 @@ fn apply_quota_surface_headers(
         ("monthly", |usage| usage.monthly.as_ref()),
     ];
     for (label, pick) in windows {
-        let Some((remaining, reset_at)) = quota_remaining_for(store, user_id, pick) else {
+        let Some((remaining, reset_at)) = quota_remaining_for(store, user_id, shared_pool, pick) else {
             continue;
         };
         let header = match label {
@@ -2962,7 +3024,7 @@ fn apply_quota_surface_headers(
     ];
     for (name, pick, fallback) in codex_windows {
         let Some((remaining, window_seconds, reset_at)) =
-            codex_window_for(store, user_id, pick, fallback)
+            codex_window_for(store, user_id, shared_pool, pick, fallback)
         else {
             continue;
         };
@@ -2987,7 +3049,7 @@ fn apply_quota_surface_headers(
     }
     // Codex ignores a credits block unless both booleans are present, so the
     // three headers are always written together.
-    let balance = codex_credit_balance_usd(store, user_id);
+    let balance = codex_credit_balance_usd(store, user_id, shared_pool);
     insert_named(
         response,
         "x-codex-credits-has-credits",
@@ -3047,6 +3109,7 @@ fn select_accounts<'a>(
     route: &RouteCandidate,
     blocked: &HashMap<String, u64>,
     selected: &HashMap<String, String>,
+    scope: Option<&str>,
 ) -> Vec<&'a Account> {
     let mut candidates = accounts
         .iter()
@@ -3057,6 +3120,7 @@ fn select_accounts<'a>(
                 && retired_local_model_route_allowed(route)
                 && (route.account_ids.is_empty() || route.account_ids.contains(&account.id))
                 && account_usable(account, &route.model, blocked)
+                && account_in_caller_scope(account, scope)
         })
         .collect::<Vec<_>>();
     let provider = route.provider.as_deref().unwrap_or_default();
@@ -3353,6 +3417,23 @@ fn routes_for_model_as(
     catalog: &[Value],
     viewer: Option<&str>,
 ) -> Vec<RouteCandidate> {
+    // A member caller (a dashboard user) is restricted to their own accounts
+    // and explicitly shared ones. `routes_for_model` (viewer = None) is the
+    // operator view and keeps the full shared pool.
+    routes_for_model_in_scope(store, model, default_model, catalog, viewer, viewer)
+}
+
+/// Resolve a model for a caller: `viewer` decides which member-owned aliases
+/// are visible, `scope` decides which provider accounts may be consumed
+/// (`None` = unrestricted shared pool, `Some(user_id)` = member-restricted).
+fn routes_for_model_in_scope(
+    store: &StoreFile,
+    model: &str,
+    default_model: &str,
+    catalog: &[Value],
+    viewer: Option<&str>,
+    scope: Option<&str>,
+) -> Vec<RouteCandidate> {
     let requested = if model.trim().is_empty() {
         default_model
     } else {
@@ -3376,8 +3457,23 @@ fn routes_for_model_as(
     }) {
         // A policy only routes to the connections its own owner configured, so
         // a shared policy can never spend a member's provider quota and a
-        // member's policy can never borrow the host's or a peer's.
-        let scope = policy_account_scope(store, alias.owner_id.as_deref());
+        // member's policy can never borrow the host's or a peer's. When the
+        // caller is a restricted member, a host policy is narrowed to what
+        // that member may reach so an alias cannot hand the ownerless pool to
+        // a member; a member's own policy already only lists that member's
+        // accounts and is left intact (it may use the member's own connection
+        // even where the member did not pin it).
+        let policy_scope = policy_account_scope(store, alias.owner_id.as_deref());
+        let scope = match (scope, alias.owner_id.as_deref()) {
+            (Some(member), None) => {
+                let caller_scope = callable_account_scope(store, Some(member));
+                policy_scope
+                    .into_iter()
+                    .filter(|id| caller_scope.iter().any(|allowed| allowed == id))
+                    .collect::<Vec<_>>()
+            }
+            _ => policy_scope,
+        };
         let routes = alias
             .rules
             .iter()
@@ -3412,9 +3508,10 @@ fn routes_for_model_as(
         }
     }
     let routed_model = upstream_model_for(requested, catalog);
-    // A direct model call reaches the shared pool and the caller's own
-    // connections, never a peer's.
-    let scope = callable_account_scope(store, viewer);
+    // A direct model call reaches only what the caller's routing scope allows:
+    // the shared pool for operators, the caller's own (and explicitly shared)
+    // connections for a member, never a peer's or an ownerless admin account.
+    let scope = callable_account_scope(store, scope);
     let account_ids = scoped_account_ids(account_ids_for_model(requested, catalog), &scope);
     let mut routes = providers_for_model(requested, catalog)
         .into_iter()
@@ -9836,6 +9933,7 @@ fn trace_input_context(body: &Value) -> Option<Value> {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_trace_context(
     state: &EdgeState,
     path: &str,
@@ -10734,6 +10832,7 @@ async fn resolve_auto_reasoning(
         application,
         None,
         None,
+        true,
         None,
         None,
     ));
@@ -10768,9 +10867,15 @@ async fn proxy_inference(
     application: &str,
     api_key: Option<&ApiKeyIdentity>,
     user_id: Option<&str>,
+    shared_pool: bool,
     activity_kind: Option<ActivityKind>,
     image_upload: Option<&Bytes>,
 ) -> Result<ProxyResult, Response> {
+    // A dashboard member only reaches the provider accounts they own (plus
+    // explicitly shared ones); operators and ownerless keys keep the shared
+    // pool. `user_id` alone cannot express that: the internal classifier and
+    // deferred job replay keep the caller's user id but have no shared scope.
+    let account_scope = user_id.filter(|_| !shared_pool);
     let started_at = now_ms();
     let admission_started_at = Instant::now();
     let client_wait = header_value(headers, "x-multivibe-max-wait-ms")
@@ -10860,8 +10965,14 @@ async fn proxy_inference(
     let mut routes = if routing_model.eq_ignore_ascii_case(VOICE_MODEL) {
         match voice_route_model(&store, body, catalog.as_slice(), &routing_model) {
             Some(chosen) => {
-                let mut routes =
-                    routes_for_model(&store, &chosen, default_model, catalog.as_slice());
+                let mut routes = routes_for_model_in_scope(
+                    &store,
+                    &chosen,
+                    default_model,
+                    catalog.as_slice(),
+                    user_id,
+                    account_scope,
+                );
                 for route in routes.iter_mut() {
                     route.requested_model = routing_model.clone();
                 }
@@ -10876,7 +10987,14 @@ async fn proxy_inference(
             }
         }
     } else {
-        routes_for_model_as(&store, &routing_model, default_model, catalog.as_slice(), user_id)
+        routes_for_model_in_scope(
+            &store,
+            &routing_model,
+            default_model,
+            catalog.as_slice(),
+            user_id,
+            account_scope,
+        )
     };
     // Embedding failover must preserve the indexed vector space.
     if embeddings_route && let Some(first) = routes.first() {
@@ -11038,7 +11156,7 @@ async fn proxy_inference(
             let mut accounts = {
                 let blocked = state.blocked.lock().await;
                 let selected = state.selected.lock().await;
-                select_accounts(&store.accounts, &route, &blocked, &selected)
+                select_accounts(&store.accounts, &route, &blocked, &selected, account_scope)
             };
             if require_confidential {
                 accounts.retain(|account| account_is_confidential(account));
@@ -13783,6 +13901,10 @@ struct Job {
     /// Dashboard user attributed to the submitted request, replayed on execution.
     #[serde(default)]
     user_id: Option<String>,
+    /// Whether the submitter could use the shared pool; a member job replays
+    /// on that member's own accounts only. Older jobs default to unrestricted.
+    #[serde(default = "default_job_shared_pool")]
+    shared_pool: bool,
     route: String,
     #[serde(default)]
     request_headers: HashMap<String, String>,
@@ -13833,6 +13955,10 @@ const JOB_CAPACITY_WAIT_MS: u64 = 1_000;
 
 fn default_job_max_attempts() -> u32 {
     3
+}
+
+fn default_job_shared_pool() -> bool {
+    true
 }
 
 #[derive(Debug, Clone)]
@@ -14150,6 +14276,7 @@ fn import_legacy_jobs_blocking(path: &std::path::Path) -> Result<Vec<Job>, Strin
                 api_key_id: None,
                 api_key_preview: None,
                 user_id: None,
+                shared_pool: true,
                 route: row.get(2)?,
                 request_headers: sqlite_json(row.get(3)?),
                 request_body: row
@@ -14623,6 +14750,7 @@ impl JobManager {
         max_attempts: u32,
         api_key: Option<&ApiKeyIdentity>,
         user_id: Option<&str>,
+        shared_pool: bool,
     ) -> Result<JobCreateResult, JobCreateError> {
         let now = now_ms();
         let priority =
@@ -14649,6 +14777,7 @@ impl JobManager {
                 .map(|value| value.preview.clone())
                 .filter(|value| !value.is_empty()),
             user_id: user_id.map(str::to_owned),
+            shared_pool,
             route: route.to_owned(),
             request_headers: headers
                 .iter()
@@ -15867,6 +15996,7 @@ async fn run_claimed_job(
         &running.application,
         replayed_api_key.as_ref(),
         running.user_id.as_deref(),
+        true,
         None,
         None,
     );
@@ -16363,6 +16493,7 @@ async fn inference_handler(State(state): State<EdgeState>, req: Request<Body>) -
                 default_job_max_attempts(),
                 auth.api_key.as_ref(),
                 auth.user_id.as_deref(),
+                auth.shared_pool,
             )
             .await
         {
@@ -16440,6 +16571,7 @@ async fn inference_handler(State(state): State<EdgeState>, req: Request<Body>) -
         &auth.application,
         auth.api_key.as_ref(),
         auth.user_id.as_deref(),
+        auth.shared_pool,
         Some(ActivityKind::Request),
         image_upload.as_ref(),
     )
@@ -16507,7 +16639,7 @@ async fn inference_handler(State(state): State<EdgeState>, req: Request<Body>) -
             HeaderName::from_static("x-should-retry"), HeaderValue::from_static("false"),
         );
     }
-    apply_quota_surface_headers(&mut response, &store, auth.user_id.as_deref());
+    apply_quota_surface_headers(&mut response, &store, auth.user_id.as_deref(), auth.shared_pool);
     response
 }
 
@@ -16583,6 +16715,7 @@ async fn systemone_handler(State(state): State<EdgeState>, req: Request<Body>) -
         &auth.application,
         auth.api_key.as_ref(),
         auth.user_id.as_deref(),
+        auth.shared_pool,
         Some(ActivityKind::Request),
         None,
     )
@@ -18428,6 +18561,7 @@ async fn admission_handler(State(state): State<EdgeState>, req: Request<Body>) -
         &store,
         &auth.application,
         &model,
+        auth.account_scope(),
         request.session.as_deref(),
         request.switch_ok.unwrap_or(false),
         request.reserve.unwrap_or(true),
@@ -18440,12 +18574,13 @@ async fn admission_decision_for(
     store: &StoreFile,
     application: &str,
     model: &str,
+    scope: Option<&str>,
     session: Option<&str>,
     switch_ok: bool,
     reserve: bool,
 ) -> Response {
     let catalog = exposed_models(state, store, false).await;
-    let route = routes_for_model(store, model, model, &catalog)
+    let route = routes_for_model_as(store, model, model, &catalog, scope)
         .into_iter()
         .next()
         .unwrap_or(RouteCandidate {
@@ -18457,7 +18592,7 @@ async fn admission_decision_for(
     let accounts = {
         let blocked = state.blocked.lock().await;
         let selected = state.selected.lock().await;
-        select_accounts(&store.accounts, &route, &blocked, &selected)
+        select_accounts(&store.accounts, &route, &blocked, &selected, scope)
     };
     if accounts.is_empty() {
         return json_response(
@@ -19219,7 +19354,13 @@ async fn capacity_handler(
     let accounts = {
         let blocked = state.blocked.lock().await;
         let selected = state.selected.lock().await;
-        select_accounts(&store.accounts, &route, &blocked, &selected)
+        select_accounts(
+            &store.accounts,
+            &route,
+            &blocked,
+            &selected,
+            auth.account_scope(),
+        )
     };
     let (free_slots, queue_depth) = state.admission.snapshot(&accounts);
     // The application's own headroom is what this caller can actually use; the
@@ -19732,7 +19873,13 @@ async fn realtime_call_handler(State(state): State<EdgeState>, req: Request<Body
     let accounts = {
         let blocked = state.blocked.lock().await;
         let selected = state.selected.lock().await;
-        select_accounts(&store.accounts, &route, &blocked, &selected)
+        select_accounts(
+            &store.accounts,
+            &route,
+            &blocked,
+            &selected,
+            auth.account_scope(),
+        )
     };
     let candidate_count = accounts.len();
     let trace_provider = route.provider.as_deref().unwrap_or("openai");
@@ -20049,7 +20196,13 @@ async fn realtime_voices_handler(State(state): State<EdgeState>, req: Request<Bo
     let accounts = {
         let blocked = state.blocked.lock().await;
         let selected = state.selected.lock().await;
-        select_accounts(&store.accounts, &route, &blocked, &selected)
+        select_accounts(
+            &store.accounts,
+            &route,
+            &blocked,
+            &selected,
+            auth.account_scope(),
+        )
     };
     let candidate_count = accounts.len();
     let trace_provider = route.provider.as_deref().unwrap_or("openai");
@@ -20383,7 +20536,16 @@ async fn websocket_handler(
     }
     headers.remove("x-multivibe-internal-trace-redact");
     ws.on_upgrade(move |socket| {
-        handle_websocket(socket, state, headers, auth.application, auth.api_key, auth.user_id, path)
+        handle_websocket(
+            socket,
+            state,
+            headers,
+            auth.application,
+            auth.api_key,
+            auth.user_id,
+            auth.shared_pool,
+            path,
+        )
     })
 }
 
@@ -20799,6 +20961,7 @@ async fn produce_ws_response(
     application: &str,
     api_key: Option<&ApiKeyIdentity>,
     user_id: Option<&str>,
+    shared_pool: bool,
     events: tokio::sync::mpsc::Sender<Value>,
 ) -> WsTurnResult {
     let mut result = WsTurnResult::default();
@@ -20811,6 +20974,7 @@ async fn produce_ws_response(
         application,
         api_key,
         user_id,
+        shared_pool,
         Some(ActivityKind::WebsocketTurn),
         None,
     )
@@ -21032,6 +21196,7 @@ async fn handle_websocket(
     application: String,
     api_key: Option<ApiKeyIdentity>,
     user_id: Option<String>,
+    shared_pool: bool,
     path: String,
 ) {
     let mut log = WsConnectionLog::new(&headers, &application, &path);
@@ -21309,6 +21474,7 @@ async fn handle_websocket(
                             &application,
                             api_key.as_ref(),
                             user_id.as_deref(),
+                            shared_pool,
                             events,
                         );
                     tokio::pin!(work);
@@ -22342,6 +22508,9 @@ mod tests {
     #[test]
     fn quota_headers_report_the_binding_window_and_plan() {
         let mut first = account("quota-first");
+        // The member reaches this account because it is shared; an ownerless
+        // account belongs to the operator pool and is no longer reported.
+        first.shared_pool = Some(true);
         first.usage = Some(UsageSnapshot {
             primary: Some(UsageWindow { used_percent: Some(30.0), reset_at: Some(1_800_000_000_000), window_seconds: Some(18_000) }),
             secondary: Some(UsageWindow { used_percent: Some(60.0), reset_at: None, window_seconds: Some(604_800) }),
@@ -22373,7 +22542,7 @@ mod tests {
             "x-codex-secondary-reset-at",
             HeaderValue::from_static("1"),
         );
-        apply_quota_surface_headers(&mut response, &store, Some("usr_member"));
+        apply_quota_surface_headers(&mut response, &store, Some("usr_member"), false);
         assert_eq!(response.headers()["x-multivibe-plan"], "Pro");
         assert_eq!(
             response.headers()["x-multivibe-quota-5h-remaining-percent"],
@@ -22424,7 +22593,7 @@ mod tests {
     #[test]
     fn codex_headers_omit_windows_nobody_reported() {        let store = store_with_accounts(vec![]);
         let mut response = Response::new(Body::empty());
-        apply_quota_surface_headers(&mut response, &store, None);
+        apply_quota_surface_headers(&mut response, &store, None, true);
         assert!(response.headers().get("x-codex-primary-used-percent").is_none());
         assert!(response.headers().get("x-codex-secondary-used-percent").is_none());
         // Both booleans are mandatory for Codex to read the credits block.
@@ -22926,6 +23095,7 @@ mod tests {
                 &routes[0],
                 &HashMap::new(),
                 &HashMap::new(),
+                None,
             );
             assert_eq!(accounts.len(), 1);
             assert_eq!(accounts[0].id, "cloud");
@@ -23152,17 +23322,146 @@ mod tests {
             }
         })];
 
+        // A member reaches only the accounts they own: the ownerless host
+        // pool is reserved for operators, so a member can never spend it.
         let mine = routes_for_model_as(&store, "gpt-5.4", "default", &catalog, Some("usr_1"));
         assert_eq!(mine.len(), 1);
-        assert_eq!(
-            mine[0].account_ids,
-            vec!["host".to_owned(), "sam".to_owned()]
-        );
+        assert_eq!(mine[0].account_ids, vec!["sam".to_owned()]);
 
         // The host caller never sees a member's provider.
         let host = routes_for_model(&store, "gpt-5.4", "default", &catalog);
         assert_eq!(host.len(), 1);
-        assert_eq!(host[0].account_ids, vec!["host".to_owned()]);
+        assert_eq!(
+            host[0].account_ids,
+            vec!["host".to_owned(), "sam".to_owned(), "peer".to_owned()]
+        );
+    }
+
+    #[test]
+    fn member_never_reaches_the_ownerless_pool_or_sees_it_in_account_scope() {
+        fn scoped_account(id: &str, owner: Option<&str>, shared: bool) -> Account {
+            Account {
+                id: id.to_owned(),
+                owner_id: owner.map(str::to_owned),
+                shared_pool: shared.then_some(true),
+                provider: Some("openai".to_owned()),
+                enabled: true,
+                access_token: format!("tok-{id}"),
+                ..Default::default()
+            }
+        }
+        let mut store = StoreFile::default();
+        store.accounts = vec![
+            scoped_account("operator", None, false),
+            scoped_account("shared", None, true),
+            scoped_account("marine", Some("usr_marine"), false),
+            scoped_account("peer", Some("usr_peer"), false),
+        ];
+        // The member reaches only their own account and the explicitly shared
+        // one; the ownerless operator pool and the peer stay unreachable.
+        let scope = callable_account_scope(&store, Some("usr_marine"));
+        assert_eq!(scope, vec!["shared".to_owned(), "marine".to_owned()]);
+        // An operator caller keeps the whole pool.
+        let operator = callable_account_scope(&store, None);
+        assert_eq!(
+            operator,
+            vec![
+                "operator".to_owned(),
+                "shared".to_owned(),
+                "marine".to_owned(),
+                "peer".to_owned()
+            ]
+        );
+
+        // A host alias resolves the pool for the operator, but only the
+        // member-reachable accounts for that member.
+        store.model_aliases.push(ModelAlias {
+            id: "sol".to_owned(),
+            enabled: true,
+            rules: vec![RoutingRule {
+                id: "primary".to_owned(),
+                candidates: vec![RoutingCandidate {
+                    model: "gpt-6.2-sol".to_owned(),
+                    provider: Some("openai".to_owned()),
+                    account_ids: vec!["operator".to_owned()],
+                }],
+            }],
+            ..Default::default()
+        });
+        let operator_routes = routes_for_model(&store, "sol", "default", &[]);
+        assert_eq!(operator_routes.len(), 1);
+        assert_eq!(operator_routes[0].account_ids, vec!["operator".to_owned()]);
+        // The host alias routes through the ownerless pool only, so a member
+        // resolves no route through it.
+        let member_routes = routes_for_model_as(&store, "sol", "default", &[], Some("usr_marine"));
+        assert!(member_routes.is_empty());
+
+        // Account selection applies the caller scope as a second guard.
+        let route = RouteCandidate {
+            requested_model: "gpt-6.2-sol".to_owned(),
+            model: "gpt-6.2-sol".to_owned(),
+            provider: Some("openai".to_owned()),
+            account_ids: Vec::new(),
+        };
+        let blocked = HashMap::new();
+        let selected = HashMap::new();
+        let member_pool = select_accounts(
+            &store.accounts,
+            &route,
+            &blocked,
+            &selected,
+            Some("usr_marine"),
+        );
+        let ids = member_pool.iter().map(|account| account.id.as_str()).collect::<Vec<_>>();
+        assert_eq!(ids, vec!["marine", "shared"]);
+        let operator_pool =
+            select_accounts(&store.accounts, &route, &blocked, &selected, None);
+        assert!(operator_pool.iter().any(|account| account.id == "operator"));
+    }
+
+    #[test]
+    fn member_api_key_is_restricted_to_its_own_accounts() {
+        let mut store = StoreFile::default();
+        store.users = vec![json!({"id": "usr_marine", "status": "active"})];
+        store.accounts = vec![
+            account("operator"),
+            account("marine-account"),
+        ];
+        store.accounts[1].owner_id = Some("usr_marine".to_owned());
+        store.proxy_api_keys = vec![StoredProxyApiKey {
+            id: "key-marine".to_owned(),
+            application: "Marine".to_owned(),
+            key: "marine-key".to_owned(),
+            created_at: None,
+            cloudflare_access: None,
+            owner_id: Some("usr_marine".to_owned()),
+            principal: None,
+        }];
+        let mut config = EdgeConfig::default();
+        config.admin_token = "admin-secret".to_owned();
+        let headers = HeaderMap::from_iter([(
+            HeaderName::from_static("authorization"),
+            HeaderValue::from_static("Bearer marine-key"),
+        )]);
+        let auth = authorize(&headers, "/v1/chat/completions", &store, &config).unwrap();
+        assert_eq!(auth.account_scope(), Some("usr_marine"));
+
+        // An ownerless dashboard key keeps the shared pool.
+        store.proxy_api_keys.push(StoredProxyApiKey {
+            id: "key-ops".to_owned(),
+            application: "ops".to_owned(),
+            key: "ops-key".to_owned(),
+            created_at: None,
+            cloudflare_access: None,
+            owner_id: None,
+            principal: None,
+        });
+        let ops_headers = HeaderMap::from_iter([(
+            HeaderName::from_static("authorization"),
+            HeaderValue::from_static("Bearer ops-key"),
+        )]);
+        let ops = authorize(&ops_headers, "/v1/chat/completions", &store, &config).unwrap();
+        assert_eq!(ops.account_scope(), None);
     }
 
     #[test]
@@ -24182,6 +24481,7 @@ mod tests {
             &route,
             &HashMap::new(),
             &HashMap::from([("openai".to_owned(), "high".to_owned())]),
+            None,
         );
         assert_eq!(ordered.first().map(|value| value.id.as_str()), Some("high"));
         assert_eq!(ordered.len(), 2);
@@ -24214,11 +24514,11 @@ mod tests {
         let accounts = vec![first, second];
         let empty = HashMap::new();
         let selected = HashMap::new();
-        let ordered = select_accounts(&accounts, &route, &empty, &selected);
+        let ordered = select_accounts(&accounts, &route, &empty, &selected, None);
         assert_eq!(ordered.first().map(|value| value.id.as_str()), Some("b"));
 
         let selected = HashMap::from([(String::from("openai"), String::from("b"))]);
-        let rotated = select_accounts(&accounts, &route, &empty, &selected);
+        let rotated = select_accounts(&accounts, &route, &empty, &selected, None);
         assert_eq!(rotated.first().map(|value| value.id.as_str()), Some("a"));
 
         let mut blocked = account("blocked");
@@ -24227,7 +24527,7 @@ mod tests {
             ..Default::default()
         });
         let accounts = vec![blocked];
-        assert!(select_accounts(&accounts, &route, &empty, &HashMap::new()).is_empty());
+        assert!(select_accounts(&accounts, &route, &empty, &HashMap::new(), None).is_empty());
     }
 
     #[test]
@@ -25095,7 +25395,7 @@ mod tests {
                 &json!({"model": "gpt-job", "input": "hello"}),
                 3,
                 None,
-            None,
+            None, true,
             )
             .await
             .unwrap()
@@ -25162,7 +25462,7 @@ mod tests {
                 &json!({"model": "gpt-job", "input": "hello"}),
                 3,
                 None,
-            None,
+            None, true,
             )
             .await
             .unwrap()
@@ -25818,6 +26118,9 @@ mod tests {
         let mut store = StoreFile::default();
         store.accounts = vec![Account {
             id: "shared".to_owned(),
+            // The member reaches this account because it is shared, not because
+            // it is ownerless: an ownerless account is the operator's pool.
+            shared_pool: Some(true),
             provider: Some("openai-compatible".to_owned()),
             access_token: "upstream-token".to_owned(),
             enabled: true,
@@ -28894,7 +29197,7 @@ data: {"object":"chat.completion.chunk","choices":[],"usage":{"prompt_tokens":12
                 &json!({"model": "gpt-5.3-codex", "input": "hello"}),
                 3,
                 None,
-            None,
+            None, true,
             )
             .await
             .unwrap()
@@ -29001,7 +29304,7 @@ data: {"object":"chat.completion.chunk","choices":[],"usage":{"prompt_tokens":12
                 &json!({"model": "gpt-job", "input": "hello"}),
                 3,
                 None,
-            None,
+            None, true,
             )
             .await
             .unwrap()
@@ -29063,7 +29366,7 @@ data: {"object":"chat.completion.chunk","choices":[],"usage":{"prompt_tokens":12
                 &json!({"model": "gpt-job", "input": "hello"}),
                 3,
                 None,
-            None,
+            None, true,
             )
             .await
             .unwrap()
@@ -29119,7 +29422,7 @@ data: {"object":"chat.completion.chunk","choices":[],"usage":{"prompt_tokens":12
                 &json!({"model": "gpt-job", "input": "retry"}),
                 3,
                 None,
-            None,
+            None, true,
             )
             .await
             .unwrap()
@@ -29156,7 +29459,7 @@ data: {"object":"chat.completion.chunk","choices":[],"usage":{"prompt_tokens":12
                 &json!({"model": "gpt-job", "input": "recover"}),
                 3,
                 None,
-            None,
+            None, true,
             )
             .await
             .unwrap()
@@ -29200,7 +29503,7 @@ data: {"object":"chat.completion.chunk","choices":[],"usage":{"prompt_tokens":12
                     &json!({"model": "gpt-job", "input": "rejected"}),
                     3,
                     None,
-                None,
+                None, true,
                 )
                 .await,
             Err(JobCreateError::Persistence(_))
@@ -29226,7 +29529,7 @@ data: {"object":"chat.completion.chunk","choices":[],"usage":{"prompt_tokens":12
                 &json!({"model": "gpt-job", "input": "hello"}),
                 3,
                 None,
-            None,
+            None, true,
             )
             .await
             .unwrap()
@@ -29282,7 +29585,7 @@ data: {"object":"chat.completion.chunk","choices":[],"usage":{"prompt_tokens":12
         );
         let body = json!({"model": "gpt-job", "input": "hello"});
         let created = manager
-            .create("durable-app", "/v1/responses", &headers, &body, 3, None, None)
+            .create("durable-app", "/v1/responses", &headers, &body, 3, None, None, true)
             .await
             .unwrap();
 
@@ -29290,7 +29593,7 @@ data: {"object":"chat.completion.chunk","choices":[],"usage":{"prompt_tokens":12
         fs::create_dir(&path).await.unwrap();
 
         let replay = manager
-            .create("durable-app", "/v1/responses", &headers, &body, 3, None, None)
+            .create("durable-app", "/v1/responses", &headers, &body, 3, None, None, true)
             .await
             .unwrap();
         assert!(!replay.created);
@@ -29304,7 +29607,7 @@ data: {"object":"chat.completion.chunk","choices":[],"usage":{"prompt_tokens":12
                     &json!({"model": "gpt-job", "input": "different"}),
                     3,
                     None,
-                None,
+                None, true,
                 )
                 .await,
             Err(JobCreateError::IdempotencyConflict)
@@ -29350,7 +29653,7 @@ data: {"object":"chat.completion.chunk","choices":[],"usage":{"prompt_tokens":12
                 &json!({"model": "gpt-job", "input": "hello"}),
                 3,
                 None,
-            None,
+            None, true,
             )
             .await
             .unwrap()
@@ -29440,7 +29743,7 @@ data: {"object":"chat.completion.chunk","choices":[],"usage":{"prompt_tokens":12
                 &json!({"model": "gpt-job", "input": "hello"}),
                 3,
                 None,
-            None,
+            None, true,
             )
             .await
             .unwrap()
@@ -29578,7 +29881,7 @@ data: {"object":"chat.completion.chunk","choices":[],"usage":{"prompt_tokens":12
                 &json!({"model": "gpt-webhook", "input": "hello"}),
                 3,
                 None,
-            None,
+            None, true,
             )
             .await
             .unwrap()
@@ -29685,7 +29988,7 @@ data: {"object":"chat.completion.chunk","choices":[],"usage":{"prompt_tokens":12
                 &json!({"model": "gpt-webhook", "input": "hello"}),
                 3,
                 None,
-            None,
+            None, true,
             )
             .await
             .unwrap()
@@ -29730,12 +30033,12 @@ data: {"object":"chat.completion.chunk","choices":[],"usage":{"prompt_tokens":12
         headers.insert("x-multivibe-priority", HeaderValue::from_static("critical"));
         let body = json!({"model": "gpt-job", "input": "same"});
         let created = manager
-            .create("app-a", "/v1/responses", &headers, &body, 3, None, None)
+            .create("app-a", "/v1/responses", &headers, &body, 3, None, None, true)
             .await
             .unwrap();
         assert!(created.created);
         let replay = manager
-            .create("app-a", "/v1/responses", &headers, &body, 3, None, None)
+            .create("app-a", "/v1/responses", &headers, &body, 3, None, None, true)
             .await
             .unwrap();
         assert!(!replay.created);
@@ -29749,7 +30052,7 @@ data: {"object":"chat.completion.chunk","choices":[],"usage":{"prompt_tokens":12
                     &json!({"model": "gpt-job", "input": "different"}),
                     3,
                     None,
-                None,
+                None, true,
                 )
                 .await,
             Err(JobCreateError::IdempotencyConflict)
@@ -29802,7 +30105,7 @@ data: {"object":"chat.completion.chunk","choices":[],"usage":{"prompt_tokens":12
             "failed"
         );
         let other_application = manager
-            .create("app-b", "/v1/responses", &headers, &body, 3, None, None)
+            .create("app-b", "/v1/responses", &headers, &body, 3, None, None, true)
             .await
             .unwrap();
         assert!(other_application.created);
@@ -29812,7 +30115,7 @@ data: {"object":"chat.completion.chunk","choices":[],"usage":{"prompt_tokens":12
         invalid_deadline.insert("x-multivibe-deadline", HeaderValue::from_static("tomorrow"));
         assert!(matches!(
             manager
-                .create("app-a", "/v1/responses", &invalid_deadline, &body, 3, None, None)
+                .create("app-a", "/v1/responses", &invalid_deadline, &body, 3, None, None, true)
                 .await,
             Err(JobCreateError::InvalidDeadline)
         ));
@@ -29823,7 +30126,7 @@ data: {"object":"chat.completion.chunk","choices":[],"usage":{"prompt_tokens":12
         );
         assert!(matches!(
             manager
-                .create("app-a", "/v1/responses", &invalid_deadline, &body, 3, None, None)
+                .create("app-a", "/v1/responses", &invalid_deadline, &body, 3, None, None, true)
                 .await,
             Err(JobCreateError::ExpiredDeadline)
         ));
@@ -29872,7 +30175,7 @@ data: {"object":"chat.completion.chunk","choices":[],"usage":{"prompt_tokens":12
                 &json!({"model": "gpt-job", "input": "hello"}),
                 1,
                 None,
-            None,
+            None, true,
             )
             .await
             .unwrap()
@@ -30040,7 +30343,7 @@ data: {"object":"chat.completion.chunk","choices":[],"usage":{"prompt_tokens":12
                     &json!({"model": "gpt-job", "input": format!("job-{index}")}),
                     3,
                     None,
-                None,
+                None, true,
                 )
                 .await
                 .unwrap();

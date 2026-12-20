@@ -191,6 +191,7 @@ struct EphemeralSecret {
     application: String,
     api_key: Option<ApiKeyIdentity>,
     user_id: Option<String>,
+    shared_pool: bool,
     model: String,
     session: Value,
     expires_at_ms: u64,
@@ -212,6 +213,7 @@ impl SecretStore {
         application: String,
         api_key: Option<ApiKeyIdentity>,
         user_id: Option<String>,
+        shared_pool: bool,
         model: String,
         session: Value,
         ttl: Duration,
@@ -237,6 +239,7 @@ impl SecretStore {
                 application,
                 api_key,
                 user_id,
+                shared_pool,
                 model,
                 session,
                 expires_at_ms,
@@ -259,6 +262,7 @@ impl SecretStore {
                 // Ephemeral realtime secrets inherit the key that minted them.
                 api_key: entry.api_key,
                 user_id: entry.user_id,
+                shared_pool: entry.shared_pool,
             },
             session: entry.session,
         })
@@ -396,7 +400,7 @@ pub async fn client_secret_handler(
     }
     let (value, expires_at_ms) = state
         .realtime_secrets
-        .issue(auth.application, auth.api_key, auth.user_id, model.clone(), session, ttl)
+        .issue(auth.application, auth.api_key, auth.user_id, auth.shared_pool, model.clone(), session, ttl)
         .await;
     super::json_response(
         StatusCode::OK,
@@ -485,6 +489,7 @@ pub async fn websocket_handler(
             grant.auth.application,
             grant.auth.api_key,
             grant.auth.user_id,
+            grant.auth.shared_pool,
             requested_model,
             preset,
         )
@@ -814,6 +819,7 @@ async fn run_session(
     application: String,
     api_key: Option<ApiKeyIdentity>,
     user_id: Option<String>,
+    shared_pool: bool,
     requested_model: String,
     preset: Option<Value>,
 ) {
@@ -1078,6 +1084,7 @@ async fn run_session(
                                             &application,
                                             api_key.as_ref(),
                                             user_id.clone(),
+                                            shared_pool,
                                             &options,
                                             &conversation,
                                             &sender,
@@ -1136,6 +1143,7 @@ async fn run_session(
                                     &application,
                                     api_key.as_ref(),
                                     user_id.clone(),
+                                    shared_pool,
                                     &options,
                                     &conversation,
                                     &sender,
@@ -1645,6 +1653,7 @@ async fn start_response(
     application: &str,
     api_key: Option<&ApiKeyIdentity>,
     user_id: Option<String>,
+    shared_pool: bool,
     options: &SessionOptions,
     conversation: &Conversation,
     sender: &EventSender,
@@ -1677,6 +1686,7 @@ async fn start_response(
         application.to_owned(),
         api_key.cloned(),
         user_id.clone(),
+        shared_pool,
         options.clone(),
         conversation.clone(),
         sender.for_generation(generation),
@@ -1778,6 +1788,7 @@ async fn run_response(
     application: String,
     api_key: Option<ApiKeyIdentity>,
     user_id: Option<String>,
+    shared_pool: bool,
     options: SessionOptions,
     conversation: Conversation,
     sender: EventSender,
@@ -1794,6 +1805,7 @@ async fn run_response(
         &application,
         api_key.as_ref(),
         user_id.as_deref(),
+        shared_pool,
         &options,
         &conversation,
         &sender,
@@ -1845,6 +1857,7 @@ async fn run_response_inner(
     application: &str,
     api_key: Option<&ApiKeyIdentity>,
     user_id: Option<&str>,
+    shared_pool: bool,
     options: &SessionOptions,
     conversation: &Conversation,
     sender: &EventSender,
@@ -2017,6 +2030,7 @@ async fn run_response_inner(
         application,
         api_key,
         user_id,
+        shared_pool,
         Some(ActivityKind::WebsocketTurn),
         None,
     )
@@ -2775,6 +2789,7 @@ mod tests {
                 "app-a".to_owned(),
                 None,
                 None,
+                true,
                 "multivibe/voice".to_owned(),
                 session.clone(),
                 Duration::from_secs(60),
