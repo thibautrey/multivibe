@@ -250,7 +250,7 @@ export function parseRoutingHeaders(
 }
 
 const ALIAS_MODALITIES = ["text", "image", "audio", "video"];
-const ALIAS_REASONING_LEVELS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+const ALIAS_REASONING_LEVELS = ["none", "lite", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
 // `auto` is a client-selectable alias for "let the configured classifier pick
 // one of the concrete levels advertised alongside it"; it is not a wire level
 // for a provider, so only reasoning_options values accept it.
