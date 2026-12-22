@@ -16,7 +16,9 @@ use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 pub const AUTO_LEVEL: &str = "auto";
-const STANDARD_LEVELS: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+const STANDARD_LEVELS: [&str; 9] = [
+    "none", "lite", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+];
 const MAX_PROMPT_CHARS: usize = 8_000;
 const DEFAULT_TIMEOUT_MS: u64 = 10_000;
 const MIN_TIMEOUT_MS: u64 = 500;
@@ -75,6 +77,22 @@ fn is_auto(value: Option<&Value>) -> bool {
         .is_some_and(|text| text.trim().eq_ignore_ascii_case(AUTO_LEVEL))
 }
 
+/// Concrete or `auto` effort carried by a Chat Completions, Responses or
+/// Anthropic request, independent of whether the client explicitly sent it.
+pub fn requested_effort(body: &Value) -> Option<String> {
+    [
+        body.get("reasoning_effort"),
+        body.pointer("/reasoning/effort"),
+        body.pointer("/output_config/effort"),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(Value::as_str)
+    .map(str::trim)
+    .filter(|value| !value.is_empty())
+    .map(str::to_ascii_lowercase)
+}
+
 /// Locate an `"auto"` effort request on Chat Completions, Responses or Anthropic.
 pub fn auto_effort_carrier(body: &Value) -> Option<EffortCarrier> {
     if is_auto(body.get("reasoning_effort")) {
@@ -87,6 +105,47 @@ pub fn auto_effort_carrier(body: &Value) -> Option<EffortCarrier> {
         return Some(EffortCarrier::AnthropicOutputEffort);
     }
     None
+}
+
+/// Put a resolved effort on a request that omitted the field entirely, using
+/// the carrier the upstream route understands. Existing carriers keep their
+/// shape; Responses requests get `reasoning.effort`, Chat requests get
+/// `reasoning_effort`.
+pub fn inject_effort(body: &mut Value, path: &str, level: &str) {
+    if let Some(carrier) = auto_effort_carrier(body) {
+        set_effort(body, carrier, level);
+        return;
+    }
+    if body.get("reasoning_effort").is_some() {
+        set_effort(body, EffortCarrier::TopLevelReasoningEffort, level);
+        return;
+    }
+    if body.pointer("/reasoning/effort").is_some() {
+        set_effort(body, EffortCarrier::ReasoningEffort, level);
+        return;
+    }
+    if body.pointer("/output_config/effort").is_some() {
+        set_effort(body, EffortCarrier::AnthropicOutputEffort, level);
+        return;
+    }
+    let Some(object) = body.as_object_mut() else {
+        return;
+    };
+    if path.contains("chat/completions") || path.ends_with("/messages") {
+        object.insert(
+            "reasoning_effort".to_owned(),
+            Value::String(level.to_owned()),
+        );
+        return;
+    }
+    if path.ends_with("/responses") || path.contains("/responses/") {
+        let reasoning = object
+            .entry("reasoning")
+            .or_insert_with(|| Value::Object(Map::new()));
+        if let Some(reasoning) = reasoning.as_object_mut() {
+            reasoning.insert("effort".to_owned(), Value::String(level.to_owned()));
+        }
+    }
 }
 
 /// Replace the vehicle that carried `"auto"` with the resolved concrete level.
@@ -122,6 +181,17 @@ pub struct AutoEffortOffer {
 
 /// Extract the `"auto"` offer from a model entry's metadata.
 pub fn auto_offer(metadata: &Value) -> Option<AutoEffortOffer> {
+    auto_offer_from_metadata(metadata, true)
+}
+
+/// An alias whose id names an automatic variant (`<name>-auto`) may omit the
+/// literal `auto` option while still advertising concrete reasoning tiers; the
+/// edge then chooses the tier itself on the first request of a session.
+pub fn implicit_auto_offer(metadata: &Value) -> Option<AutoEffortOffer> {
+    auto_offer_from_metadata(metadata, false)
+}
+
+fn auto_offer_from_metadata(metadata: &Value, require_auto: bool) -> Option<AutoEffortOffer> {
     let options = metadata.get("reasoning_options")?.as_array()?;
     let values = options
         .iter()
@@ -141,7 +211,7 @@ pub fn auto_offer(metadata: &Value) -> Option<AutoEffortOffer> {
             targets.push(level);
         }
     }
-    if !has_auto || targets.is_empty() {
+    if (require_auto && !has_auto) || targets.is_empty() {
         return None;
     }
     let declared_default = metadata
@@ -224,6 +294,7 @@ pub fn latest_user_prompt(body: &Value) -> Option<String> {
 
 fn level_description(level: &str) -> &'static str {
     match level {
+        "lite" => "Very light task where speed matters most.",
         "none" => {
             "No reasoning needed: greeting, acknowledgement, simple factual lookup, translation, formatting, or a trivial single-step answer."
         }
@@ -241,6 +312,7 @@ fn level_description(level: &str) -> &'static str {
             "Especially difficult or long-horizon work where extended reasoning is likely to improve correctness."
         }
         "max" => "Extremely difficult task where the maximum available reasoning is justified.",
+        "ultra" => "The most demanding task, where the highest reasoning tier is justified.",
         _ => "Reasoning effort level.",
     }
 }
@@ -305,6 +377,28 @@ fn digest(parts: &[&str]) -> String {
         part.hash(&mut hasher);
     }
     format!("{:016x}", hasher.finish())
+}
+
+/// Session-sticky cache key for an alias that chooses a tier once on the first
+/// request of a conversation. The prompt is intentionally absent, so later
+/// turns in the same session reuse the chosen variant instead of classifying
+/// each user message again.
+pub fn session_cache_key(
+    application: &str,
+    session: &str,
+    model: &str,
+    classifier_model: &str,
+    offer: &AutoEffortOffer,
+) -> String {
+    let targets = offer.targets.join(",");
+    digest(&[
+        "session-sticky",
+        application,
+        session,
+        model,
+        classifier_model,
+        &targets,
+    ])
 }
 
 /// Privacy-preserving cache key: only a digest of the prompt is retained.
@@ -507,6 +601,36 @@ mod tests {
         cache.insert(key.clone(), "low".to_owned(), 1_000);
         assert_eq!(cache.get(&key, 2_000).as_deref(), Some("low"));
         assert_eq!(cache.get(&key, 1_000 + CACHE_TTL_MS + 1), None);
+    }
+
+    #[test]
+    fn implicit_alias_offer_and_injected_effort_cover_missing_fields() {
+        let metadata = json!({
+            "reasoning_options": [{"type": "effort", "values": ["lite", "low", "high", "ultra"]}],
+        });
+        assert!(auto_offer(&metadata).is_none());
+        let offer = implicit_auto_offer(&metadata).unwrap();
+        assert_eq!(offer.targets, vec!["lite", "low", "high", "ultra"]);
+        assert_eq!(offer.fallback, "low");
+
+        let mut chat = json!({"model": "alias", "messages": []});
+        inject_effort(&mut chat, "/v1/chat/completions", "high");
+        assert_eq!(chat["reasoning_effort"], "high");
+
+        let mut responses = json!({"model": "alias", "input": "task"});
+        inject_effort(&mut responses, "/v1/responses", "ultra");
+        assert_eq!(responses["reasoning"]["effort"], "ultra");
+        assert_eq!(requested_effort(&responses).as_deref(), Some("ultra"));
+    }
+
+    #[test]
+    fn session_cache_key_omits_the_prompt_and_separates_sessions() {
+        let offer = offer();
+        let first = session_cache_key("app", "one", "alias", "classifier", &offer);
+        let second = session_cache_key("app", "two", "alias", "classifier", &offer);
+        assert_ne!(first, second);
+        let prompt_key = cache_key("app", "one", "alias", "hello", "classifier", &offer);
+        assert_ne!(first, prompt_key);
     }
 
     #[test]

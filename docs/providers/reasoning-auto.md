@@ -72,3 +72,55 @@ The edge advertises `auto` in `GET /v1/models` metadata, the native Codex model
 list's `supported_reasoning_levels`, and OpenCode's remote configuration
 (`capabilities.reasoning.effort`). Any client that builds its reasoning picker
 from those fields shows the level automatically.
+
+## Automatic alias without an effort field
+
+A client can also name a dedicated alias such as `example-model-auto` and omit
+the reasoning level entirely. An alias whose id ends in `-auto`, or any alias
+that advertises `auto`, is classified on the first request of a session. The
+edge asks the configured `classifierModel` for a concrete level, then applies
+that level to the request and uses it to pick the matching alias rule. The
+choice is cached per application, session and alias for the cache lifetime, so
+later user messages in the same session reuse the selected model variant
+without another classifier call. Requests without a session id keep the
+per-prompt cache behaviour instead.
+
+Alias rules with a `match.efforts` list route the chosen level to a variant
+model:
+
+```json
+{
+  "schemaVersion": 2,
+  "id": "example-model-auto",
+  "enabled": true,
+  "defaults": {
+    "capabilities": {
+      "reasoning_options": [
+        { "type": "effort", "values": ["auto", "none", "low", "medium", "high", "max"] }
+      ],
+      "default_reasoning_level": "medium"
+    }
+  },
+  "rules": [
+    {
+      "id": "lite",
+      "match": { "efforts": ["none", "low"] },
+      "candidates": [{ "model": "example-model-lite" }]
+    },
+    {
+      "id": "ultra",
+      "match": { "efforts": ["high", "max"] },
+      "candidates": [{ "model": "example-model-ultra" }]
+    },
+    {
+      "id": "fallback",
+      "candidates": [{ "model": "example-model" }]
+    }
+  ]
+}
+```
+
+A candidate may name another enabled alias (for example a separate weightless
+variant); the edge resolves that alias recursively while preserving the chosen
+effort for its rules. If the classifier is unavailable or answers a level that
+was not offered, the alias fallback applies as above.

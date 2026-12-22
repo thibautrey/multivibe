@@ -880,6 +880,13 @@ pub struct RoutingRule {
     pub id: String,
     #[serde(default)]
     pub candidates: Vec<RoutingCandidate>,
+    /// Opaque rule predicate (`match`) owned by the control plane. The edge
+    /// only interprets `match.efforts` so an alias can map reasoning tiers to
+    /// different upstream variants, and round-trips the rest unchanged.
+    #[serde(default, rename = "match", skip_serializing_if = "Option::is_none")]
+    pub r#match: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
@@ -3434,27 +3441,80 @@ fn routes_for_model_in_scope(
     viewer: Option<&str>,
     scope: Option<&str>,
 ) -> Vec<RouteCandidate> {
+    routes_for_model_in_scope_with_effort(store, model, default_model, catalog, viewer, scope, None)
+}
+
+/// Effort-aware variant used before route resolution once the edge has chosen
+/// or received a concrete reasoning tier. Aliases whose rules carry
+/// `match.efforts` route to the variant for that tier; rules without a match
+/// stay available as fallbacks.
+fn routes_for_model_in_scope_with_effort(
+    store: &StoreFile,
+    model: &str,
+    default_model: &str,
+    catalog: &[Value],
+    viewer: Option<&str>,
+    scope: Option<&str>,
+    effort: Option<&str>,
+) -> Vec<RouteCandidate> {
     let requested = if model.trim().is_empty() {
         default_model
     } else {
         model
     };
-    if is_cloud_model_selector(requested) || is_prepared_local_model(requested) {
+    let mut visited = Vec::new();
+    resolve_model_routes(
+        store,
+        requested,
+        requested,
+        default_model,
+        catalog,
+        viewer,
+        scope,
+        effort,
+        &mut visited,
+        0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_model_routes(
+    store: &StoreFile,
+    requested: &str,
+    model: &str,
+    default_model: &str,
+    catalog: &[Value],
+    viewer: Option<&str>,
+    scope: Option<&str>,
+    effort: Option<&str>,
+    visited: &mut Vec<String>,
+    depth: usize,
+) -> Vec<RouteCandidate> {
+    if is_cloud_model_selector(model) || is_prepared_local_model(model) {
         return vec![RouteCandidate {
             requested_model: requested.to_owned(),
-            model: requested.to_owned(),
+            model: model.to_owned(),
             provider: Some("openai-compatible".to_owned()),
             account_ids: vec![],
         }];
     }
-    if let Some(alias) = store.model_aliases.iter().find(|alias| {
-        alias.enabled
-            && alias.id.eq_ignore_ascii_case(requested)
-            && alias
-                .owner_id
-                .as_deref()
-                .map_or(true, |owner| viewer == Some(owner))
-    }) {
+    if depth < 8
+        && let Some(alias) = store.model_aliases.iter().find(|alias| {
+            alias.enabled
+                && alias.id.eq_ignore_ascii_case(model)
+                && alias
+                    .owner_id
+                    .as_deref()
+                    .map_or(true, |owner| viewer == Some(owner))
+        })
+    {
+        if visited
+            .iter()
+            .any(|seen| seen.eq_ignore_ascii_case(&alias.id))
+        {
+            return Vec::new();
+        }
+        visited.push(alias.id.clone());
         // A policy only routes to the connections its own owner configured, so
         // a shared policy can never spend a member's provider quota and a
         // member's policy can never borrow the host's or a peer's. When the
@@ -3464,7 +3524,7 @@ fn routes_for_model_in_scope(
         // accounts and is left intact (it may use the member's own connection
         // even where the member did not pin it).
         let policy_scope = policy_account_scope(store, alias.owner_id.as_deref());
-        let scope = match (scope, alias.owner_id.as_deref()) {
+        let alias_scope = match (scope, alias.owner_id.as_deref()) {
             (Some(member), None) => {
                 let caller_scope = callable_account_scope(store, Some(member));
                 policy_scope
@@ -3474,11 +3534,49 @@ fn routes_for_model_in_scope(
             }
             _ => policy_scope,
         };
-        let routes = alias
-            .rules
-            .iter()
-            .flat_map(|rule| rule.candidates.iter())
-            .filter_map(|candidate| {
+        let mut routes = Vec::new();
+        for rule in alias_rules_for_effort(alias, effort) {
+            for candidate in &rule.candidates {
+                let nested_alias = !candidate.model.eq_ignore_ascii_case(&alias.id)
+                    && store.model_aliases.iter().any(|nested| {
+                        nested.enabled
+                            && nested.id.eq_ignore_ascii_case(&candidate.model)
+                            && nested
+                                .owner_id
+                                .as_deref()
+                                .map_or(true, |owner| viewer == Some(owner))
+                    });
+                if nested_alias {
+                    let nested = resolve_model_routes(
+                        store,
+                        requested,
+                        &candidate.model,
+                        default_model,
+                        catalog,
+                        viewer,
+                        scope,
+                        effort,
+                        visited,
+                        depth + 1,
+                    );
+                    for mut route in nested {
+                        if let Some(provider) = candidate.provider.as_ref() {
+                            route.provider = Some(provider.clone());
+                        }
+                        if !candidate.account_ids.is_empty() {
+                            route.account_ids.retain(|id| {
+                                candidate.account_ids.iter().any(|allowed| allowed == id)
+                            });
+                        }
+                        route.requested_model = requested.to_owned();
+                        if !route.account_ids.is_empty()
+                            || candidate.account_ids.is_empty()
+                        {
+                            routes.push(route);
+                        }
+                    }
+                    continue;
+                }
                 let providers = candidate
                     .provider
                     .clone()
@@ -3489,31 +3587,33 @@ fn routes_for_model_in_scope(
                 } else {
                     candidate.account_ids.clone()
                 };
-                let account_ids = scoped_account_ids(account_ids, &scope);
+                let account_ids = scoped_account_ids(account_ids, &alias_scope);
                 if account_ids.is_empty() {
-                    return None;
+                    continue;
                 }
                 let routed_model = upstream_model_for(&candidate.model, catalog);
-                Some(providers.into_iter().map(move |provider| RouteCandidate {
-                    requested_model: requested.to_owned(),
-                    model: routed_model.clone(),
-                    provider: Some(provider),
-                    account_ids: account_ids.clone(),
-                }))
-            })
-            .flatten()
-            .collect::<Vec<_>>();
+                for provider in providers {
+                    routes.push(RouteCandidate {
+                        requested_model: requested.to_owned(),
+                        model: routed_model.clone(),
+                        provider: Some(provider),
+                        account_ids: account_ids.clone(),
+                    });
+                }
+            }
+        }
+        visited.pop();
         if !routes.is_empty() {
             return routes;
         }
     }
-    let routed_model = upstream_model_for(requested, catalog);
+    let routed_model = upstream_model_for(model, catalog);
     // A direct model call reaches only what the caller's routing scope allows:
     // the shared pool for operators, the caller's own (and explicitly shared)
     // connections for a member, never a peer's or an ownerless admin account.
     let scope = callable_account_scope(store, scope);
-    let account_ids = scoped_account_ids(account_ids_for_model(requested, catalog), &scope);
-    let mut routes = providers_for_model(requested, catalog)
+    let account_ids = scoped_account_ids(account_ids_for_model(model, catalog), &scope);
+    let mut routes = providers_for_model(model, catalog)
         .into_iter()
         .map(|provider| RouteCandidate {
             requested_model: requested.to_owned(),
@@ -3530,6 +3630,61 @@ fn routes_for_model_in_scope(
     // decides among the routes that do not belong to the caller.
     routes.sort_by_key(|route| !route_uses_caller_owned_account(store, route, viewer));
     routes
+}
+
+fn rule_efforts(rule: &RoutingRule) -> Vec<String> {
+    rule.r#match
+        .as_ref()
+        .and_then(|value| value.get("efforts"))
+        .and_then(Value::as_array)
+        .map(|values| {
+            values
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|value| value.trim().to_ascii_lowercase())
+                .filter(|value| !value.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn alias_rules_for_effort<'a>(
+    alias: &'a ModelAlias,
+    effort: Option<&str>,
+) -> Vec<&'a RoutingRule> {
+    let enabled: Vec<&RoutingRule> = alias
+        .rules
+        .iter()
+        .filter(|rule| rule.enabled != Some(false))
+        .collect();
+    let effort = effort.map(str::to_ascii_lowercase);
+    let specific: Vec<&RoutingRule> = effort
+        .as_deref()
+        .map(|effort| {
+            enabled
+                .iter()
+                .copied()
+                .filter(|rule| {
+                    let efforts = rule_efforts(rule);
+                    !efforts.is_empty() && efforts.iter().any(|value| value == effort)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let generic: Vec<&RoutingRule> = enabled
+        .iter()
+        .copied()
+        .filter(|rule| rule_efforts(rule).is_empty())
+        .collect();
+    if !specific.is_empty() {
+        let mut selected = specific;
+        selected.extend(generic);
+        return selected;
+    }
+    if !generic.is_empty() {
+        return generic;
+    }
+    enabled
 }
 
 fn payload_has_image(body: &Value) -> bool {
@@ -10793,30 +10948,49 @@ async fn resolve_auto_reasoning(
     body: &Value,
     application: &str,
     offer: &reasoning_auto::AutoEffortOffer,
+    session_sticky: bool,
 ) -> String {
     let fallback = offer.fallback.clone();
     let Some(config) = reasoning_auto::config_from_value(store.settings.auto_reasoning.as_ref())
     else {
         return fallback;
     };
-    let Some(prompt) = reasoning_auto::latest_user_prompt(body) else {
-        return fallback;
-    };
     // The decision depends only on the classifier, model vocabulary and latest
     // user message, so a missing session header still shares a cache entry
-    // across tool-loop continuations carrying the same user text.
+    // across tool-loop continuations carrying the same user text. An implicit
+    // auto alias chooses its variant once per session and reuses it for every
+    // later request, so no classifier call is repeated for new user messages.
     let session = request_session_id(headers)
         .or_else(|| request_codex_session_id(headers))
         .unwrap_or_default();
-    let key = reasoning_auto::cache_key(
-        application,
-        &session,
-        model,
-        &prompt,
-        &config.classifier_model,
-        offer,
-    );
     let now = now_ms();
+    let sticky_key = (session_sticky && !session.is_empty()).then(|| {
+        reasoning_auto::session_cache_key(
+            application,
+            &session,
+            model,
+            &config.classifier_model,
+            offer,
+        )
+    });
+    if let Some(key) = sticky_key.as_deref()
+        && let Some(level) = state.auto_reasoning_cache.lock().await.get(key, now)
+    {
+        return level;
+    }
+    let Some(prompt) = reasoning_auto::latest_user_prompt(body) else {
+        return fallback;
+    };
+    let key = sticky_key.unwrap_or_else(|| {
+        reasoning_auto::cache_key(
+            application,
+            &session,
+            model,
+            &prompt,
+            &config.classifier_model,
+            offer,
+        )
+    });
     if let Some(level) = state.auto_reasoning_cache.lock().await.get(&key, now) {
         return level;
     }
@@ -10962,16 +11136,131 @@ async fn proxy_inference(
             return Err(model_not_allowed_denied(path));
         }
     }
+    // Models and aliases that advertise `auto` delegate the concrete tier to
+    // the configured classifier before the upstream payload and routes are
+    // built. An explicit `auto` effort is resolved per user message; an alias
+    // used with no reasoning level picks its tier once on the first request of
+    // a session and sticks to it for every later request.
+    let model_key = if routing_model.trim().is_empty() {
+        default_model
+    } else {
+        routing_model.as_str()
+    };
+    let client_effort = reasoning_auto::requested_effort(body)
+        .filter(|effort| !effort.eq_ignore_ascii_case("default"));
+    let explicit_auto = client_effort.as_deref() == Some(reasoning_auto::AUTO_LEVEL);
+    let alias_auto = !explicit_auto
+        && client_effort.is_none()
+        && store.model_aliases.iter().any(|alias| {
+            alias.enabled
+                && alias.id.eq_ignore_ascii_case(model_key)
+                && alias
+                    .owner_id
+                    .as_deref()
+                    .map_or(true, |owner| user_id == Some(owner))
+        });
+    let mut resolved_effort = client_effort
+        .as_deref()
+        .filter(|effort| !effort.eq_ignore_ascii_case(reasoning_auto::AUTO_LEVEL))
+        .map(str::to_owned);
+    let mut auto_request_body: Option<Value> = None;
+    let alias_definition = store.model_aliases.iter().find(|alias| {
+        alias.enabled
+            && alias.id.eq_ignore_ascii_case(model_key)
+            && alias
+                .owner_id
+                .as_deref()
+                .map_or(true, |owner| user_id == Some(owner))
+    });
+    let alias_defaults_metadata = alias_definition
+        .and_then(|alias| alias.defaults.as_ref())
+        .and_then(|defaults| defaults.get("capabilities"));
+    let target_alias_metadata = alias_definition.and_then(|alias| {
+        alias.rules.iter().flat_map(|rule| rule.candidates.iter()).find_map(|candidate| {
+            store
+                .model_aliases
+                .iter()
+                .find(|nested| {
+                    nested.enabled && nested.id.eq_ignore_ascii_case(&candidate.model)
+                })
+                .and_then(|nested| nested.defaults.as_ref())
+                .and_then(|defaults| defaults.get("capabilities"))
+                .or_else(|| {
+                    catalog_model(catalog.as_slice(), &candidate.model)
+                        .and_then(|entry| entry.get("metadata"))
+                })
+        })
+    });
+    let auto_named = model_key.trim().to_ascii_lowercase().ends_with("-auto");
+    let auto_offer = if explicit_auto || alias_auto {
+        let entry_metadata = catalog_model(catalog.as_slice(), model_key)
+            .and_then(|entry| entry.get("metadata"));
+        [entry_metadata, alias_defaults_metadata, target_alias_metadata]
+            .into_iter()
+            .flatten()
+            .find_map(|metadata| {
+                reasoning_auto::auto_offer(metadata).or_else(|| {
+                    alias_auto
+                        .then(|| reasoning_auto::implicit_auto_offer(metadata))
+                        .flatten()
+                })
+            })
+            .or_else(|| {
+                (alias_auto && auto_named)
+                    .then_some(catalog_model(catalog.as_slice(), model_key))
+                    .flatten()
+                    .and_then(|entry| entry.get("metadata"))
+                    .and_then(reasoning_auto::implicit_auto_offer)
+            })
+    } else {
+        None
+    };
+    if !decisions_route
+        && !systemone_route
+        && !embeddings_route
+        && !image_route
+        && !routing_model.eq_ignore_ascii_case(VOICE_MODEL)
+        && !path.ends_with("/messages")
+        && !path.ends_with("/responses/compact")
+        && (explicit_auto || alias_auto)
+        && let Some(offer) = auto_offer
+    {
+        let level = if require_confidential {
+            offer.fallback.clone()
+        } else {
+            resolve_auto_reasoning(
+                state,
+                &store,
+                headers,
+                model_key,
+                body,
+                application,
+                &offer,
+                alias_auto || auto_named,
+            )
+            .await
+        };
+        let mut patched = body.clone();
+        if let Some(carrier) = reasoning_auto::auto_effort_carrier(&patched) {
+            reasoning_auto::set_effort(&mut patched, carrier, &level);
+        } else {
+            reasoning_auto::inject_effort(&mut patched, path, &level);
+        }
+        resolved_effort = Some(level);
+        auto_request_body = Some(patched);
+    }
+    let body: &Value = auto_request_body.as_ref().unwrap_or(body);
     let mut routes = if routing_model.eq_ignore_ascii_case(VOICE_MODEL) {
         match voice_route_model(&store, body, catalog.as_slice(), &routing_model) {
             Some(chosen) => {
-                let mut routes = routes_for_model_in_scope(
+                let mut routes = routes_for_model_in_scope_with_effort(
                     &store,
                     &chosen,
                     default_model,
                     catalog.as_slice(),
                     user_id,
                     account_scope,
+                    resolved_effort.as_deref(),
                 );
                 for route in routes.iter_mut() {
                     route.requested_model = routing_model.clone();
@@ -10987,13 +11276,14 @@ async fn proxy_inference(
             }
         }
     } else {
-        routes_for_model_in_scope(
+        routes_for_model_in_scope_with_effort(
             &store,
             &routing_model,
             default_model,
             catalog.as_slice(),
             user_id,
             account_scope,
+            resolved_effort.as_deref(),
         )
     };
     // Embedding failover must preserve the indexed vector space.
@@ -11001,49 +11291,6 @@ async fn proxy_inference(
         let model = first.model.clone();
         routes.retain(|route| route.model == model);
     }
-    // Models that advertise the `auto` effort choice delegate the concrete tier
-    // to the configured classifier before the upstream payload is built. The
-    // classifier runs through the same edge pipeline, bounded by its own
-    // timeout, and any failure leaves the declared default effort in place.
-    let mut auto_request_body: Option<Value> = None;
-    if !decisions_route
-        && !systemone_route
-        && !embeddings_route
-        && !image_route
-        && !routing_model.eq_ignore_ascii_case(VOICE_MODEL)
-        && !path.ends_with("/messages")
-        && !path.ends_with("/responses/compact")
-        && let Some(carrier) = reasoning_auto::auto_effort_carrier(body)
-    {
-        let model_key = if routing_model.trim().is_empty() {
-            default_model
-        } else {
-            routing_model.as_str()
-        };
-        if let Some(offer) = catalog_model(catalog.as_slice(), model_key)
-            .and_then(|entry| entry.get("metadata"))
-            .and_then(reasoning_auto::auto_offer)
-        {
-            let level = if require_confidential {
-                offer.fallback.clone()
-            } else {
-                resolve_auto_reasoning(
-                    state,
-                    &store,
-                    headers,
-                    model_key,
-                    body,
-                    application,
-                    &offer,
-                )
-                .await
-            };
-            let mut patched = body.clone();
-            reasoning_auto::set_effort(&mut patched, carrier, &level);
-            auto_request_body = Some(patched);
-        }
-    }
-    let body: &Value = auto_request_body.as_ref().unwrap_or(body);
     // Optional per-member concurrency cap. The surplus waits in a FIFO queue
     // instead of failing, so a member running several clients at once is slower
     // for a moment rather than erroring. No cap and no dynamic share means no
@@ -22455,6 +22702,7 @@ mod tests {
                     provider: Some("systemone".to_owned()),
                     account_ids: vec!["native".to_owned()],
                 }],
+                ..Default::default()
             }],
             ..Default::default()
         }];
@@ -22877,7 +23125,8 @@ mod tests {
             id:"sky-image".to_owned(), enabled:true,
             rules:vec![RoutingRule {id:"default".to_owned(),candidates:vec![RoutingCandidate {
                 model:"openai/gpt-image-2".to_owned(),provider:Some("ai-sdk".to_owned()),account_ids:vec!["images".to_owned()],
-            }]}], ..Default::default()
+            }], ..Default::default()
+            }], ..Default::default()
         });
         let store_path = temporary_path("images-store"); let jobs_path = temporary_path("images-jobs");
         fs::write(&store_path, serde_json::to_vec(&store).unwrap()).await.unwrap();
@@ -23131,6 +23380,7 @@ mod tests {
                     model: target.to_owned(),
                     ..Default::default()
                 }],
+                ..Default::default()
             }],
             ..Default::default()
         }
@@ -23171,6 +23421,7 @@ mod tests {
                     provider: Some("openai".to_owned()),
                     ..Default::default()
                 }],
+                ..Default::default()
             }],
             ..Default::default()
         });
@@ -23218,6 +23469,7 @@ mod tests {
                     provider: Some("openai".to_owned()),
                     ..Default::default()
                 }],
+                ..Default::default()
             }],
             ..Default::default()
         });
@@ -23258,6 +23510,7 @@ mod tests {
                     provider: Some("openai".to_owned()),
                     account_ids: vec!["host".to_owned(), "sam".to_owned(), "peer".to_owned()],
                 }],
+                ..Default::default()
             }],
             ..Default::default()
         });
@@ -23289,6 +23542,7 @@ mod tests {
                     provider: Some("openai".to_owned()),
                     account_ids: vec!["host".to_owned()],
                 }],
+                ..Default::default()
             }],
             ..Default::default()
         });
@@ -23385,6 +23639,7 @@ mod tests {
                     provider: Some("openai".to_owned()),
                     account_ids: vec!["operator".to_owned()],
                 }],
+                ..Default::default()
             }],
             ..Default::default()
         });
@@ -24019,7 +24274,8 @@ mod tests {
             id: "qwen3-embedding-8b".to_owned(), enabled: true,
             rules: vec![RoutingRule { id:"default".to_owned(), candidates:vec![RoutingCandidate {
                 model:"qwen3-embedding-8b".to_owned(), provider:Some("openai-compatible".to_owned()), account_ids:vec!["qwen".to_owned()],
-            }] }], ..Default::default()
+            }], ..Default::default()
+            }], ..Default::default()
         });
         let store_path = temporary_path("embeddings-store");
         let jobs_path = temporary_path("embeddings-jobs");
@@ -35100,6 +35356,168 @@ mod voice_router_tests {
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(classifier_requests.lock().await.len(), 4);
         assert_eq!(main_requests.lock().await[4]["reasoning_effort"], "high");
+
+        runtime_task.abort();
+        edge_task.abort();
+        let _ = fs::remove_file(store_path).await;
+        let _ = fs::remove_file(jobs_path).await;
+    }
+
+    #[tokio::test]
+    async fn auto_alias_picks_effort_variant_once_per_session_and_routes_to_aliases() {
+        use crate::tests::{account, alias, start_server, store_with_accounts, temporary_path};
+        let main_requests: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let classifier_requests: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let classifier_answer: Arc<Mutex<String>> = Arc::new(Mutex::new("high".to_owned()));
+        let main_store = main_requests.clone();
+        let classifier_store = classifier_requests.clone();
+        let answer_state = classifier_answer.clone();
+        let runtime = Router::new()
+            .route(
+                "/v1/models",
+                get(|| async {
+                    Json(json!({"data": [
+                        {"id": "deepseek-lite"},
+                        {"id": "deepseek-v4.1-flash"},
+                        {"id": "deepseek-v4.1-flash-weightless"},
+                        {"id": "deepseek-v4.1-flash-decision"}
+                    ]}))
+                }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(move |Json(body): Json<Value>| {
+                    let main_store = main_store.clone();
+                    async move {
+                        main_store.lock().await.push(body);
+                        Json(json!({
+                            "id": "chatcmpl-auto-alias",
+                            "object": "chat.completion",
+                            "created": 0,
+                            "model": "deepseek-v4.1-flash",
+                            "choices": [{
+                                "index": 0,
+                                "message": {"role": "assistant", "content": "ok"},
+                                "finish_reason": "stop"
+                            }],
+                            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/v1/decisions",
+                post(move |Json(body): Json<Value>| {
+                    let classifier_store = classifier_store.clone();
+                    let answer_state = answer_state.clone();
+                    async move {
+                        classifier_store.lock().await.push(body);
+                        let choice = answer_state.lock().await.clone();
+                        Json(json!({
+                            "id": "dec_auto_alias",
+                            "object": "decision",
+                            "model": "deepseek-v4.1-flash-decision",
+                            "answers": [{
+                                "type": "choice",
+                                "name": "effort",
+                                "choice": choice,
+                                "confidence": 0.9,
+                                "probabilities": [{"value": choice, "probability": 1.0}]
+                            }],
+                            "usage": {"input_tokens": 10, "output_tokens": 0}
+                        }))
+                    }
+                }),
+            );
+        let (runtime_url, runtime_task) = start_server(runtime).await;
+
+        let mut api = account("main");
+        api.provider = Some("openai-compatible".to_owned());
+        api.base_url = Some(format!("{runtime_url}/v1"));
+        let mut store = store_with_accounts(vec![api]);
+        let mut auto_alias = alias("bigmama-auto", "deepseek-lite");
+        auto_alias.rules = vec![
+            RoutingRule {
+                id: "low".to_owned(),
+                r#match: Some(json!({"efforts": ["none", "low"]})),
+                candidates: vec![RoutingCandidate {
+                    model: "deepseek-lite".to_owned(),
+                    provider: Some("openai-compatible".to_owned()),
+                    account_ids: vec!["main".to_owned()],
+                }],
+                ..Default::default()
+            },
+            RoutingRule {
+                id: "high".to_owned(),
+                r#match: Some(json!({"efforts": ["medium", "high", "max"]})),
+                candidates: vec![RoutingCandidate {
+                    model: "bigmama-cyber".to_owned(),
+                    provider: Some("openai-compatible".to_owned()),
+                    account_ids: vec!["main".to_owned()],
+                }],
+                ..Default::default()
+            },
+        ];
+        auto_alias.defaults = Some(json!({
+            "capabilities": {
+                "reasoning_options": [{
+                    "type": "effort",
+                    "values": ["auto", "none", "low", "medium", "high", "max"]
+                }],
+                "default_reasoning_level": "medium"
+            }
+        }));
+        let mut decision_alias = alias("bigmama-decision", "deepseek-v4.1-flash-decision");
+        decision_alias.rules[0].candidates[0].provider = Some("openai-compatible".to_owned());
+        decision_alias.rules[0].candidates[0].account_ids = vec!["main".to_owned()];
+        let mut cyber_alias = alias("bigmama-cyber", "deepseek-v4.1-flash-weightless");
+        cyber_alias.rules[0].candidates[0].provider = Some("openai-compatible".to_owned());
+        cyber_alias.rules[0].candidates[0].account_ids = vec!["main".to_owned()];
+        store.model_aliases = vec![auto_alias, decision_alias, cyber_alias];
+        store.settings.auto_reasoning = Some(json!({
+            "classifierModel": "bigmama-decision",
+            "timeoutMs": 5000
+        }));
+        let store_path = temporary_path("auto-alias-store");
+        let jobs_path = temporary_path("auto-alias-jobs");
+        fs::write(&store_path, serde_json::to_vec(&store).unwrap()).await.unwrap();
+        let mut config = EdgeConfig::default();
+        config.store_path = store_path.clone();
+        config.jobs_path = jobs_path.clone();
+        config.configured_api_keys = vec![("test".to_owned(), "secret".to_owned())];
+        let (url, edge_task) = start_server(build_router(EdgeState::new(config).await.unwrap())).await;
+        let client = reqwest::Client::new();
+        let chat = |prompt: &'static str, session: &'static str| {
+            client
+                .post(format!("{url}/v1/chat/completions"))
+                .bearer_auth("secret")
+                .header("session_id", session)
+                .json(&json!({
+                    "model": "bigmama-auto",
+                    "messages": [{"role": "user", "content": prompt}],
+                    "stream": false
+                }))
+        };
+        // First request of the session classifies high and reaches the cyber alias target.
+        let response = chat("Diagnostique ce bug complexe", "auto-alias-session")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(classifier_requests.lock().await.len(), 1);
+        assert_eq!(classifier_requests.lock().await[0]["input"], "Diagnostique ce bug complexe");
+        assert_eq!(main_requests.lock().await[0]["model"], "deepseek-v4.1-flash-weightless");
+        // Later turns in the same session reuse the selected variant without classifying again.
+        *classifier_answer.lock().await = "low".to_owned();
+        let response = chat("Bonjour", "auto-alias-session").send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(classifier_requests.lock().await.len(), 1);
+        assert_eq!(main_requests.lock().await[1]["model"], "deepseek-v4.1-flash-weightless");
+        // A different session is classified on its own first request.
+        let response = chat("Explique ce petit sujet", "other-session").send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(classifier_requests.lock().await.len(), 2);
+        assert_eq!(main_requests.lock().await[2]["model"], "deepseek-lite");
 
         runtime_task.abort();
         edge_task.abort();
