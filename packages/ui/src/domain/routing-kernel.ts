@@ -250,11 +250,7 @@ export function parseRoutingHeaders(
 }
 
 const ALIAS_MODALITIES = ["text", "image", "audio", "video"];
-const ALIAS_REASONING_LEVELS = ["none", "lite", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
-// `auto` is a client-selectable alias for "let the configured classifier pick
-// one of the concrete levels advertised alongside it"; it is not a wire level
-// for a provider, so only reasoning_options values accept it.
-const ALIAS_EFFORT_VALUES = [...ALIAS_REASONING_LEVELS, "auto"];
+const ALIAS_REASONING_LEVELS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 /**
  * Validate operator-declared alias capabilities.
@@ -297,7 +293,7 @@ function validateAliasCapabilities(capabilities: unknown): string[] {
       errors.push("alias capability reasoning_options has an unsupported option");
     else if (options.some((entry) => {
       const option = entry as Record<string, unknown>;
-      return option.type === "effort" && (!Array.isArray(option.values) || !option.values.length || option.values.some((value) => typeof value !== "string" || !ALIAS_EFFORT_VALUES.includes(value)));
+      return option.type === "effort" && (!Array.isArray(option.values) || !option.values.length || option.values.some((value) => typeof value !== "string" || !ALIAS_REASONING_LEVELS.includes(value)));
     })) errors.push("alias capability reasoning_options has an unsupported effort");
   }
   if (record.default_reasoning_level !== undefined) {
