@@ -352,17 +352,6 @@ export type SystemOneSettings = {
 };
 
 /**
- * Classifier used when a client requests `reasoning_effort: "auto"` on a model
- * whose alias advertises the `auto` effort level. The classifier is called
- * through the normal Decisions/System One model pipeline and selects one of
- * the concrete levels advertised by that model.
- */
-export type AutoReasoningSettings = {
-  classifierModel?: string;
-  timeoutMs?: number;
-};
-
-/**
  * A reference profile used to answer "what would these same tokens have emitted
  * elsewhere": the grid the other provider runs on, and its energy per 1k tokens.
  */
@@ -403,8 +392,6 @@ export type StoreSettings = {
   modelBilling?: Record<string, ModelBillingRate>;
   /** System One profiles, read by the Rust edge. */
   systemOne?: SystemOneSettings;
-  /** Classifier settings for the `auto` reasoning effort, read by the Rust edge. */
-  autoReasoning?: AutoReasoningSettings;
   /** Reference profiles and per-model equivalents for the weekly recap. */
   carbonComparisons?: CarbonComparisonSettings;
   /** Administrator-defined subscription plans, offered as presets on members. */

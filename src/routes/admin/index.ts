@@ -2009,7 +2009,6 @@ export function createAdminRouter(options: AdminRoutesOptions) {
       communityBenchmarksSharingEnabled?: boolean;
       adminTokenLogin?: "auto" | "enabled" | "disabled";
       locale?: "en" | "fr";
-      autoReasoning?: StoreSettings["autoReasoning"];
     } = {};
 
     // Instance language: every account email is rendered in it, so one setting
@@ -2019,28 +2018,6 @@ export function createAdminRouter(options: AdminRoutesOptions) {
         return res.status(400).json({ error: "locale must be en or fr" });
       }
       patch.locale = body.locale;
-    }
-
-    if ("autoReasoning" in body) {
-      if (body.autoReasoning === null) {
-        patch.autoReasoning = undefined;
-      } else if (!body.autoReasoning || typeof body.autoReasoning !== "object" || Array.isArray(body.autoReasoning)) {
-        return res.status(400).json({ error: "autoReasoning must be an object or null" });
-      } else {
-        const raw = body.autoReasoning as Record<string, unknown>;
-        const classifierModel = typeof raw.classifierModel === "string" ? raw.classifierModel.trim() : "";
-        if (!classifierModel) {
-          return res.status(400).json({ error: "autoReasoning.classifierModel must be a non-empty string" });
-        }
-        const timeout = raw.timeoutMs === undefined ? undefined : Number(raw.timeoutMs);
-        if (timeout !== undefined && (!Number.isInteger(timeout) || timeout < 500 || timeout > 60_000)) {
-          return res.status(400).json({ error: "autoReasoning.timeoutMs must be an integer between 500 and 60000" });
-        }
-        patch.autoReasoning = {
-          classifierModel,
-          ...(timeout === undefined ? {} : { timeoutMs: timeout }),
-        };
-      }
     }
 
     if ("adminTokenLogin" in body) {
