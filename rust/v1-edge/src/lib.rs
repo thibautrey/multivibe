@@ -10359,6 +10359,9 @@ fn is_insufficient_quota_error(status: StatusCode, body: &str) -> bool {
         // provider instead of surfacing an exhausted account.
         || body.contains("credit_balance_exhausted")
         || body.contains("no credits remaining")
+        // Anthropic reports an empty API balance as HTTP 400
+        // invalid_request_error, so only the message identifies it.
+        || body.contains("credit balance is too low")
         || body.contains("insufficient balance")
         || body.contains("insufficient credit")
         || body.contains("insufficient fund")
@@ -10503,6 +10506,9 @@ fn is_quota_error(status: StatusCode, body: &str) -> bool {
         || body.to_ascii_lowercase().contains("quota")
         || body.to_ascii_lowercase().contains("rate limit")
         || body.to_ascii_lowercase().contains("usage limit")
+        || body
+            .to_ascii_lowercase()
+            .contains("credit balance is too low")
         || body.to_ascii_lowercase().contains("capacity")
         || body.contains("1304")
         || body.contains("1305")
@@ -23389,6 +23395,112 @@ mod tests {
             StatusCode::TOO_MANY_REQUESTS,
             body
         ));
+    }
+
+    const ANTHROPIC_LOW_BALANCE: &str = r#"{"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits."}}"#;
+
+    #[test]
+    fn a_low_anthropic_credit_balance_is_quota_not_a_bad_request() {
+        let status = StatusCode::BAD_REQUEST;
+        assert!(is_quota_error(status, ANTHROPIC_LOW_BALANCE));
+        assert!(should_retry_status(status, ANTHROPIC_LOW_BALANCE));
+        assert!(!should_retry_same_account(status, ANTHROPIC_LOW_BALANCE));
+        assert_eq!(
+            normalize_provider_error_body(status, ANTHROPIC_LOW_BALANCE)["error"]["code"],
+            "insufficient_quota"
+        );
+        // Ordinary validation errors must still reach the client unchanged.
+        for body in [
+            r#"{"type":"error","error":{"type":"invalid_request_error","message":"max_tokens: must be greater than 0"}}"#,
+            r#"{"error":{"type":"invalid_request_error","message":"Unknown field: credit_balance"}}"#,
+        ] {
+            assert!(!is_quota_error(status, body), "{body}");
+            assert!(!should_retry_status(status, body), "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_low_credit_balance_rotates_to_the_next_account() {
+        let empty_calls = Arc::new(AtomicUsize::new(0));
+        let funded_calls = Arc::new(AtomicUsize::new(0));
+        let (empty_counter, funded_counter) = (empty_calls.clone(), funded_calls.clone());
+        let empty = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let calls = empty_counter.clone();
+                async move {
+                    calls.fetch_add(1, AtomicOrdering::SeqCst);
+                    json_response(
+                        StatusCode::BAD_REQUEST,
+                        serde_json::from_str::<Value>(ANTHROPIC_LOW_BALANCE).unwrap(),
+                    )
+                }
+            }),
+        );
+        let funded = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let calls = funded_counter.clone();
+                async move {
+                    calls.fetch_add(1, AtomicOrdering::SeqCst);
+                    json_response(
+                        StatusCode::OK,
+                        json!({
+                            "id": "chatcmpl-funded",
+                            "object": "chat.completion",
+                            "model": "claude-test",
+                            "choices": [{"index": 0, "message": {"role": "assistant", "content": "from-funded"}, "finish_reason": "stop"}],
+                            "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12}
+                        }),
+                    )
+                }
+            }),
+        );
+        let (empty_url, empty_task) = start_server(empty).await;
+        let (funded_url, funded_task) = start_server(funded).await;
+        let store_path = temporary_path("low-balance-store");
+        let jobs_path = temporary_path("low-balance-jobs");
+        let store = json!({
+            "accounts": [
+                {"id": "a-empty", "provider": "openai-compatible", "baseUrl": empty_url, "accessToken": "k1", "enabled": true, "priority": 0},
+                {"id": "b-funded", "provider": "openai-compatible", "baseUrl": funded_url, "accessToken": "k2", "enabled": true, "priority": 1}
+            ],
+            "modelAliases": [{
+                "schemaVersion": 2, "id": "Rotating", "enabled": true,
+                "rules": [{"id": "r", "onNoCapacity": "reject", "candidates": [
+                    {"model": "claude-test", "quality": 100, "provider": "openai-compatible", "accountIds": ["a-empty", "b-funded"]}
+                ]}]
+            }],
+            "proxyApiKeys": [{"id": "k1", "application": "default", "key": "secret-key"}]
+        });
+        fs::write(&store_path, serde_json::to_vec(&store).unwrap()).await.unwrap();
+        let mut config = EdgeConfig::default();
+        config.store_path = store_path.clone();
+        config.jobs_path = jobs_path.clone();
+        config.upstream_retry_base_delay = Duration::from_millis(1);
+        let state = EdgeState::new(config).await.unwrap();
+        let (url, task) = start_server(build_router(state)).await;
+        let client = reqwest::Client::new();
+        for _ in 0..2 {
+            let response = client
+                .post(format!("{url}/v1/chat/completions"))
+                .bearer_auth("secret-key")
+                .json(&json!({"model": "Rotating", "messages": [{"role": "user", "content": "hi"}]}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body: Value = response.json().await.unwrap();
+            assert_eq!(body["choices"][0]["message"]["content"], "from-funded");
+        }
+        // The empty account is tried once, then stays benched for the next turn.
+        assert_eq!(empty_calls.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(funded_calls.load(AtomicOrdering::SeqCst), 2);
+        task.abort();
+        empty_task.abort();
+        funded_task.abort();
+        let _ = fs::remove_file(store_path).await;
+        let _ = fs::remove_file(jobs_path).await;
     }
 
     #[test]
