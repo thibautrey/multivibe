@@ -101,6 +101,7 @@ function isInsufficientQuotaError(status: number, message: string): boolean {
     text.includes("insufficient balance") ||
     text.includes("insufficient credit") ||
     text.includes("insufficient fund") ||
+    text.includes("credit balance is too low") ||
     text.includes("exceeded your current quota") ||
     (text.includes("quota") && /exceed|insufficient|reached|no available/.test(text))
   );
