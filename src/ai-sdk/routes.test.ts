@@ -126,6 +126,7 @@ test("SDK adapter labels every provider failure with a documented code", async (
     {name: "context overflow", status: 400, body: {error: {message: "This model's maximum context length is 1048576 tokens."}}, code: "context_length_exceeded", type: "invalid_request_error"},
     {name: "content filter", status: 400, body: {error: {message: "The response was filtered due to the prompt triggering the content management policy.", code: "content_filter"}}, code: "content_filter", type: "invalid_request_error"},
     {name: "quota", status: 429, body: {error: {message: "You exceeded your current quota, please check your plan and billing details.", code: "insufficient_quota"}}, code: "insufficient_quota", type: "rate_limit_error"},
+    {name: "low credit balance", status: 400, body: {error: {message: "Your credit balance is too low to access the Anthropic API."}}, code: "insufficient_quota", type: "rate_limit_error"},
     {name: "rate limit", status: 429, body: {error: {message: "Rate limit reached for requests per min."}}, code: "rate_limit_exceeded", type: "rate_limit_error"},
     {name: "model not found", status: 404, body: {error: {message: "The model `gpt-nope` does not exist"}}, code: "model_not_found", type: "invalid_request_error"},
     {name: "authentication", status: 401, body: {error: {message: "Incorrect API key provided"}}, code: "upstream_error", type: "authentication_error"},
