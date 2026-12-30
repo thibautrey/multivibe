@@ -109,6 +109,7 @@ const catalog: Record<string, string> = {
   "Infer from URL/provider": "Déduire de l'URL/du fournisseur",
   "Last attempt failed: {error}": "Dernière tentative échouée : {error}",
   "Last error": "Dernière erreur",
+  "Leave empty to keep the current key": "Laissez vide pour conserver la clé actuelle",
   Local: "Local",
   "MCP tools quota": "Quota des outils MCP",
   "Manage plan & add credits": "Gérer l'offre et ajouter des crédits",

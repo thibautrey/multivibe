@@ -101,6 +101,7 @@ function options(store: AdminRoutesOptions["store"]): AdminRoutesOptions {
 async function withServer(
   auth: { role: "admin" | "member"; userId?: string } | undefined,
   run: (baseUrl: string) => Promise<void>,
+  store = fakeStore(),
 ) {
   const app = express();
   app.use(express.json());
@@ -110,7 +111,7 @@ async function withServer(
       next();
     });
   }
-  app.use("/admin", createAdminRouter(options(fakeStore())));
+  app.use("/admin", createAdminRouter(options(store)));
   const server = app.listen(0, "127.0.0.1");
   await new Promise<void>((resolve, reject) => {
     server.once("listening", () => resolve());
@@ -177,6 +178,33 @@ test("an admin keeps full control of the instance pool", async () => {
     });
     assert.equal(patch.status, 200);
   });
+});
+
+test("saving an account with the masked credentials it was shown keeps the stored ones", async () => {
+  const store = fakeStore();
+  await store.patchAccount("host-account", { refreshToken: "host-refresh-token" });
+  const stored = async () => (await store.listAccounts()).find((account) => account.id === "host-account")!;
+  await withServer({ role: "admin" }, async (baseUrl) => {
+    const save = (body: Partial<Account>) => fetch(`${baseUrl}/admin/accounts/host-account`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const listing = await (await fetch(`${baseUrl}/admin/accounts`)).json() as { accounts: Account[] };
+    const { accessToken, refreshToken } = listing.accounts.find((account) => account.id === "host-account")!;
+    assert.notEqual(accessToken, "host-token", "the listing masks credentials");
+
+    assert.equal((await save({ accessToken, refreshToken, priority: 7 })).status, 200);
+    const edited = await stored();
+    assert.equal(edited.priority, 7);
+    assert.equal(edited.accessToken, "host-token");
+    assert.equal(edited.refreshToken, "host-refresh-token");
+
+    assert.equal((await save({ accessToken: "typed-token" })).status, 200);
+    const rekeyed = await stored();
+    assert.equal(rekeyed.accessToken, "typed-token", "a typed key still replaces the stored one");
+    assert.equal(rekeyed.refreshToken, "host-refresh-token");
+  }, store);
 });
 
 test("usage polling only refreshes and returns the caller's own connections", async () => {
