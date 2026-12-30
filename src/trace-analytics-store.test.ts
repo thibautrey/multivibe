@@ -9,6 +9,7 @@ import { aggregateSessionUsage, sessionTurnsFor } from "./session-usage.js";
 import { sessionKeyOf } from "./session-identity.js";
 import { aggregateProjectUsage } from "./project-usage.js";
 import { installModelsDevPricing } from "./model-pricing.js";
+import { drainUserUsage } from "./user-usage-accounting.js";
 
 const BASE = 1_790_000_000_000;
 function trace(id: string, at=BASE): TraceEntry {
@@ -337,6 +338,24 @@ test("user usage batches follow the revision cursor and skip anonymous traces", 
   assert.equal(f.store.query("user-usage-cursor", {}), rest.next, "the accounting cursor survives a restart");
   const none = f.store.query("user-usage", { after: rest.next, limit: 100 }) as { traces: TraceEntry[] };
   assert.deepEqual(none.traces, []);
+});
+
+test("user usage accounting reads an anonymous history only once", async t => {
+  const f = await fixture(t);
+  const billed: string[] = [];
+  const drain = () => drainUserUsage({
+    query: async (action, args) => f.store.query(action, args),
+    record: entry => { billed.push(entry.id); },
+    flush: async () => {},
+  });
+  f.store.append([trace("anonymous-one"), trace("anonymous-two")]);
+  assert.deepEqual(await drain(), { applied: 0, cursor: 2 }, "traces without a user still move the cursor");
+  assert.equal(f.store.query("user-usage-cursor", {}), 2, "the next pass starts behind them");
+
+  f.store.append([trace("anonymous-three"), { ...trace("member"), userId: "usr_a" }]);
+  await drain();
+  await drain();
+  assert.deepEqual(billed, ["member"], "a later member trace is counted exactly once");
 });
 
 const HOUR_MS = 3_600_000;

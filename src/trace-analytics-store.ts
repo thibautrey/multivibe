@@ -1791,6 +1791,13 @@ export class TraceAnalyticsStore {
     ).all(after, limit) as Array<{ payload: string; revision: number }>;
     const traces: TraceEntry[] = [];
     let next = after;
+    // A short batch has read the ledger to its end, so the cursor also moves past
+    // traces without a user. Otherwise a gateway without members rereads its whole
+    // history on every pass.
+    if (rows.length < limit) {
+      const ledger = this.db.prepare("SELECT max(revision) AS newest FROM entry_revisions").get() as { newest: number | null };
+      next = Math.max(next, ledger.newest ?? 0);
+    }
     for (const row of rows) {
       next = Math.max(next, Number(row.revision) || 0);
       let trace: TraceEntry;
