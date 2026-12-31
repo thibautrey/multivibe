@@ -35,8 +35,10 @@ deploy/bluegreen/deploy.sh origin/main  # fast-forward to that ref first
    loaded the account store and the edge is up before it gets a single request.
 4. Rewrites `active.conf`, `nginx -t`, `nginx -s reload`. New connections go to
    the new colour; connections already proxied stay on the old one and finish
-   normally. Idle client keepalives close after 5 s, so the switch is complete
-   in a few seconds without touching a live response.
+   normally. The proxy outlives Bun's five-minute idle pool and advertises a
+   350 s keep-alive lifetime (the old worker closes idle connections immediately
+   when it drains), so clients retire reused sockets before nginx closes them
+   and the switch is complete in a few seconds without touching a live response.
 5. Calls `POST /admin/drain` on the outgoing colour. The store flushes once and
    then stops writing `accounts.json`: the new colour is now the only writer.
 6. `docker stop` on the outgoing colour in the background. Its edge drains the
