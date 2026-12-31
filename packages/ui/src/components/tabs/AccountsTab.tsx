@@ -115,6 +115,8 @@ type EditAccountState = {
   email: string;
   accessToken: string;
   refreshToken: string;
+  hasAccessToken: boolean;
+  hasRefreshToken: boolean;
   chatgptAccountId: string;
   baseUrl: string;
   priority: string;
@@ -178,6 +180,11 @@ function isOAuthProvider(provider: AccountProvider) {
 
 function isManualTokenProvider(provider: AccountProvider) {
   return provider === "ai-sdk" || provider === "mistral" || provider === "openai-compatible" || provider === "opencode" || provider === "zai";
+}
+
+/** A stored key can stay as it is; only an account without one still needs it. */
+function missingAccessToken(account: EditAccountState) {
+  return !account.hasAccessToken && !account.accessToken.trim();
 }
 
 function oauthProviderLabel(provider: "openai" | "opencode" | "xai" | "github-copilot") {
@@ -1023,8 +1030,12 @@ export function AccountsTab(props: Props) {
       sdkModels: account.sdkModels?.join(", ") ?? "",
       upstreamMode: account.upstreamMode ?? "",
       email: account.email ?? "",
-      accessToken: account.accessToken ?? "",
-      refreshToken: account.refreshToken ?? "",
+      // The API masks stored credentials. Seeding the form with the mask would save
+      // it over the real key as soon as any other field changes.
+      accessToken: "",
+      refreshToken: "",
+      hasAccessToken: Boolean(account.accessToken),
+      hasRefreshToken: Boolean(account.refreshToken),
       chatgptAccountId: account.chatgptAccountId ?? "",
       baseUrl: account.baseUrl ?? "",
       priority: String(account.priority ?? 0),
@@ -1072,7 +1083,7 @@ export function AccountsTab(props: Props) {
       return;
     }
 
-    if (capabilities.providerCredentialEditing && !editingAccount.accessToken.trim()) return;
+    if (capabilities.providerCredentialEditing && missingAccessToken(editingAccount)) return;
     if (
       capabilities.providerUpstreamSettings && (editingAccount.provider === "openai-compatible" || editingAccount.provider === "ai-sdk" && editingSdkProvider?.endpointRequired) &&
       !editingAccount.baseUrl.trim()
@@ -1082,7 +1093,7 @@ export function AccountsTab(props: Props) {
     try {
       await patch(editingAccount.id, providerMutationFields({
         email: editingAccount.email.trim() || undefined,
-        accessToken: editingAccount.accessToken.trim(),
+        accessToken: editingAccount.accessToken.trim() || undefined,
         refreshToken: editingAccount.refreshToken.trim() || undefined,
         baseUrl:
           editingAccount.provider === "openai-compatible" || editingAccount.provider === "ai-sdk" && editingSdkProvider?.endpointPlaceholder
@@ -2287,7 +2298,7 @@ export function AccountsTab(props: Props) {
                             : current,
                         )
                       }
-                      placeholder={t("Required")}
+                      placeholder={editingAccount.hasAccessToken ? t("Leave empty to keep the current key") : t("Required")}
                     />
                   </label>
                   <label>
@@ -2302,7 +2313,7 @@ export function AccountsTab(props: Props) {
                             : current,
                         )
                       }
-                      placeholder={t("Optional")}
+                      placeholder={editingAccount.hasRefreshToken ? t("Leave empty to keep it") : t("Optional")}
                     />
                   </label>
                 </>
@@ -2352,7 +2363,7 @@ export function AccountsTab(props: Props) {
                   (capabilities.providerCredentialEditing && isOAuthProvider(editingAccount.provider)
                     ? editingAccount.provider === "openai" &&
                       !editingAccount.email.trim()
-                    : capabilities.providerCredentialEditing && !editingAccount.accessToken.trim() ||
+                    : capabilities.providerCredentialEditing && missingAccessToken(editingAccount) ||
                       (capabilities.providerUpstreamSettings && (editingAccount.provider === "openai-compatible" || editingAccount.provider === "ai-sdk" && editingSdkProvider?.endpointRequired) &&
                         !editingAccount.baseUrl.trim()) ||
                       (editingAccount.provider === "ai-sdk" && editingSdkProvider?.requiresModelSelection && !editingAccount.sdkModels.split(/[\n,]+/).some((id) => id.trim())))

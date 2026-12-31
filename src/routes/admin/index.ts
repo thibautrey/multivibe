@@ -2988,6 +2988,12 @@ export function createAdminRouter(options: AdminRoutesOptions) {
     if (!existing || !accountVisible(req, existing)) return res.status(404).json({ error: "not found" });
     if (existing.multivibeTeam?.readOnly) return res.status(409).json({ error: "Synchronized Team providers are read-only; duplicate the provider for local changes" });
     if (getAuth(req)?.role !== "admin") delete body.ownerId;
+    // The dashboard only ever receives masked credentials. A client that sends one
+    // back unchanged is keeping the stored secret, not replacing it.
+    const shown = redact(existing);
+    for (const field of ["accessToken", "refreshToken", "opencodeApiKey"] as const) {
+      if (body[field] === shown[field]) delete body[field];
+    }
     const next = { ...existing, ...body };
     if ("carbon" in body) {
       const carbon = parseCarbonSettings(body.carbon);
