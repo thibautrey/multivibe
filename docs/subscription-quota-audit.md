@@ -25,7 +25,7 @@ All supported probes preserve stale readings with an explicit error state, and r
 - Mistral Vibe public source inspected for quota surfaces: https://github.com/mistralai/mistral-vibe
 - Mistral browser credential requirements: https://github.com/steipete/CodexBar/blob/main/docs/mistral.md
 
-No authenticated customer quota response was obtained. OpenBao metadata searches did not locate matching Z.ai, Mistral, OpenCode, or Grok subscription credentials; API billing keys found under unrelated applications were not used. Parser/transport tests use synthetic fixtures based on the cited source contracts. Provider-specific plan availability still requires a live refresh in a connected account.
+No authenticated customer quota response was obtained. Local credential-store metadata searches did not locate matching Z.ai, Mistral, OpenCode, or Grok subscription credentials; API billing keys found under unrelated applications were not used. Parser/transport tests use synthetic fixtures based on the cited source contracts. Provider-specific plan availability still requires a live refresh in a connected account.
 
 This audit supersedes the implementation-gap sections of `zai-subscription-quota-assessment.md`.
 

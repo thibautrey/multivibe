@@ -328,7 +328,7 @@ waited past Cloudflare's 100-second budget, which no amount of queueing fixes.
 ## Known constraints
 
 A runtime exposes no metrics endpoint yet: `metricsUrl` is a contract the
-deployment must satisfy. Until the Spark `strata` runtime publishes
+deployment must satisfy. Until the local runtime publishes
 `{maxConcurrent, inFlight, prefillTokensPerSecond, decodeTokensPerSecond}`, the
 declared value stays in force and `capacitySource` honestly reports `declared`.
 The edge side is complete; the missing half is the runtime's.

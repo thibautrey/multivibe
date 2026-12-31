@@ -80,7 +80,7 @@ export async function generate(metadata, sums, output) {
     id: 'cloud.multivibe.host', architectures: ['amd64'], main: 'multivibe-host',
     category: 'AI', developer: 'MultiVibe', author: 'MultiVibe',
     title: { en_US: 'MultiVibe Host' }, tagline: { en_US: 'Connect your AI providers' },
-    description: { en_US: 'Beta. Requires x86_64. Set MULTIVIBE_HOST_PUBLIC_URL to the exact browser origin (for example http://192.168.1.10:1455) before starting. Application state survives container replacement. Connect your AI provider accounts in the dashboard.' },
+    description: { en_US: 'Beta. Requires x86_64. Set MULTIVIBE_HOST_PUBLIC_URL to the exact browser origin (for example http://192.168.250.10:1455) before starting. Application state survives container replacement. Connect your AI provider accounts in the dashboard.' },
     icon, scheme: 'http', index: '/', port_map: '1455', version: metadata.version,
     website: 'https://github.com/thibautrey/multivibe',
   };

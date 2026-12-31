@@ -132,7 +132,7 @@ test("LibreChat rejects truncated streams, redirects and auth errors without sto
 test("remote chat endpoints refuse link-local and metadata hosts but keep loopback and LAN",()=>{
   const expected:Record<string,string>={
     "http://127.0.0.1:3080":"http://127.0.0.1:3080/api/agents/v1",
-    "http://192.168.1.5:3080":"http://192.168.1.5:3080/api/agents/v1",
+    "http://192.168.250.5:3080":"http://192.168.250.5:3080/api/agents/v1",
     "http://[::1]:3080":"http://[::1]:3080/api/agents/v1",
     "https://chat.example.com":"https://chat.example.com/api/agents/v1",
   };

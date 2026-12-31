@@ -22,7 +22,7 @@ async function fixture(t: test.TestContext) {
   await store.addOrUpdate({
     id: "local",
     provider: "openai-compatible",
-    baseUrl: "http://192.168.1.10:8000/v1",
+    baseUrl: "http://192.168.250.10:8000/v1",
     accessToken: "secret",
     enabled: true,
     location: "local",

@@ -234,14 +234,14 @@ test('member catalog marks edge-listed shared aliases ready without account reco
   // the models a member may route, aliases included.
   const catalog = aggregateModels(
     [
-      { id: 'bigmama', metadata: { provider: 'openai-compatible', provider_candidates: ['openai-compatible'], account_ids: [], is_alias: true, alias_targets: ['deepseek-v4.1-flash'] } },
-      { id: 'bigmama-cyber', metadata: { provider: 'ai-sdk', provider_candidates: ['ai-sdk'], account_ids: [], is_alias: true, alias_targets: ['deepseek-v4.1-flash'] } },
+      { id: 'local-alias', metadata: { provider: 'openai-compatible', provider_candidates: ['openai-compatible'], account_ids: [], is_alias: true, alias_targets: ['deepseek-v4.1-flash'] } },
+      { id: 'local-alias-cyber', metadata: { provider: 'ai-sdk', provider_candidates: ['ai-sdk'], account_ids: [], is_alias: true, alias_targets: ['deepseek-v4.1-flash'] } },
     ],
     [], [], [],
   );
-  const visible = memberCatalog(catalog, [], ['bigmama', 'bigmama-cyber']);
-  assert.deepEqual(visible.map((model) => model.id).sort(), ['bigmama', 'bigmama-cyber']);
+  const visible = memberCatalog(catalog, [], ['local-alias', 'local-alias-cyber']);
+  assert.deepEqual(visible.map((model) => model.id).sort(), ['local-alias', 'local-alias-cyber']);
   assert.equal(visible.every((model) => model.routes.every((route) => route.ready)), true);
   const readyOnly = filterCatalog(visible, { query: '', source: 'all', provider: 'all', readyOnly: true, sort: 'ready' });
-  assert.deepEqual(readyOnly.map((model) => model.id).sort(), ['bigmama', 'bigmama-cyber']);
+  assert.deepEqual(readyOnly.map((model) => model.id).sort(), ['local-alias', 'local-alias-cyber']);
 });

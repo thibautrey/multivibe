@@ -14,7 +14,7 @@ test('normalizes only gateway root/v1, accepts HTTPS and HTTP loopback', () => {
   assert.equal(normalizeGatewayURL('https://gateway.example').baseURL, 'https://gateway.example/v1');
 });
 test('rejects insecure remote URLs and credential/query/path injection', () => {
-  for (const url of ['http://192.168.1.2:1455', 'http://localhost.evil.test', 'ftp://localhost', 'http://127.0.0.1.evil.test', 'https://user:secret@gateway.example', 'https://gateway.example?key=secret', 'https://gateway.example#secret', 'https://gateway.example/admin']) assert.throws(() => normalizeGatewayURL(url));
+  for (const url of ['http://192.168.250.2:1455', 'http://localhost.evil.test', 'ftp://localhost', 'http://127.0.0.1.evil.test', 'https://user:secret@gateway.example', 'https://gateway.example?key=secret', 'https://gateway.example#secret', 'https://gateway.example/admin']) assert.throws(() => normalizeGatewayURL(url));
 });
 test('validates proxy keys without preserving whitespace/control characters', () => {
   assert.equal(validateApiKey(' mv_fake_key '), 'mv_fake_key');

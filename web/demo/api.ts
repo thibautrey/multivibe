@@ -54,7 +54,7 @@ function demoCarbon(now: number, demoAccounts: Array<{ id: string; provider?: st
     }))
     .sort((left, right) => left.gramsPerKwh - right.gramsPerKwh);
   const runtimes = [
-    { accountId: "demo-gpu-lab", provider: "openai-compatible", email: "rig@example.com", country: "fr", countryName: "France", basis: "daily-energy" as const, energyKwhPerDay: 9, whPerThousandTokens: null, host: "192.168.1.149" },
+    { accountId: "demo-gpu-lab", provider: "openai-compatible", email: "rig@example.com", country: "fr", countryName: "France", basis: "daily-energy" as const, energyKwhPerDay: 9, whPerThousandTokens: null, host: "192.168.250.149" },
     { accountId: "demo-gpu-office", provider: "openai-compatible", email: "office@example.com", country: "de", countryName: "Germany", basis: "daily-energy" as const, energyKwhPerDay: 3.5, whPerThousandTokens: null, host: "10.0.0.24" },
     { accountId: "demo-gpu-measured", provider: "openai-compatible", email: "cluster@example.com", country: "se", countryName: "Sweden", basis: "tokens" as const, energyKwhPerDay: null, whPerThousandTokens: 1.03, host: "spark-1.lan" },
   ];
@@ -117,7 +117,7 @@ function demoCarbon(now: number, demoAccounts: Array<{ id: string; provider?: st
           provider: "openai-compatible",
           email: "router@example.com",
           reason: "missing-energy",
-          host: "192.168.1.149",
+          host: "192.168.250.149",
           country: "fr",
           tokens: 2_400_000,
           machineAccountId: "demo-gpu-lab",

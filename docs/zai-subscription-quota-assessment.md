@@ -26,4 +26,4 @@ Checked 2026-09-08. Verdict: feasible; Multivibe already has a partial integrati
 
 ## Validation and limits
 
-Direct source review and official documentation/script retrieval completed. OpenBao metadata searches for `zai` and `z.ai` returned no matches; no authenticated subscription request was made. Account-specific quota availability, exact current schema, and accepted auth format remain unverified. No runtime changes or dependency-backed builds/tests were needed for this documentation-only assessment; `git diff --check` is the applicable repository check.
+Direct source review and official documentation/script retrieval completed. Local credential-store metadata searches for `zai` and `z.ai` returned no matches; no authenticated subscription request was made. Account-specific quota availability, exact current schema, and accepted auth format remain unverified. No runtime changes or dependency-backed builds/tests were needed for this documentation-only assessment; `git diff --check` is the applicable repository check.

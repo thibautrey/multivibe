@@ -156,7 +156,7 @@ build is a release blocker, never classified as a GitHub minutes shortage.
 Only trusted release-tag/manual release jobs use these labels.
 
 Installed paths are `/Users/<account>/actions-runner-<label>` and
-`/Library/LaunchDaemons/solutions.pleiades.github-runner.<label>.plist`.
+`/Library/LaunchDaemons/com.example.github-runner.<label>.plist`.
 Service diagnostics are in the runner's `_diag/service.log`; treat all runner
 configuration and diagnostics as private. Apple release credentials use the
 existing ephemeral keychain, with the account's original keychain settings

@@ -24,5 +24,5 @@
 
   <Config Name="Web UI" Target="1455" Default="1455" Mode="tcp" Description="Host port for the protected MultiVibe dashboard and API." Type="Port" Display="always" Required="true" Mask="false">1455</Config>
   <Config Name="Application data" Target="/data" Default="/mnt/user/appdata/multivibe-host" Mode="rw" Description="Persistent private credentials, device identity, policy, database and logs." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/multivibe-host</Config>
-  <Config Name="Public URL" Target="MULTIVIBE_HOST_PUBLIC_URL" Default="" Mode="" Description="Required: enter your actual origin, for example http://192.168.1.10:1455. Match the Web UI host port; do not use [IP] or [PORT] placeholders. No path or trailing slash. Use the reverse-proxy HTTPS origin when applicable." Type="Variable" Display="always" Required="true" Mask="false"></Config>
+  <Config Name="Public URL" Target="MULTIVIBE_HOST_PUBLIC_URL" Default="" Mode="" Description="Required: enter your actual origin, for example http://192.168.250.10:1455. Match the Web UI host port; do not use [IP] or [PORT] placeholders. No path or trailing slash. Use the reverse-proxy HTTPS origin when applicable." Type="Variable" Display="always" Required="true" Mask="false"></Config>
 </Container>

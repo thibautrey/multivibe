@@ -90,24 +90,6 @@ is denied, Cloud reports connected, an enabled Cloud account is persisted and
 Core exposes a model returned by an authenticated request to the real Cloud catalog.
 It performs no inference or purchase and prints no credentials or model output.
 
-## Verified result on 2026-09-07
-
-- Source Host installed from Core `dbae362`, Node `v22.18.0`; CPU doctor passed.
-- Health 200; anonymous admin request 401; authenticated Cloud status 200.
-- Stop/start succeeded with persistent state retained.
-- A dedicated mail.tm test mailbox was created.
-- **Cloud account creation and connection are not verified.** Automatic approval
-  review rejected the browser account-creation action with no detailed reason and
-  instructed the agent not to proceed or ask for approval. No alternate transport
-  was used to circumvent that rejection.
-- Real status remained `disconnected`, with no persisted Cloud account. The
-  strict check correctly returned exit code 1. An installed Host is not proof
-  of a successful Cloud connection.
-
-The mailbox helper and the live journey require network access and external service
-availability. Never publish `test-identity.json`, `verification-links.json`, Host
-account files, browser sessions, or raw logs as test artifacts.
-
 ## Reuse a previously provisioned Cloud project key
 
 `existing-access.mjs` supports an **existing** project API key without creating a
@@ -122,11 +104,13 @@ key through the secret manager metadata. Never substitute `MULTIVIBE_API_KEY` or
 `MULTIVIBE_CLOUD_TEST_API_KEY` environment variable and sends it to the fixed
 `https://api.multivibe.cloud` origin, refusing redirects.
 
-For example, if an operator has already provisioned an OpenBao entry with that
-exact field name, invoke the following with its **actual metadata-verified path**:
+If an operator has already provisioned a secret-manager entry with that exact
+field name, invoke the helper through the secret manager's own execution wrapper,
+so the value is injected only into the child process and never appears in shell
+arguments, source, `.env` or an evidence report:
 
 ```sh
-openbao-kv exec <existing-cloud-test-secret-path> -- \
+<secret-manager> exec <existing-cloud-test-secret-path> -- \
   node test-integration/host-cloud/existing-access.mjs configure
 node test-integration/host-cloud/existing-access.mjs verify --restart
 ```
@@ -171,9 +155,6 @@ unit tests are separate from, and do not constitute, real Cloud validation:
 node --test test-integration/host-cloud/existing-access.test.mjs
 ```
 
-See [existing credential investigation](existing-credential-investigation.md) for
-the actual outcome of the metadata inspection and official dev/E2E review.
-
 ## Diagnose a production 401 without handling the raw key
 
 Use `python3 test-integration/host-cloud/audit-production.py --require-aligned`
@@ -183,22 +164,9 @@ and lists only the five most recent public key prefixes with expiry/revocation,
 creation-event and entitlement-presence evidence. It never prints secret values or
 comparison hashes and makes no production mutation or inference request.
 
-See [the measured 401 diagnosis and repair boundaries](production-401-diagnosis.md).
-
 The audit also counts the entire service-key population separately from the
 latest-five query. These sequential observations are not an atomic snapshot.
 The alignment gate rejects missing workloads, unexpected replica counts and
 unready pods, as well as unequal peppers or databases. This detects drift; it
-does not prevent independent Secret updates. See [readiness evidence](pepper-sync-readiness.md).
-
-Post-sync: the primary task's 2026-09-07 20:32:08Z audit passed after the bounded
-API pepper update and API-only rollout to revision 50. Its fresh user-key catalog
-request still returned 401 under the shadow verifier. See the
-[post-sync result and proof boundaries](production-401-diagnosis.md).
-Alignment is not a successful Host connection or permission to enable inference.
-
-See [the USD 2 live-test readiness check](live-two-dollar-readiness.md) for the
-subsequent authorized spending attempt and the missing auditable funding mechanism.
-
-The subsequent [non-monetary shadow investigation](shadow-admission-readiness.md)
-records why the existing bootstrap cannot target the current project/key.
+does not prevent independent Secret updates. Alignment is not proof of a
+successful Host connection or permission to enable inference.

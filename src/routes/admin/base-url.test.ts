@@ -17,7 +17,7 @@ test("members cannot target loopback, private or carrier-grade-NAT hosts", () =>
     "http://localhost:11434",
     "http://10.1.2.3/v1",
     "http://172.16.0.1/v1",
-    "http://192.168.1.5/v1",
+    "http://192.168.250.5/v1",
     "http://100.64.0.1/v1",
     "http://[::1]:8000",
     "http://printer.local/v1",
@@ -32,8 +32,8 @@ test("an administrator may target a local or private runtime", () => {
     "http://127.0.0.1:11434/v1",
   );
   assert.equal(
-    normalizeBaseUrl("http://192.168.1.5:8000/v1", { allowPrivate: true }),
-    "http://192.168.1.5:8000/v1",
+    normalizeBaseUrl("http://192.168.250.5:8000/v1", { allowPrivate: true }),
+    "http://192.168.250.5:8000/v1",
   );
 });
 

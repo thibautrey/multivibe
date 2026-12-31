@@ -65,7 +65,8 @@ fi
 mkdir -p "$STATE_DIR" "$RUNTIME_DIR"
 cp "$ROOT"/deploy/bluegreen/nginx/*.conf "$RUNTIME_DIR/"
 printf 'blue\n' > "$ACTIVE_FILE"
-printf '# Seeded by deploy/bluegreen/migrate-once.sh.\nset $mv_app multivibe-blue;\n' > "$RUNTIME_DIR/active.conf"
+printf '# Seeded by deploy/bluegreen/migrate-once.sh.\nset $mv_app multivibe-blue;\nset $mv_backend %s;\n' \
+  "$colour_ip" > "$RUNTIME_DIR/active.conf"
 log "starting $PROXY on 1455/1457"
 docker compose -f "$COMPOSE_FILE" up -d --no-deps "$PROXY"
 

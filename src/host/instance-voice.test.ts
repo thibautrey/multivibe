@@ -25,7 +25,7 @@ test('voice companion observes pairing expiry, rotation grace and immediate file
 
 test('speech and voice edge destinations are loopback origins',()=>{
   assert.equal(loopbackOrigin('http://127.0.0.1:8000'),'http://127.0.0.1:8000');
-  for(const value of ['http://0.0.0.0:8000','http://192.168.1.2:8000','https://example.org','http://user:pass@127.0.0.1','http://127.0.0.1/route','http://127.0.0.1/?token=secret'])assert.throws(()=>loopbackOrigin(value));
+  for(const value of ['http://0.0.0.0:8000','http://192.168.250.2:8000','https://example.org','http://user:pass@127.0.0.1','http://127.0.0.1/route','http://127.0.0.1/?token=secret'])assert.throws(()=>loopbackOrigin(value));
 });
 
 test('voice capabilities publish transcription and synthesis models separately',async t=>{

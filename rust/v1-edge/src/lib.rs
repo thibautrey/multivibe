@@ -175,6 +175,11 @@ pub struct EdgeConfig {
     /// its decoder buffers while the upstream sends nothing. A half-open
     /// upstream would otherwise hold them until the client gives up.
     pub stream_idle_timeout: Duration,
+    /// How long a local openai-compatible chat stream may wait without upstream
+    /// progress while its runtime recovers. Zero disables buffered recovery.
+    pub stream_recovery_timeout: Duration,
+    /// Maximum buffered SSE bytes for one recovering stream.
+    pub stream_recovery_max_bytes: usize,
     pub max_account_retry_attempts: usize,
     pub max_upstream_retries: usize,
     pub upstream_retry_base_delay: Duration,
@@ -323,6 +328,8 @@ impl Default for EdgeConfig {
             image_request_timeout: Duration::from_secs(5 * 60),
             stream_heartbeat: STREAM_HEARTBEAT,
             stream_idle_timeout: STREAM_IDLE_TIMEOUT,
+            stream_recovery_timeout: Duration::from_secs(10 * 60),
+            stream_recovery_max_bytes: 32 * 1024 * 1024,
             max_account_retry_attempts: 10,
             max_upstream_retries: 5,
             upstream_retry_base_delay: Duration::from_secs(2),
@@ -541,6 +548,15 @@ impl EdgeConfig {
                     .unwrap_or(defaults.stream_idle_timeout.as_millis() as u64)
                     .max(1_000),
             ),
+            stream_recovery_timeout: Duration::from_millis(
+                env("STREAM_RECOVERY_TIMEOUT_MS")
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .unwrap_or(defaults.stream_recovery_timeout.as_millis() as u64),
+            ),
+            stream_recovery_max_bytes: env("STREAM_RECOVERY_MAX_BYTES")
+                .map(|value| parse_byte_limit(&value))
+                .unwrap_or(defaults.stream_recovery_max_bytes)
+                .max(1_024),
             max_account_retry_attempts: env("MAX_ACCOUNT_RETRY_ATTEMPTS")
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or(defaults.max_account_retry_attempts)
@@ -6382,6 +6398,23 @@ struct BufferedReply {
     body: Bytes,
 }
 
+/// What is needed to replay a local chat stream safely after its runtime
+/// restarts. The client has only received SSE keepalives until a complete
+/// answer is buffered, so a second attempt cannot duplicate visible output.
+#[derive(Clone)]
+struct StreamRecoveryPlan {
+    state: EdgeState,
+    route: RouteCandidate,
+    incoming_headers: HeaderMap,
+    serialized: Bytes,
+    compression_headers: Vec<(String, String)>,
+    account_scope: Option<String>,
+    last_account_id: String,
+    timeout: Duration,
+    max_bytes: usize,
+    retry_base_delay: Duration,
+}
+
 struct StreamingReply {
     chat_tools: chat_tools::ChatTools,
     status: StatusCode,
@@ -6407,6 +6440,8 @@ struct StreamingReply {
     admission: Option<StreamAdmission>,
     /// Admission outcome to echo on the response headers.
     admission_note: Option<(admission::GraceState, admission::AdmissionDecision)>,
+    /// Safe pending/replay policy for local OpenAI-compatible chat streams.
+    recovery: Option<StreamRecoveryPlan>,
 }
 
 /// What a streaming turn needs to credit its session when it finishes.
@@ -9298,6 +9333,21 @@ impl StreamingTrace {
         self.observe_batch(&batch, bytes.len());
     }
 
+    /// Attribute a recovered turn to the account that finally served it and
+    /// expose the retry count in the trace analytics.
+    fn note_recovery_attempt(&mut self, account: &Account, attempts: usize) {
+        let provider = normalize_provider(account);
+        self.context.account_id = Some(account.id.clone());
+        self.context.account_email = account.email.clone();
+        self.context.provider = Some(provider.clone());
+        self.context.upstream_attempt = attempts;
+        self.context.provider_attempts = attempts;
+        self.context.recovered_retry = attempts > 1;
+        self.client_context.provider_attempts = attempts;
+        self.client_context.upstream_attempt = attempts;
+        self.client_context.recovered_retry = attempts > 1;
+    }
+
     /// Observe a chunk the stream loop already decoded and parsed.
     fn observe_batch(&mut self, batch: &SseBatch, chunk_len: usize) {
         self.saw_bytes |= chunk_len > 0;
@@ -10590,6 +10640,16 @@ async fn send_upstream_with_retry(
     headers: &HeaderMap,
     body: Bytes,
 ) -> Result<UpstreamSendResult, UpstreamSendError> {
+    send_upstream_with_retry_limit(state, url, headers, body, None).await
+}
+
+async fn send_upstream_with_retry_limit(
+    state: &EdgeState,
+    url: &str,
+    headers: &HeaderMap,
+    body: Bytes,
+    retries_override: Option<usize>,
+) -> Result<UpstreamSendResult, UpstreamSendError> {
     // Re-validate at the sink: this is the only place an upstream URL becomes a
     // network request, so an unexpected or malformed value can never be fetched.
     let Some(url) = validated_upstream_url(url) else {
@@ -10601,7 +10661,11 @@ async fn send_upstream_with_retry(
     // A transport failure can follow a billed generation. Never replay an
     // image request whose outcome is unknown.
     let image_request = url.ends_with("/images/generations") || url.ends_with("/images/edits");
-    let max_retries = if image_request { 0 } else { state.config.max_upstream_retries };
+    let max_retries = if image_request {
+        0
+    } else {
+        retries_override.unwrap_or(state.config.max_upstream_retries)
+    };
     // The SDK adapter owns the image deadline. Allow it to return its timeout
     // response before the edge closes the loopback request. Realtime's short
     // deadline must never truncate a paid image generation.
@@ -11603,8 +11667,21 @@ async fn proxy_inference(
                         // Only the authenticated internal adapter may consume this override.
                         set_header(&mut request_headers, "x-multivibe-image-model", &route.model);
                     }
-                    let result =
-                        send_upstream_with_retry(state, &url, &request_headers, serialized.clone()).await;
+                    // Recoverable local chat streams rotate to another account
+                    // as soon as the first upstream fails; waiting through the
+                    // same-account retry ladder would keep the client pending
+                    // without a single body byte for too long.
+                    let recovering_chat = client_stream
+                        && client_dialect(path) == ClientDialect::Chat
+                        && stream_recovery_eligible(&account);
+                    let result = send_upstream_with_retry_limit(
+                        state,
+                        &url,
+                        &request_headers,
+                        serialized.clone(),
+                        recovering_chat.then_some(0),
+                    )
+                    .await;
                     let unauthorized = matches!(
                         &result,
                         Ok(UpstreamSendResult::HttpError(error))
@@ -11832,6 +11909,7 @@ async fn proxy_inference(
                         && prompt_cache_session_id
                             .as_deref()
                             .is_some_and(|session| !session.trim().is_empty());
+                    let dialect = client_dialect(path);
                     let streaming_trace = if state.trace.is_enabled() || credits_session {
                         Some(StreamingTrace::new(
                             state.trace.clone(),
@@ -11843,13 +11921,30 @@ async fn proxy_inference(
                     } else {
                         None
                     };
+                    let recovery = (client_stream
+                        && dialect == ClientDialect::Chat
+                        && transform == StreamTransform::None
+                        && stream_recovery_eligible(&account)
+                        && !state.config.stream_recovery_timeout.is_zero())
+                    .then(|| StreamRecoveryPlan {
+                        state: state.clone(),
+                        route: route.clone(),
+                        incoming_headers: headers.clone(),
+                        serialized: serialized.clone(),
+                        compression_headers: compression_headers.clone(),
+                        account_scope: account_scope.map(str::to_owned),
+                        last_account_id: account.id.clone(),
+                        timeout: state.config.stream_recovery_timeout,
+                        max_bytes: state.config.stream_recovery_max_bytes,
+                        retry_base_delay: state.config.upstream_retry_base_delay,
+                    });
                     return Ok(ProxyResult::Streaming(StreamingReply {
                         chat_tools,
                         status: response.status(),
                         headers: stream_headers,
                         upstream: response,
                         transform,
-                        dialect: client_dialect(path),
+                        dialect,
                         requested_model: requested_model.clone().if_empty_then(default_model),
                         provider: provider.clone(),
                         billing,
@@ -11868,6 +11963,7 @@ async fn proxy_inference(
                         activity_lease,
                         stream_heartbeat: state.config.stream_heartbeat,
                         stream_idle_timeout: state.config.stream_idle_timeout,
+                        recovery,
                     }));
                 }
                 let bytes = match response.bytes().await {
@@ -13338,10 +13434,10 @@ impl SseStreamTransformer {
     }
 }
 
-/// Observes a native Responses SSE stream without rewriting it. It records the
-/// response identity, output items already delivered and whether a terminal
-/// event arrived, so a truncated upstream can be reported as `response.failed`
-/// instead of being mistaken for a completed response.
+/// Observes a native Responses or Chat SSE stream without rewriting it. It
+/// records the response identity, output items already delivered and whether a
+/// terminal event arrived, so a truncated upstream can be reported as a failed
+/// response instead of being mistaken for a completed turn.
 #[derive(Default)]
 struct PassthroughSseState {
     response_id: Option<String>,
@@ -13350,15 +13446,45 @@ struct PassthroughSseState {
     output: Vec<Value>,
     terminal: bool,
     error: Option<String>,
+    chat_finish_reason: bool,
 }
 
 impl PassthroughSseState {
     /// Inspect events the stream loop already decoded and parsed.
     fn observe_batch(&mut self, batch: &SseBatch) -> Result<(), String> {
         for event in &batch.events {
+            if event.is_done() {
+                continue;
+            }
             let Some(value) = event.payload.as_ref() else {
                 continue;
             };
+            if value.get("object").and_then(Value::as_str) == Some("chat.completion.chunk") {
+                if let Some(error) = value.get("error").filter(|value| !value.is_null()) {
+                    self.terminal = true;
+                    self.error = value_string(error.get("message"))
+                        .or_else(|| value_string(value.get("message")))
+                        .or_else(|| Some("upstream stream reported an error".to_owned()));
+                    continue;
+                }
+                if value
+                    .get("choices")
+                    .and_then(Value::as_array)
+                    .and_then(|choices| choices.first())
+                    .and_then(|choice| value_string(choice.get("finish_reason")))
+                    .is_some()
+                {
+                    self.chat_finish_reason = true;
+                }
+                continue;
+            }
+            if let Some(error) = value.get("error").filter(|value| !value.is_null()) {
+                self.terminal = true;
+                self.error = value_string(error.get("message"))
+                    .or_else(|| value_string(value.get("message")))
+                    .or_else(|| Some("upstream stream reported an error".to_owned()));
+                continue;
+            }
             match value
                 .get("type")
                 .and_then(Value::as_str)
@@ -13442,6 +13568,211 @@ const STREAM_HEARTBEAT: Duration = Duration::from_secs(15);
 /// which a client would have waited forever.
 const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// Local OpenAI-compatible runtimes such as vLLM, llama.cpp and MLX can restart
+/// between tokens. Their chat streams get replayable recovery instead of
+/// closing the client request as soon as one upstream connection dies.
+fn stream_recovery_eligible(account: &Account) -> bool {
+    normalize_provider(account) == "openai-compatible"
+        && matches!(
+            account.location.as_deref(),
+            Some("local" | "personal-cluster")
+        )
+        && account.multivibe_cloud != Some(true)
+        && !account_is_confidential(account)
+}
+
+/// A compact, protocol-valid chat error frame. Chat clients parse the `error`
+/// object in a data frame; a named SSE `error` event without that object is
+/// silently ignored by several OpenAI-compatible parsers.
+fn chat_stream_failure_frame(message: &str) -> String {
+    format!(
+        "data: {}\n\n",
+        json!({
+            "error": {
+                "message": message,
+                "type": "upstream_error",
+                "code": "stream_interrupted"
+            }
+        })
+    )
+}
+
+fn recovery_error_code_fatal(code: &str, message: &str) -> bool {
+    let code = code.to_ascii_lowercase();
+    let message = message.to_ascii_lowercase();
+    matches!(
+        code.as_str(),
+        "invalid_request"
+            | "invalid_request_error"
+            | "content_filter"
+            | "context_length_exceeded"
+            | "authentication_error"
+            | "permission_denied"
+    ) || message.contains("context length")
+        || message.contains("context_length")
+        || message.contains("content policy")
+}
+
+fn inspect_recovery_chat_events(
+    events: &[SseEvent],
+    saw_finish_reason: &mut bool,
+    stream_error: &mut Option<String>,
+    fatal: &mut bool,
+) {
+    for event in events {
+        let Some(value) = event.payload.as_ref() else {
+            continue;
+        };
+        if let Some(error) = value.get("error").filter(|value| !value.is_null()) {
+            let code = value_string(error.get("code")).unwrap_or_default();
+            let message = value_string(error.get("message")).unwrap_or_default();
+            *fatal = recovery_error_code_fatal(&code, &message);
+            *stream_error = Some(match (code.as_str(), message.as_str()) {
+                ("", "") => "upstream stream reported an error".to_owned(),
+                ("", message) => message.to_owned(),
+                (code, "") => code.to_owned(),
+                (code, message) => format!("{code}: {message}"),
+            });
+            continue;
+        }
+        if value.get("object").and_then(Value::as_str) == Some("chat.completion.chunk") {
+            let reason = value
+                .get("choices")
+                .and_then(Value::as_array)
+                .and_then(|choices| choices.first())
+                .and_then(|choice| value_string(choice.get("finish_reason")));
+            if reason.is_some() {
+                *saw_finish_reason = true;
+            }
+        }
+    }
+}
+
+struct RecoveryUpstreamError {
+    message: String,
+    retryable: bool,
+}
+
+fn recovery_status_retryable(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::REQUEST_TIMEOUT
+            | StatusCode::TOO_EARLY
+            | StatusCode::TOO_MANY_REQUESTS
+            | StatusCode::INTERNAL_SERVER_ERROR
+            | StatusCode::BAD_GATEWAY
+            | StatusCode::SERVICE_UNAVAILABLE
+            | StatusCode::GATEWAY_TIMEOUT
+    )
+}
+
+/// Re-open the same logical model request after a runtime restart. Accounts
+/// sit behind a short block on failure, so the selector rotates to another
+/// local pool when one exists and retries the original one after the block
+/// expires when it is the only runtime.
+async fn next_recovery_upstream(
+    plan: &StreamRecoveryPlan,
+) -> Result<(reqwest::Response, Account), RecoveryUpstreamError> {
+    let store = plan.state.store.snapshot_shared().await.map_err(|error| {
+        RecoveryUpstreamError {
+            message: error,
+            retryable: true,
+        }
+    })?;
+    let mut accounts = {
+        let blocked = plan.state.blocked.lock().await;
+        let selected = plan.state.selected.lock().await;
+        select_accounts(
+            &store.accounts,
+            &plan.route,
+            &blocked,
+            &selected,
+            plan.account_scope.as_deref(),
+        )
+        .into_iter()
+        .filter(|account| stream_recovery_eligible(account))
+        .cloned()
+        .collect::<Vec<_>>()
+    };
+    if accounts.len() > 1 && accounts[0].id == plan.last_account_id {
+        accounts.rotate_left(1);
+    }
+    let Some(account) = accounts.into_iter().next() else {
+        return Err(RecoveryUpstreamError {
+            message: "no local runtime account is currently available".to_owned(),
+            retryable: true,
+        });
+    };
+    let sends_chat = resolve_upstream_mode(&account, &plan.route.model, true, false);
+    let url = upstream_url(&account, &plan.state.config, sends_chat, false);
+    if url.is_empty() {
+        return Err(RecoveryUpstreamError {
+            message: "the configured upstream endpoint is invalid".to_owned(),
+            retryable: false,
+        });
+    }
+    let mut request_headers = upstream_headers(
+        &account,
+        &plan.incoming_headers,
+        &url,
+        Some(&plan.route.model),
+        &plan.state.config,
+    );
+    for (name, value) in &plan.compression_headers {
+        set_header(&mut request_headers, name, value);
+    }
+    match send_upstream_with_retry_limit(
+        &plan.state,
+        &url,
+        &request_headers,
+        plan.serialized.clone(),
+        Some(0),
+    )
+    .await
+    {
+        Ok(UpstreamSendResult::Success(response)) => Ok((response, account)),
+        Ok(UpstreamSendResult::HttpError(error)) => {
+            let text = String::from_utf8_lossy(&error.body).to_string();
+            let retryable = recovery_status_retryable(error.status);
+            if retryable {
+                plan.state
+                    .mark_blocked(&account, &plan.route.model, Duration::from_secs(5))
+                    .await;
+            }
+            Err(RecoveryUpstreamError {
+                message: if text.is_empty() {
+                    format!("upstream returned HTTP {}", error.status)
+                } else {
+                    format!(
+                        "upstream returned HTTP {}: {}",
+                        error.status,
+                        trace_string(&text, 300)
+                    )
+                },
+                retryable,
+            })
+        }
+        Err(UpstreamSendError::Transport(message)) => {
+            plan.state
+                .mark_blocked(&account, &plan.route.model, Duration::from_secs(5))
+                .await;
+            Err(RecoveryUpstreamError {
+                message,
+                retryable: true,
+            })
+        }
+        Err(UpstreamSendError::Timeout) => {
+            plan.state
+                .mark_blocked(&account, &plan.route.model, Duration::from_secs(5))
+                .await;
+            Err(RecoveryUpstreamError {
+                message: "upstream request timed out".to_owned(),
+                retryable: true,
+            })
+        }
+    }
+}
+
 /// Trace/log detail for an upstream that stopped sending. The client only ever
 /// sees `client_error_message("")`, because transport errors embed the upstream
 /// URL.
@@ -13516,6 +13847,7 @@ fn streaming_response(reply: StreamingReply) -> Response {
     let heartbeat_interval = reply.stream_heartbeat;
     let stream_idle_timeout = reply.stream_idle_timeout;
     let billing = reply.billing;
+    let recovery = reply.recovery;
     let body = stream! {
         // The lease lives for exactly as long as the response body. Dropping
         // the client body cancels this generator and releases the account.
@@ -13548,13 +13880,238 @@ fn streaming_response(reply: StreamingReply) -> Response {
         // the decoder buffers and the socket open until the client gives up.
         let idle = tokio::time::sleep(stream_idle_timeout);
         tokio::pin!(idle);
-        if transform == StreamTransform::None {
-            // Only a native Responses passthrough can be inspected for its
-            // terminal event. Chat/completions passthrough is a chat stream:
-            // running the Responses state machine there would append a bogus
-            // error frame to every answer that completed normally.
-            let mut state =
-                (dialect == ClientDialect::Responses).then(PassthroughSseState::default);
+        if let Some(mut recovery) = recovery {
+            // Buffer the complete answer before releasing any payload chunk to
+            // the client. Keepalives make the request visibly pending while the
+            // local runtime restarts; a failed attempt can then be replayed
+            // with no duplicated text or half a tool call on the wire.
+            let timeout = recovery.timeout;
+            // The recovery window restarts whenever the runtime makes actual
+            // progress, so a healthy long generation is never capped.
+            let mut deadline = tokio::time::Instant::now() + timeout;
+            let max_backoff = Duration::from_secs(30);
+            let mut backoff = recovery.retry_base_delay.max(Duration::from_millis(50));
+            let mut next_attempt_at: Option<tokio::time::Instant> = None;
+            let mut attempts = 1usize;
+            let mut last_error = "upstream stream failed".to_owned();
+            let mut recovered = false;
+            let mut first_attempt = true;
+            'recovery: loop {
+                if !first_attempt {
+                    if let Some(at) = next_attempt_at.take() {
+                        loop {
+                            if tokio::time::Instant::now() >= deadline {
+                                last_error =
+                                    "local runtime did not recover before the stream deadline"
+                                        .to_owned();
+                                break 'recovery;
+                            }
+                            let wait_until = at.min(deadline);
+                            tokio::select! {
+                                _ = heartbeat.as_mut() => {
+                                    yield Ok::<Bytes, Infallible>(keepalive.clone());
+                                    heartbeat.as_mut().reset(
+                                        tokio::time::Instant::now() + heartbeat_interval,
+                                    );
+                                }
+                                _ = tokio::time::sleep_until(wait_until) => break,
+                                _ = tokio::time::sleep_until(deadline) => {
+                                    last_error = "local runtime did not recover before the stream deadline".to_owned();
+                                    break 'recovery;
+                                }
+                            }
+                        }
+                    }
+                    let opened = {
+                        let mut request_future = Box::pin(next_recovery_upstream(&recovery));
+                        loop {
+                            tokio::select! {
+                                result = &mut request_future => break result,
+                                _ = heartbeat.as_mut() => {
+                                    yield Ok::<Bytes, Infallible>(keepalive.clone());
+                                    heartbeat.as_mut().reset(
+                                        tokio::time::Instant::now() + heartbeat_interval,
+                                    );
+                                }
+                                _ = tokio::time::sleep_until(deadline) => {
+                                    last_error = "local runtime did not recover before the stream deadline".to_owned();
+                                    break 'recovery;
+                                }
+                            }
+                        }
+                    };
+                    match opened {
+                        Ok((response, account)) => {
+                            attempts = attempts.saturating_add(1);
+                            recovery.last_account_id = account.id.clone();
+                            if let Some(trace) = trace.as_mut() {
+                                trace.note_recovery_attempt(&account, attempts);
+                            }
+                            upstream = response.bytes_stream();
+                            idle.as_mut().reset(
+                                tokio::time::Instant::now() + stream_idle_timeout,
+                            );
+                        }
+                        Err(error) => {
+                            last_error = error.message;
+                            if !error.retryable {
+                                break 'recovery;
+                            }
+                            eprintln!(
+                                "recoverable upstream stream retry failed: {}",
+                                log_safe(&last_error, 512)
+                            );
+                            next_attempt_at =
+                                Some(tokio::time::Instant::now() + backoff);
+                            backoff = (backoff * 2).min(max_backoff);
+                            continue 'recovery;
+                        }
+                    }
+                }
+                first_attempt = false;
+                let mut attempt_decoder = SseDecoder::new();
+                let mut buffered: Vec<Bytes> = Vec::new();
+                let mut buffered_bytes = 0usize;
+                let mut saw_finish_reason = false;
+                let mut protocol_error: Option<String> = None;
+                let mut fatal_protocol_error = false;
+                let mut attempt_error: Option<String> = None;
+                heartbeat.as_mut().reset(tokio::time::Instant::now() + heartbeat_interval);
+                idle.as_mut().reset(tokio::time::Instant::now() + stream_idle_timeout);
+                loop {
+                    tokio::select! {
+                        next = upstream.next() => match next {
+                            Some(Ok(chunk)) => {
+                                deadline = tokio::time::Instant::now() + timeout;
+                                heartbeat.as_mut().reset(
+                                    tokio::time::Instant::now() + heartbeat_interval,
+                                );
+                                idle.as_mut().reset(
+                                    tokio::time::Instant::now() + stream_idle_timeout,
+                                );
+                                if buffered_bytes.saturating_add(chunk.len()) > recovery.max_bytes {
+                                    attempt_error = Some("stream recovery buffer limit exceeded".to_owned());
+                                    break;
+                                }
+                                let batch = attempt_decoder.push(&chunk);
+                                buffered_bytes = buffered_bytes.saturating_add(chunk.len());
+                                buffered.push(chunk);
+                                inspect_recovery_chat_events(
+                                    &batch.events,
+                                    &mut saw_finish_reason,
+                                    &mut protocol_error,
+                                    &mut fatal_protocol_error,
+                                );
+                                if batch.overflow {
+                                    attempt_error = Some("upstream SSE event exceeded the size limit".to_owned());
+                                    break;
+                                }
+                                if protocol_error.is_some() || batch.terminal() {
+                                    break;
+                                }
+                            }
+                            Some(Err(error)) => {
+                                attempt_error = Some(error.to_string());
+                                break;
+                            }
+                            None => {
+                                let pending = attempt_decoder.finish();
+                                inspect_recovery_chat_events(
+                                    &pending,
+                                    &mut saw_finish_reason,
+                                    &mut protocol_error,
+                                    &mut fatal_protocol_error,
+                                );
+                                break;
+                            }
+                        },
+                        _ = heartbeat.as_mut() => {
+                            yield Ok::<Bytes, Infallible>(keepalive.clone());
+                            heartbeat.as_mut().reset(
+                                tokio::time::Instant::now() + heartbeat_interval,
+                            );
+                        }
+                        _ = idle.as_mut() => {
+                            if saw_finish_reason {
+                                break;
+                            }
+                            attempt_error = Some(idle_timeout_message(stream_idle_timeout));
+                            break;
+                        }
+                        _ = tokio::time::sleep_until(deadline) => {
+                            last_error = "local runtime did not recover before the stream deadline".to_owned();
+                            break 'recovery;
+                        }
+                    }
+                }
+                if attempt_error.is_none()
+                    && protocol_error.is_none()
+                    && saw_finish_reason
+                {
+                    for chunk in buffered {
+                        if let Some(trace) = trace.as_mut() {
+                            trace.observe(&chunk);
+                        }
+                        let output = match rewriter.as_mut() {
+                            Some(rewriter) => rewriter.push(chunk),
+                            None => chunk,
+                        };
+                        if !output.is_empty() {
+                            yield Ok::<Bytes, Infallible>(output);
+                        }
+                    }
+                    recovered = true;
+                    break 'recovery;
+                }
+                let (message, fatal) = match (attempt_error, protocol_error) {
+                    (Some(error), _) => {
+                        let fatal = error.contains("buffer limit exceeded")
+                            || error.contains("exceeded the size limit");
+                        (error, fatal)
+                    }
+                    (_, Some(error)) => (error, fatal_protocol_error),
+                    _ => ("upstream stream ended before finish_reason".to_owned(), false),
+                };
+                last_error = message;
+                if fatal {
+                    break 'recovery;
+                }
+                recovery.state.blocked.lock().await.insert(
+                    format!(
+                        "{}:{}",
+                        recovery.last_account_id,
+                        normalize_model_key(&recovery.route.model)
+                    ),
+                    now_ms().saturating_add(5_000),
+                );
+                eprintln!(
+                    "recoverable upstream stream failure: {}",
+                    log_safe(&last_error, 512)
+                );
+                next_attempt_at = Some(tokio::time::Instant::now() + backoff);
+                backoff = (backoff * 2).min(max_backoff);
+            }
+            if recovered {
+                stream_error = None;
+            } else {
+                eprintln!(
+                    "recoverable upstream stream gave up after {} attempt(s): {}",
+                    attempts,
+                    log_safe(&last_error, 512)
+                );
+                stream_error = Some(format!(
+                    "local runtime unavailable after {} attempt(s): {}",
+                    attempts, last_error
+                ));
+                yield Ok::<Bytes, Infallible>(Bytes::from(chat_stream_failure_frame(
+                    "upstream runtime became unavailable; the request could not be recovered",
+                )));
+            }
+        } else if transform == StreamTransform::None {
+            // Only a native Responses or Chat passthrough can be inspected for
+            // its terminal event.
+            let mut state = matches!(dialect, ClientDialect::Responses | ClientDialect::Chat)
+                .then(PassthroughSseState::default);
             loop {
                 tokio::select! {
                     next = upstream.next() => match next {
@@ -13574,6 +14131,7 @@ fn streaming_response(reply: StreamingReply) -> Response {
                                     break;
                                 }
                             }
+                            let provider_terminated = state.as_ref().is_some_and(|state| state.terminal);
                             let chunk = match rewriter.as_mut() {
                                 Some(rewriter) => rewriter.push(chunk),
                                 None => chunk,
@@ -13581,7 +14139,7 @@ fn streaming_response(reply: StreamingReply) -> Response {
                             if !chunk.is_empty() {
                                 yield Ok::<Bytes, Infallible>(chunk);
                             }
-                            if terminal {
+                            if terminal || provider_terminated {
                                 break;
                             }
                         }
@@ -13603,7 +14161,11 @@ fn streaming_response(reply: StreamingReply) -> Response {
                 }
             }
             if let Some(state) = state.as_ref() {
-                if !state.terminal {
+                let complete = match dialect {
+                    ClientDialect::Chat => state.chat_finish_reason || state.terminal,
+                    _ => state.terminal,
+                };
+                if !complete {
                     let message = stream_error
                         .clone()
                         .unwrap_or_else(|| "upstream stream ended before a terminal event".to_owned());
@@ -13611,9 +14173,12 @@ fn streaming_response(reply: StreamingReply) -> Response {
                     // log and the trace; the client gets the fixed message.
                     eprintln!("upstream stream failure: {}", log_safe(&message, 512));
                     stream_error = Some(message);
-                    yield Ok::<Bytes, Infallible>(Bytes::from(
-                        state.failure_frame(client_error_message("")),
-                    ));
+                    let frame = if dialect == ClientDialect::Chat {
+                        chat_stream_failure_frame(client_error_message(""))
+                    } else {
+                        state.failure_frame(client_error_message(""))
+                    };
+                    yield Ok::<Bytes, Infallible>(Bytes::from(frame));
                 }
             }
         } else {
@@ -22207,7 +22772,7 @@ mod tests {
     #[tokio::test]
     async fn systemone_adapter_translates_to_decisions_and_back() {
         let request = json!({
-            "model": "bigmama-decision",
+            "model": "local-alias-decision",
             "state": {"tool": "read", "result": "File not found"},
             "questions": {
                 "retry": {"type": "noul", "instructions": "Can a retry fix this error?"},
@@ -22218,10 +22783,10 @@ mod tests {
             }
         });
         let runtime = Router::new()
-            .route("/v1/models", get(|| async { Json(json!({"data":[{"id":"bigmama-decision"}]})) }))
+            .route("/v1/models", get(|| async { Json(json!({"data":[{"id":"local-alias-decision"}]})) }))
             .route("/v1/decisions", post(|headers: HeaderMap, Json(body): Json<Value>| async move {
                 assert_eq!(headers["authorization"], "Bearer upstream-token");
-                assert_eq!(body["model"], "bigmama-decision");
+                assert_eq!(body["model"], "local-alias-decision");
                 assert_eq!(body["questions"].as_array().unwrap().len(), 3);
                 let by_name = |name: &str| {
                     body["questions"].as_array().unwrap().iter()
@@ -22232,7 +22797,7 @@ mod tests {
                 assert_eq!(by_name("severity")["levels"].as_array().unwrap().len(), 3);
                 assert!(body["input"].as_str().unwrap().contains("File not found"));
                 Json(json!({
-                    "id": "dec_adapter", "object": "decision", "model": "deepseek-v4.1-flash-decision",
+                    "id": "dec_adapter", "object": "decision", "model": "local-decision-model",
                     "answers": [
                         {"type":"predicate","name":"retry","probability":0.12},
                         {"type":"choice","name":"next","choice":"search",
@@ -22250,7 +22815,7 @@ mod tests {
         api.provider = Some("openai-compatible".to_owned());
         api.base_url = Some(format!("{runtime_url}/v1"));
         let mut store = store_with_accounts(vec![api]);
-        store.settings.systemone = Some(json!({"models": {"bigmama-decision": {"mode": "adapter"}}}));
+        store.settings.systemone = Some(json!({"models": {"local-alias-decision": {"mode": "adapter"}}}));
         let store_path = temporary_path("systemone-adapter-store");
         let jobs_path = temporary_path("systemone-adapter-jobs");
         fs::write(&store_path, serde_json::to_vec(&store).unwrap()).await.unwrap();
@@ -23571,15 +24136,15 @@ mod tests {
 
     #[test]
     fn alias_over_account_discovered_model_is_exposed() {
-        let upstream = account("spark");
+        let upstream = account("local-account");
         let mut store = store_with_accounts(vec![upstream.clone()]);
-        store.model_aliases.push(alias("bigmama-cyber", "deepseek-v4.1-flash-weightless"));
+        store.model_aliases.push(alias("local-alias-cyber", "local-weightless-model"));
         let mut cache = ModelCatalogCache::default();
         cache.accounts.insert(
             upstream.id.clone(),
             AccountModelCatalogCache {
                 models: vec![catalog_entry(
-                    "deepseek-v4.1-flash-weightless",
+                    "local-weightless-model",
                     "openai-compatible",
                     &upstream.id,
                 )],
@@ -23589,24 +24154,24 @@ mod tests {
         let models = cached_exposed_models(&cache, &store, &EdgeConfig::default(), &[upstream]);
         let ids = catalog_ids(&models);
         assert!(
-            ids.contains(&"bigmama-cyber".to_owned()),
+            ids.contains(&"local-alias-cyber".to_owned()),
             "an alias over an account-discovered model must be published: {ids:?}"
         );
         let entry = models
             .iter()
-            .find(|entry| entry.get("id").and_then(Value::as_str) == Some("bigmama-cyber"))
+            .find(|entry| entry.get("id").and_then(Value::as_str) == Some("local-alias-cyber"))
             .expect("alias entry");
         assert_eq!(entry["metadata"]["is_alias"], Value::Bool(true));
         assert_eq!(
             entry["metadata"]["alias_targets"],
-            json!(["deepseek-v4.1-flash-weightless"])
+            json!(["local-weightless-model"])
         );
         assert_eq!(entry["owned_by"], json!("openai-compatible"));
     }
 
     #[test]
     fn alias_with_unresolvable_target_is_omitted() {
-        let upstream = account("spark");
+        let upstream = account("local-account");
         let mut store = store_with_accounts(vec![upstream.clone()]);
         store.model_aliases.push(alias("orphan", "model-no-account-serves"));
         let mut cache = ModelCatalogCache::default();
@@ -23655,9 +24220,9 @@ mod tests {
 
     #[test]
     fn alias_inherits_target_capability_metadata() {
-        let upstream = account("spark");
+        let upstream = account("local-account");
         let mut store = store_with_accounts(vec![upstream.clone()]);
-        store.model_aliases.push(alias("bigmama", "deepseek-v4.1-flash"));
+        store.model_aliases.push(alias("local-alias", "deepseek-v4.1-flash"));
         let mut cache = ModelCatalogCache::default();
         cache.accounts.insert(
             upstream.id.clone(),
@@ -23684,7 +24249,7 @@ mod tests {
         let models = cached_exposed_models(&cache, &store, &EdgeConfig::default(), &[upstream]);
         let entry = models
             .iter()
-            .find(|entry| entry.get("id").and_then(Value::as_str) == Some("bigmama"))
+            .find(|entry| entry.get("id").and_then(Value::as_str) == Some("local-alias"))
             .expect("alias entry");
         let metadata = &entry["metadata"];
         // A client sizes context compaction and the effort selector from these.
@@ -23713,7 +24278,7 @@ mod tests {
 
     #[test]
     fn alias_inheritance_leaves_metadata_the_target_lacks_null() {
-        let upstream = account("spark");
+        let upstream = account("local-account");
         let mut store = store_with_accounts(vec![upstream.clone()]);
         store.model_aliases.push(alias("minimal", "sparse-model"));
         let mut cache = ModelCatalogCache::default();
@@ -23742,9 +24307,9 @@ mod tests {
 
     #[test]
     fn alias_capabilities_fill_what_a_sparse_target_does_not_publish() {
-        let upstream = account("spark");
+        let upstream = account("local-account");
         let mut store = store_with_accounts(vec![upstream.clone()]);
-        let mut cyber = alias("bigmama-cyber", "deepseek-v4.1-flash-weightless");
+        let mut cyber = alias("local-alias-cyber", "local-weightless-model");
         cyber.defaults = Some(json!({
             "capabilities": {
                 "context_window": 1048576,
@@ -23764,7 +24329,7 @@ mod tests {
             upstream.id.clone(),
             AccountModelCatalogCache {
                 models: vec![model_entry_from_upstream(
-                    "deepseek-v4.1-flash-weightless",
+                    "local-weightless-model",
                     "openai-compatible",
                     &upstream.id,
                     &json!({"max_model_len": 1048576}),
@@ -23775,7 +24340,7 @@ mod tests {
         let models = cached_exposed_models(&cache, &store, &EdgeConfig::default(), &[upstream]);
         let entry = models
             .iter()
-            .find(|entry| entry.get("id").and_then(Value::as_str) == Some("bigmama-cyber"))
+            .find(|entry| entry.get("id").and_then(Value::as_str) == Some("local-alias-cyber"))
             .expect("alias entry");
         let metadata = &entry["metadata"];
         assert_eq!(metadata["context_window"], json!(1048576), "{metadata}");
@@ -23792,14 +24357,14 @@ mod tests {
         assert_eq!(entry["name"], json!("DeepSeek V4.1 Flash (control-steered)"));
         // Identity is still the alias's.
         assert_eq!(metadata["is_alias"], json!(true));
-        assert_eq!(metadata["alias_targets"], json!(["deepseek-v4.1-flash-weightless"]));
+        assert_eq!(metadata["alias_targets"], json!(["local-weightless-model"]));
     }
 
     #[test]
     fn alias_capabilities_never_overwrite_what_the_target_publishes() {
-        let upstream = account("spark");
+        let upstream = account("local-account");
         let mut store = store_with_accounts(vec![upstream.clone()]);
-        let mut alias = alias("bigmama", "deepseek-v4.1-flash");
+        let mut alias = alias("local-alias", "deepseek-v4.1-flash");
         alias.defaults = Some(json!({
             "capabilities": {"context_window": 4096, "default_reasoning_level": "low"}
         }));
@@ -23820,7 +24385,7 @@ mod tests {
         let models = cached_exposed_models(&cache, &store, &EdgeConfig::default(), &[upstream]);
         let metadata = &models
             .iter()
-            .find(|entry| entry.get("id").and_then(Value::as_str) == Some("bigmama"))
+            .find(|entry| entry.get("id").and_then(Value::as_str) == Some("local-alias"))
             .expect("alias entry")["metadata"];
         assert_eq!(metadata["context_window"], json!(1048576), "{metadata}");
         assert_eq!(metadata["default_reasoning_level"], json!("high"), "{metadata}");
@@ -23832,9 +24397,9 @@ mod tests {
     /// survive outside the new list.
     #[test]
     fn alias_declared_reasoning_levels_override_the_target_consensus() {
-        let upstream = account("spark");
+        let upstream = account("local-account");
         let mut store = store_with_accounts(vec![upstream.clone()]);
-        let mut alias = alias("bigmama", "deepseek-v4.1-flash");
+        let mut alias = alias("local-alias", "deepseek-v4.1-flash");
         alias.defaults = Some(json!({
             "capabilities": {
                 "reasoning_options": [{"type": "effort", "values": ["low", "high", "max"]}],
@@ -23863,7 +24428,7 @@ mod tests {
         let models = cached_exposed_models(&cache, &store, &EdgeConfig::default(), &[upstream]);
         let metadata = &models
             .iter()
-            .find(|entry| entry.get("id").and_then(Value::as_str) == Some("bigmama"))
+            .find(|entry| entry.get("id").and_then(Value::as_str) == Some("local-alias"))
             .expect("alias entry")["metadata"];
         assert_eq!(
             metadata["reasoning_options"],
@@ -23879,9 +24444,9 @@ mod tests {
     /// with no selected level, so the stale default is dropped instead.
     #[test]
     fn alias_reasoning_override_drops_a_default_it_no_longer_offers() {
-        let upstream = account("spark");
+        let upstream = account("local-account");
         let mut store = store_with_accounts(vec![upstream.clone()]);
-        let mut alias = alias("bigmama", "deepseek-v4.1-flash");
+        let mut alias = alias("local-alias", "deepseek-v4.1-flash");
         alias.defaults = Some(json!({
             "capabilities": {"reasoning_options": [{"type": "effort", "values": ["low", "max"]}]}
         }));
@@ -23906,7 +24471,7 @@ mod tests {
         let models = cached_exposed_models(&cache, &store, &EdgeConfig::default(), &[upstream]);
         let metadata = &models
             .iter()
-            .find(|entry| entry.get("id").and_then(Value::as_str) == Some("bigmama"))
+            .find(|entry| entry.get("id").and_then(Value::as_str) == Some("local-alias"))
             .expect("alias entry")["metadata"];
         assert_eq!(
             metadata["reasoning_options"],
@@ -24549,8 +25114,8 @@ mod tests {
             "gpt-5.5-codex"
         );
         assert_eq!(
-            image_aware_routing_model(&store, &catalog, &image, "bigmama", "gpt-text"),
-            "bigmama"
+            image_aware_routing_model(&store, &catalog, &image, "local-alias", "gpt-text"),
+            "local-alias"
         );
         // Without an image the requested model always wins.
         assert_eq!(
@@ -24631,7 +25196,7 @@ mod tests {
         compat.base_url = Some(format!("{upstream_url}/v1"));
         compat.upstream_mode = Some("chat/completions".to_owned());
         let mut store = store_with_accounts(vec![compat]);
-        store.model_aliases.push(alias("bigmama", "deepseek-v4.1-flash"));
+        store.model_aliases.push(alias("local-alias", "deepseek-v4.1-flash"));
         store.model_aliases.push(alias("vision-alias", "vision-model"));
         store.settings.image_request_model_override = Some("vision-alias".to_owned());
         let store_path = temporary_path("image-override-alias-store");
@@ -24655,7 +25220,7 @@ mod tests {
 
         // The reported case: an alias named by the caller keeps its own target
         // even when the history carries an image.
-        let explicit = json!({"model": "bigmama", "messages": [image_message.clone()]});
+        let explicit = json!({"model": "local-alias", "messages": [image_message.clone()]});
         let response = client
             .post(format!("{url}/v1/chat/completions"))
             .bearer_auth("secret")
@@ -28558,9 +29123,9 @@ data: {"object":"chat.completion.chunk","choices":[],"usage":{"prompt_tokens":12
 
     #[test]
     fn non_gpt_models_keep_the_requested_minimal_effort() {
-        let mut provider = account("spark");
+        let mut provider = account("local-account");
         provider.provider = Some("openai-compatible".into());
-        let route = RouteCandidate {requested_model:"deepseek-v4.1-flash".into(), model:"deepseek-v4.1-flash".into(), provider:Some("openai-compatible".into()), account_ids:vec!["spark".into()]};
+        let route = RouteCandidate {requested_model:"deepseek-v4.1-flash".into(), model:"deepseek-v4.1-flash".into(), provider:Some("openai-compatible".into()), account_ids:vec!["local-account".into()]};
         let result = prepared_payload(json!({"model":"deepseek-v4.1-flash","input":"hello","reasoning":{"effort":"minimal"}}), "/v1/responses", &provider, &route, None, true, false, &EdgeConfig::default());
         assert_eq!(
             result.get("reasoning_effort").or_else(|| result.get("reasoning").and_then(|reasoning| reasoning.get("effort"))).and_then(Value::as_str),
@@ -28582,11 +29147,11 @@ data: {"object":"chat.completion.chunk","choices":[],"usage":{"prompt_tokens":12
 
     #[test]
     fn native_deepseek_receives_the_requested_effort_after_generic_sanitization() {
-        let mut provider = account("spark");
+        let mut provider = account("local-account");
         provider.provider = Some("openai-compatible".into());
         for route_name in ["/v1/responses", "/v1/chat/completions"] {
             for model in ["deepseek-v4.1-flash", "unrelated-local-model"] {
-                let route = RouteCandidate {requested_model:model.into(), model:model.into(), provider:Some("openai-compatible".into()), account_ids:vec!["spark".into()]};
+                let route = RouteCandidate {requested_model:model.into(), model:model.into(), provider:Some("openai-compatible".into()), account_ids:vec!["local-account".into()]};
                 for effort in ["none", "low", "medium", "high", "xhigh"] {
                     let body = if route_name.ends_with("responses") {
                         json!({"model": model, "input":"hello", "reasoning":{"effort":effort}, "include":["reasoning.encrypted_content"]})
@@ -34907,6 +35472,355 @@ mod voice_router_tests {
             "an explicit lab opt-in is honoured"
         );
     }
+}
+
+#[cfg(test)]
+mod stream_recovery_tests {
+    use super::*;
+    use axum::routing::post;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    use tokio::net::TcpListener;
+    use tokio::task::JoinHandle;
+
+    fn account(id: &str) -> Account {
+        Account {
+            id: id.to_owned(),
+            provider: Some("openai".to_owned()),
+            access_token: "upstream-token".to_owned(),
+            enabled: true,
+            ..Default::default()
+        }
+    }
+
+    fn store_with_accounts(accounts: Vec<Account>) -> StoreFile {
+        StoreFile {
+            accounts,
+            ..Default::default()
+        }
+    }
+
+    fn temporary_path(label: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "multivibe-stream-recovery-{label}-{}.json",
+            uuid::Uuid::new_v4()
+        ))
+    }
+
+    async fn start_server(router: Router) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        tokio::task::yield_now().await;
+        (format!("http://{address}"), task)
+    }
+
+    fn recovery_chat_account(
+        id: &str,
+        upstream_url: &str,
+        location: &str,
+        priority: i64,
+    ) -> Account {
+        let mut value = account(id);
+        value.provider = Some("openai-compatible".to_owned());
+        value.base_url = Some(format!("{upstream_url}/v1"));
+        value.access_token = format!("{id}-token");
+        value.location = Some(location.to_owned());
+        value.priority = Some(priority);
+        value
+    }
+
+    fn recovery_chat_store(accounts: Vec<Account>) -> StoreFile {
+        let mut store = store_with_accounts(accounts);
+        store.model_aliases = vec![ModelAlias {
+            id: "test-model".to_owned(),
+            enabled: true,
+            rules: vec![RoutingRule {
+                id: "default".to_owned(),
+                candidates: vec![RoutingCandidate {
+                    model: "upstream-model".to_owned(),
+                    provider: Some("openai-compatible".to_owned()),
+                    account_ids: vec!["a-first".to_owned(), "b-second".to_owned()],
+                }],
+            }],
+            ..Default::default()
+        }];
+        store
+    }
+
+    fn partial_chat_sse() -> Bytes {
+        Bytes::from_static(
+            b"data: {\"object\":\"chat.completion.chunk\",\"choices\":[{\"delta\":{\"content\":\"partial\"},\"finish_reason\":null}]}\n\n",
+        )
+    }
+
+    fn complete_chat_sse(text: &str) -> Bytes {
+        Bytes::from(format!(
+            "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+            json!({
+                "object": "chat.completion.chunk",
+                "choices": [{"delta": {"content": text}, "finish_reason": null}]
+            }),
+            json!({
+                "object": "chat.completion.chunk",
+                "choices": [{"delta": {}, "finish_reason": "stop"}]
+            })
+        ))
+    }
+
+    async fn recovery_test_edge(
+        label: &str,
+        accounts: Vec<Account>,
+        configure: impl FnOnce(&mut EdgeConfig),
+    ) -> (
+        String,
+        JoinHandle<()>,
+        std::path::PathBuf,
+        std::path::PathBuf,
+    ) {
+        let store_path = temporary_path(&format!("{label}-store"));
+        let jobs_path = temporary_path(&format!("{label}-jobs"));
+        fs::write(
+            &store_path,
+            serde_json::to_vec(&recovery_chat_store(accounts)).unwrap(),
+        )
+        .await
+        .unwrap();
+        let mut config = EdgeConfig::default();
+        config.store_path = store_path.clone();
+        config.jobs_path = jobs_path.clone();
+        config.configured_api_keys = vec![("test".to_owned(), "secret".to_owned())];
+        config.stream_heartbeat = Duration::from_millis(20);
+        config.stream_idle_timeout = Duration::from_millis(150);
+        config.stream_recovery_timeout = Duration::from_secs(3);
+        config.upstream_timeout = Duration::from_secs(2);
+        config.upstream_retry_base_delay = Duration::from_millis(10);
+        configure(&mut config);
+        let (url, edge_task) =
+            start_server(build_router(EdgeState::new(config).await.unwrap())).await;
+        (url, edge_task, store_path, jobs_path)
+    }
+
+    async fn chat_stream_request(url: &str) -> (StatusCode, String) {
+        let response = reqwest::Client::new()
+            .post(format!("{url}/v1/chat/completions"))
+            .bearer_auth("secret")
+            .json(&json!({
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = response.text().await.unwrap();
+        (status, body)
+    }
+
+    #[tokio::test]
+    async fn local_runtime_recovers_chat_stream_from_dropped_partial_attempt() {
+        let first_calls = Arc::new(AtomicUsize::new(0));
+        let first_counter = first_calls.clone();
+        let first = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let counter = first_counter.clone();
+                async move {
+                    counter.fetch_add(1, AtomicOrdering::SeqCst);
+                    let body = stream! {
+                        yield Ok::<Bytes, Infallible>(partial_chat_sse());
+                    };
+                    Response::builder()
+                        .header("content-type", "text/event-stream")
+                        .body(Body::from_stream(body))
+                        .unwrap()
+                }
+            }),
+        );
+        let second_calls = Arc::new(AtomicUsize::new(0));
+        let second_counter = second_calls.clone();
+        let second = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let counter = second_counter.clone();
+                async move {
+                    counter.fetch_add(1, AtomicOrdering::SeqCst);
+                    let body = stream! {
+                        yield Ok::<Bytes, Infallible>(complete_chat_sse("final"));
+                    };
+                    Response::builder()
+                        .header("content-type", "text/event-stream")
+                        .body(Body::from_stream(body))
+                        .unwrap()
+                }
+            }),
+        );
+        let (first_url, first_task) = start_server(first).await;
+        let (second_url, second_task) = start_server(second).await;
+        let accounts = vec![
+            recovery_chat_account("a-first", &first_url, "local", 0),
+            recovery_chat_account("b-second", &second_url, "personal-cluster", 1),
+        ];
+        let (url, edge_task, store_path, jobs_path) = recovery_test_edge(
+            "stream-recovery-eof",
+            accounts,
+            |config| {
+                config.stream_recovery_timeout = Duration::from_secs(2);
+            },
+        )
+        .await;
+        let (status, body) = chat_stream_request(&url).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("final"), "{body}");
+        assert!(body.contains("\"finish_reason\":\"stop\""), "{body}");
+        assert!(!body.contains("partial"), "{body}");
+        assert!(
+            body.matches("\"id\":\"keepalive\"").count() >= 2,
+            "the pending request must keep sending heartbeats: {body}"
+        );
+        assert_eq!(first_calls.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(second_calls.load(AtomicOrdering::SeqCst), 1);
+
+        edge_task.abort();
+        first_task.abort();
+        second_task.abort();
+        let _ = fs::remove_file(store_path).await;
+        let _ = fs::remove_file(jobs_path).await;
+    }
+
+    #[tokio::test]
+    async fn local_runtime_recovers_chat_stream_after_half_open_stall() {
+        let first_calls = Arc::new(AtomicUsize::new(0));
+        let first_counter = first_calls.clone();
+        let first = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let counter = first_counter.clone();
+                async move {
+                    counter.fetch_add(1, AtomicOrdering::SeqCst);
+                    let body = stream! {
+                        yield Ok::<Bytes, Infallible>(partial_chat_sse());
+                        std::future::pending::<()>().await;
+                    };
+                    Response::builder()
+                        .header("content-type", "text/event-stream")
+                        .body(Body::from_stream(body))
+                        .unwrap()
+                }
+            }),
+        );
+        let second = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async {
+                let body = stream! {
+                    yield Ok::<Bytes, Infallible>(complete_chat_sse("recovered"));
+                };
+                Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(Body::from_stream(body))
+                    .unwrap()
+            }),
+        );
+        let (first_url, first_task) = start_server(first).await;
+        let (second_url, second_task) = start_server(second).await;
+        let accounts = vec![
+            recovery_chat_account("a-first", &first_url, "local", 0),
+            recovery_chat_account("b-second", &second_url, "personal-cluster", 1),
+        ];
+        let (url, edge_task, store_path, jobs_path) =
+            recovery_test_edge("stream-recovery-stall", accounts, |_| {}).await;
+        let (status, body) = timeout(Duration::from_secs(2), chat_stream_request(&url))
+            .await
+            .expect("half-open runtime should be retried while the client stays pending");
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("recovered"), "{body}");
+        assert!(body.contains("\"finish_reason\":\"stop\""), "{body}");
+        assert!(!body.contains("partial"), "{body}");
+        assert_eq!(first_calls.load(AtomicOrdering::SeqCst), 1);
+
+        edge_task.abort();
+        first_task.abort();
+        second_task.abort();
+        let _ = fs::remove_file(store_path).await;
+        let _ = fs::remove_file(jobs_path).await;
+    }
+
+    #[tokio::test]
+    async fn local_runtime_recovery_gives_up_with_chat_error_frame() {
+        let upstream = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async {
+                let body = stream! {
+                    yield Ok::<Bytes, Infallible>(partial_chat_sse());
+                };
+                Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(Body::from_stream(body))
+                    .unwrap()
+            }),
+        );
+        let (upstream_url, upstream_task) = start_server(upstream).await;
+        let accounts = vec![recovery_chat_account(
+            "a-first",
+            &upstream_url,
+            "local",
+            0,
+        )];
+        let (url, edge_task, store_path, jobs_path) =
+            recovery_test_edge("stream-recovery-giveup", accounts, |config| {
+                config.stream_recovery_timeout = Duration::from_millis(260);
+            })
+            .await;
+        let (status, body) = timeout(Duration::from_secs(2), chat_stream_request(&url))
+            .await
+            .expect("recovery must end at its deadline instead of hanging");
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("\"code\":\"stream_interrupted\""), "{body}");
+        assert!(body.contains("\"error\""), "{body}");
+        assert!(!body.contains("partial"), "{body}");
+
+        edge_task.abort();
+        upstream_task.abort();
+        let _ = fs::remove_file(store_path).await;
+        let _ = fs::remove_file(jobs_path).await;
+    }
+
+    #[tokio::test]
+    async fn non_recovering_chat_passthrough_reports_truncated_stream() {
+        let upstream = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async {
+                let body = stream! {
+                    yield Ok::<Bytes, Infallible>(partial_chat_sse());
+                };
+                Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(Body::from_stream(body))
+                    .unwrap()
+            }),
+        );
+        let (upstream_url, upstream_task) = start_server(upstream).await;
+        let accounts = vec![recovery_chat_account(
+            "a-first",
+            &upstream_url,
+            "cloud",
+            0,
+        )];
+        let (url, edge_task, store_path, jobs_path) =
+            recovery_test_edge("stream-truncated-cloud", accounts, |_| {}).await;
+        let (status, body) = chat_stream_request(&url).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("partial"), "{body}");
+        assert!(body.contains("\"code\":\"stream_interrupted\""), "{body}");
+
+        edge_task.abort();
+        upstream_task.abort();
+        let _ = fs::remove_file(store_path).await;
+        let _ = fs::remove_file(jobs_path).await;
+    }
+
 }
 
 #[cfg(test)]

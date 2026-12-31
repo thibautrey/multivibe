@@ -16,7 +16,7 @@ checksums = {'arm64':'5a2cd92908a93d7276a194e1de6008099f3e7946f3f8e14aa7a1a7b4a3
 if hashlib.sha256(a.archive.read_bytes()).hexdigest() != checksums[a.architecture]: raise SystemExit('Runner archive checksum mismatch.')
 label = 'multivibe-macos-' + ('arm64' if a.architecture == 'arm64' else 'amd64')
 root = pathlib.Path(user.pw_dir) / ('actions-runner-' + label)
-service = 'solutions.pleiades.github-runner.' + label
+service = 'com.example.github-runner.' + label
 plist = pathlib.Path('/Library/LaunchDaemons') / (service + '.plist')
 if root.exists() or plist.exists(): raise SystemExit('Runner directory or service already exists; refusing to overwrite.')
 root.mkdir(mode=0o700)

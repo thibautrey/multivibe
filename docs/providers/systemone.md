@@ -18,7 +18,7 @@ Without it, both routes answer `404 systemone_disabled`. Per-model profiles live
 {
   "systemOne": {
     "models": {
-      "bigmama-decision": {
+      "local-alias-decision": {
         "mode": "adapter",
         "questionTypes": ["noul", "choice", "score"],
         "maxQuestions": 32
@@ -37,13 +37,13 @@ Without it, both routes answer `404 systemone_disabled`. Per-model profiles live
 
 Unknown fields are ignored. A model without a profile uses the adapter defaults (`noul`, `choice`, `score`, 32 questions).
 
-> **Score needs a distribution.** The adapter only accepts a `score` answer when the Decisions endpoint returns the per-level `probabilities` that System One requires. The `bigmama-decision` middleware on Unraid now returns them with the probability-weighted level index (rebuilt 2026-12-04), so its profile enables all three primitives. For any backend that still returns only a scalar `score`, list `["noul", "choice"]` instead: a score question is then rejected with `400 unsupported_question_type`. MultiVibe never invents the missing distribution.
+> **Score needs a distribution.** The adapter only accepts a `score` answer when the Decisions endpoint returns the per-level `probabilities` that System One requires. The `local-alias-decision` middleware on Unraid now returns them with the probability-weighted level index (rebuilt 2026-12-04), so its profile enables all three primitives. For any backend that still returns only a scalar `score`, list `["noul", "choice"]` instead: a score question is then rejected with `400 unsupported_question_type`. MultiVibe never invents the missing distribution.
 
 ## Execution modes
 
 ### `adapter` (default)
 
-Used when the backend implements the typed Decisions contract but not System One, including MultiVibe's `bigmama-decision` over an OpenAI-compatible account. The edge:
+Used when the backend implements the typed Decisions contract but not System One, including MultiVibe's `local-alias-decision` over an OpenAI-compatible account. The edge:
 
 1. validates the System One request and maps `noul` → `predicate`, `choice` → `choice`, `score` → `score`;
 2. forwards the translated body through the normal Decisions pipeline (account capability, admission, timeouts, cancellation, usage);
@@ -81,7 +81,7 @@ curl https://multivibe.example/v1/systemone \
   -H "Authorization: Bearer $MULTIVIBE_API_KEY" \
   -H 'Content-Type: application/json' \
   -d '{
-    "model": "bigmama-decision",
+    "model": "local-alias-decision",
     "state": {"tool": "read", "result": "File not found"},
     "questions": {
       "retry": {"type": "noul", "instructions": "Can a retry fix this error?"},
@@ -97,7 +97,7 @@ Response:
 
 ```json
 {
-  "model": "bigmama-decision",
+  "model": "local-alias-decision",
   "answers": {
     "retry": {"type": "noul", "noul": 0.12},
     "next": {"type": "choice", "choice": "search",

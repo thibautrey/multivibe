@@ -54,5 +54,5 @@ test("model mappings are suggested only for known families with a profile", () =
   ]);
   assert.deepEqual(suggested, { "gpt-5.3-codex": "p-openai" });
   assert.equal(benchmarkIdForModel("claude-sonnet-5", benchmarks), "anthropic");
-  assert.equal(benchmarkIdForModel("bigmama", benchmarks), null);
+  assert.equal(benchmarkIdForModel("local-alias", benchmarks), null);
 });

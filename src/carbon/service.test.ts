@@ -532,13 +532,13 @@ test("unpriced local runtimes carry their host, tokens and machine owner", async
       ...runtime,
       id: "embed",
       email: "rig@example.test",
-      baseUrl: "http://192.168.1.149:8100",
+      baseUrl: "http://192.168.250.149:8100",
       carbon: { country: "fr", energyKwhPerDay: 2.326 },
     };
     const sibling: Account = {
       ...runtime,
       id: "router",
-      baseUrl: "http://192.168.1.149:8102",
+      baseUrl: "http://192.168.250.149:8102",
       carbon: { country: "fr" },
     };
     const lonely: Account = {
@@ -559,9 +559,9 @@ test("unpriced local runtimes carry their host, tokens and machine owner", async
       persist: false,
     });
     assert.equal(summary.runtimes.length, 1);
-    assert.equal(summary.runtimes[0].host, "192.168.1.149", "the priced runtime names its machine");
+    assert.equal(summary.runtimes[0].host, "192.168.250.149", "the priced runtime names its machine");
     const byId = new Map(summary.unconfigured.map((entry) => [entry.accountId, entry]));
-    assert.equal(byId.get("router")?.host, "192.168.1.149");
+    assert.equal(byId.get("router")?.host, "192.168.250.149");
     assert.equal(byId.get("router")?.machineAccountId, "embed", "the machine is already priced");
     assert.equal(byId.get("router")?.machineLabel, "rig@example.test");
     assert.equal(byId.get("router")?.tokens, 120_000);

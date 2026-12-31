@@ -161,7 +161,7 @@ func TestHostBindAddressPreservesLoopbackDefaultAndBoundsExposure(t *testing.T) 
 			t.Fatalf("unexpected bind address for %q: %q %v", input, actual, err)
 		}
 	}
-	for _, input := range []string{"localhost", "127.0.0.2", "192.168.1.20", "*", " 0.0.0.0"} {
+	for _, input := range []string{"localhost", "127.0.0.2", "192.168.250.20", "*", " 0.0.0.0"} {
 		if _, err := hostBindAddress(input); err == nil {
 			t.Fatalf("accepted unsafe or ambiguous bind address %q", input)
 		}
@@ -174,7 +174,7 @@ func TestHostPublicBaseURLRequiresAnExplicitCleanOriginWhenExposed(t *testing.T)
 	}{
 		{"", "127.0.0.1", "1455", "http://127.0.0.1:1455"},
 		{"", "::1", "1455", "http://[::1]:1455"},
-		{"http://192.168.1.20:1455", "0.0.0.0", "1455", "http://192.168.1.20:1455"},
+		{"http://192.168.250.20:1455", "0.0.0.0", "1455", "http://192.168.250.20:1455"},
 		{"https://multivibe.home.example.com/", "0.0.0.0", "1455", "https://multivibe.home.example.com"},
 	} {
 		actual, err := hostPublicBaseURL(test.value, test.bind, test.port)
@@ -192,7 +192,7 @@ func TestHostPublicBaseURLRequiresAnExplicitCleanOriginWhenExposed(t *testing.T)
 		{"https://multivibe.example.com:01455", "0.0.0.0"},
 		{"https://multivibe.example.com:", "0.0.0.0"},
 		{"https://[::1]:", "0.0.0.0"},
-		{" http://192.168.1.20:1455", "0.0.0.0"},
+		{" http://192.168.250.20:1455", "0.0.0.0"},
 	} {
 		if _, err := hostPublicBaseURL(test.value, test.bind, "1455"); err == nil {
 			t.Fatalf("accepted invalid public URL %q", test.value)

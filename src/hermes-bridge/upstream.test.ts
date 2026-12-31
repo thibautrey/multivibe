@@ -23,7 +23,7 @@ test("only loopback binds are accepted", () => {
   assert.ok(isLoopbackHost("127.0.0.1"));
   assert.ok(isLoopbackHost("localhost"));
   assert.equal(isLoopbackHost("0.0.0.0"), false);
-  assert.equal(isLoopbackHost("192.168.1.10"), false);
+  assert.equal(isLoopbackHost("192.168.250.10"), false);
 });
 
 test("an edge offering capacity is used", () => {

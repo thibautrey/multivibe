@@ -42,5 +42,5 @@ test("a served model id resolves to its provider family", () => {
   assert.equal(benchmarkIdForModel("meta-llama/llama-4-70b"), "meta");
   assert.equal(benchmarkIdForModel("qwen3-embedding-8b"), "alibaba");
   assert.equal(benchmarkIdForModel("grok-5"), "xai");
-  assert.equal(benchmarkIdForModel("bigmama"), null, "a local alias names no provider");
+  assert.equal(benchmarkIdForModel("local-alias"), null, "a local alias names no provider");
 });

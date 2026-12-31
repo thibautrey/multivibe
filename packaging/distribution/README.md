@@ -80,7 +80,7 @@ its `scripts/build_dist.sh`, and submit a PR after a real installation test.
 The Compose file uses amd64, version/digest pinning and
 standard `/DATA/AppData/multivibe-host/` persistence. The public URL is blank on
 purpose: set `MULTIVIBE_HOST_PUBLIC_URL` in app settings before startup, for
-example `http://192.168.1.10:1455`. A blank URL fails closed in the Host. Set
+example `http://192.168.250.10:1455`. A blank URL fails closed in the Host. Set
 the published port and public origin for your deployment.
 
 Current v2 contribution rules:

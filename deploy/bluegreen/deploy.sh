@@ -34,6 +34,21 @@ READY_TIMEOUT="${READY_TIMEOUT:-180}"
 log() { printf '%s %s\n' "$(date -u +%H:%M:%S)" "$*"; }
 die() { log "ERROR: $*"; exit 1; }
 
+inspect_colour_ip() {
+  docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' \
+    "multivibe-$1" 2>/dev/null | tr -d '\r\n'
+}
+
+# active.conf carries both the colour name (response header) and the address
+# nginx proxies to. The address is inspected from the running target: nginx
+# never resolves a container name through Docker's embedded DNS while serving.
+write_active_conf() {
+  local colour="$1" ip="$2" origin="$3"
+  [ -n "$ip" ] || die "multivibe-$colour has no address on the multivibe network"
+  printf '# %s\nset $mv_app multivibe-%s;\nset $mv_backend %s;\n' \
+    "$origin" "$colour" "$ip" > "$RUNTIME_DIR/active.conf"
+}
+
 command -v docker >/dev/null || die "docker not found"
 
 ref="${1:-}"
@@ -59,7 +74,10 @@ active="$(cat "$ACTIVE_FILE" 2>/dev/null || echo "")"
 for file in nginx.conf http.conf stream.conf; do
   cp "$NGINX_DIR/$file" "$RUNTIME_DIR/$file"
 done
-printf '# Seeded by deploy/bluegreen/deploy.sh.\nset $mv_app multivibe-%s;\n' "${active:-blue}" > "$RUNTIME_DIR/active.conf"
+seed_colour="${active:-blue}"
+seed_ip="$(inspect_colour_ip "$seed_colour" || true)"
+[ -n "$seed_ip" ] || die "multivibe-$seed_colour is not running or has no address on the multivibe network — cannot seed the proxy backend"
+write_active_conf "$seed_colour" "$seed_ip" "Seeded by deploy/bluegreen/deploy.sh."
 case "$active" in
   blue)  next=green ;;
   green) next=blue  ;;
@@ -122,7 +140,7 @@ mkdir -p "$ROOT/data/handover"
 cp "$ROOT/data/accounts.json" \
    "$ROOT/data/handover/accounts-before-$(date -u +%Y%m%dT%H%M%SZ)-${active:-none}.json" 2>/dev/null || true
 
-printf '# Written by deploy/bluegreen/deploy.sh — the colour serving port 1455.\nset $mv_app multivibe-%s;\n' "$next" > "$RUNTIME_DIR/active.conf"
+write_active_conf "$next" "$colour_ip" "Written by deploy/bluegreen/deploy.sh — the colour serving port 1455."
 docker exec "$PROXY" nginx -t -q
 docker exec "$PROXY" nginx -s reload
 

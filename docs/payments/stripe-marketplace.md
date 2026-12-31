@@ -1,6 +1,6 @@
 # Stripe Connect payments: multi-instance marketplace
 
-Reimplementation plan for the Toulousecraft mechanism in MultiVibe: anyone who
+Reimplementation plan for a marketplace-style payment mechanism in MultiVibe: anyone who
 installs their own server can collect payments from their users through the
 MultiVibe Stripe Connect platform, and the platform takes a commission.
 
@@ -21,9 +21,9 @@ Status: proposal, no payment code has been written yet.
   balance is credited reliably and idempotently.
 - No Stripe secret key is distributed to self-hosters.
 
-## 2. What Toulousecraft does (reference)
+## 2. What the reference implementation does
 
-The `toulousecraft` repository contains a central service
+The reference design contains a central service
 `stripe-service/index.js` (Express + Stripe SDK) and a Java client.
 
 Mechanics actually implemented:
@@ -88,7 +88,7 @@ on HTTP. The broker is the durable point; the instance pulls the events.
 
 ### 4.1 Charge type: direct charges recommended
 
-Toulousecraft used **destination charges**. It is the simplest to wire (a single
+The reference design used **destination charges**. It is the simplest to wire (a single
 key, the platform's), but it is not the right model for a self-hosted
 marketplace:
 
@@ -337,7 +337,7 @@ executes the charge.
 
 ## 8. Events and reliability
 
-This is the point Toulousecraft is missing.
+This is the point the reference implementation is missing.
 
 - Stripe webhooks → broker only, with a `raw` body,
   `stripe.webhooks.constructEvent`, with **two endpoints and two secrets**:
@@ -860,7 +860,7 @@ with `stripe listen` (credit packs and subscriptions).
 7. **Currencies**: EUR by default, USD optional, a single sales currency per
    instance.
 
-## 20. What we do not take from Toulousecraft
+## 20. What we do not take from the reference implementation
 
 - Encrypted/obfuscated configuration in the distributed client.
 - Single global commission not journaled.

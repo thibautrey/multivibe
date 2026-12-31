@@ -115,7 +115,7 @@ const EVENTS: NotificationEvent[] = [
     data: {
       inviteUrl: "https://app.example.test/invite/tok",
       expiresAt: 1_800_000_000_000,
-      instanceName: "Astronomy",
+      instanceName: "Example Shop",
     },
   },
   {
@@ -123,7 +123,7 @@ const EVENTS: NotificationEvent[] = [
     data: {
       resetUrl: "https://app.example.test/reset/tok",
       expiresAt: 1_800_000_000_000,
-      instanceName: "Astronomy",
+      instanceName: "Example Shop",
     },
   },
 ];

@@ -492,14 +492,14 @@ test("a flush keeps an enrollment key written by the other process", async (t) =
   onDisk.proxyApiKeys = [
     {
       id: "rust-key-id",
-      application: "hermes-pilot",
+      application: "synthetic-client",
       key: "mvhb_from_rust",
       createdAt: 1,
     },
   ];
   onDisk.applicationPolicies = [
     {
-      application: "hermes-pilot",
+      application: "synthetic-client",
       fairnessWeight: 1,
       maxConcurrentShare: 0.25,
       burst: 1,
@@ -512,7 +512,7 @@ test("a flush keeps an enrollment key written by the other process", async (t) =
   // document from stale memory and drop the Rust entries.
   await store.addProxyApiKey({
     id: "node-key-id",
-    application: "codex-remote",
+    application: "remote-client",
     key: "mv_node",
     createdAt: 2,
   });
@@ -520,16 +520,16 @@ test("a flush keeps an enrollment key written by the other process", async (t) =
   const persisted = JSON.parse(await fs.readFile(filePath, "utf8"));
   assert.deepEqual(
     persisted.proxyApiKeys.map((entry: { application: string }) => entry.application).sort(),
-    ["codex-remote", "hermes-pilot"],
+    ["remote-client", "synthetic-client"],
   );
   assert.deepEqual(
     persisted.applicationPolicies.map((policy: { application: string }) => policy.application),
-    ["hermes-pilot"],
+    ["synthetic-client"],
   );
   // The merged view is adopted, so later readers in this process see it too.
   assert.deepEqual(
     store.getCachedProxyApiKeys().map((entry) => entry.application).sort(),
-    ["codex-remote", "hermes-pilot"],
+    ["remote-client", "synthetic-client"],
   );
 });
 

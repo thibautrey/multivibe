@@ -44,7 +44,7 @@ test("routing headers preserve legacy sync and apply priority presets on opt-in"
 
 test("locations infer RFC1918 and public endpoints", () => {
   assert.equal(
-    inferAccountLocation({ provider: "openai-compatible", baseUrl: "http://192.168.1.10:8080/v1" }),
+    inferAccountLocation({ provider: "openai-compatible", baseUrl: "http://192.168.250.10:8080/v1" }),
     "local",
   );
   assert.equal(

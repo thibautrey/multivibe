@@ -10,7 +10,7 @@ test("Team Sync excludes every local runtime and the internal Cloud account",()=
  assert.equal(teamSyncEligibility({id:"a",accessToken:"",enabled:true,location:"local"}).eligible,false);
  assert.equal(teamSyncEligibility({id:"a",accessToken:"",enabled:true,location:"cloud",multivibeCloud:true}).eligible,false);
  assert.equal(teamSyncEligibility({id:"a",accessToken:"x",enabled:true,location:"cloud",baseUrl:"https://api.example.com/v1"}).eligible,true);
- assert.equal(teamSyncEligibility({id:"a",accessToken:"x",enabled:true,location:"cloud",baseUrl:"https://192.168.1.2/v1"}).eligible,false);
+ assert.equal(teamSyncEligibility({id:"a",accessToken:"x",enabled:true,location:"cloud",baseUrl:"https://192.168.250.2/v1"}).eligible,false);
 });
 test("Cloud proxy manifests never expose credentials and distributed providers require them",async t=>{
  const root=await fs.mkdtemp(path.join(os.tmpdir(),"multivibe-team-sync-"));t.after(()=>fs.rm(root,{recursive:true,force:true}));const store=new AccountStore(path.join(root,"accounts.json"));await store.init();const sync=new MultivibeTeamSyncService(store,path.join(root,"identity.json"));await sync.initialize();

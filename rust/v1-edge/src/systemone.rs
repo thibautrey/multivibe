@@ -964,7 +964,7 @@ mod tests {
 
     fn sample() -> Value {
         json!({
-            "model": "bigmama-decision",
+            "model": "local-alias-decision",
             "state": {"tool": "read", "result": "File not found"},
             "questions": {
                 "retry": {"type": "noul", "instructions": "Can a retry fix this error?"},
@@ -980,7 +980,7 @@ mod tests {
     fn accepts_the_specification_example() {
         let request = validate_request(&sample(), &config()).unwrap();
         assert_eq!(request.questions.len(), 3);
-        assert_eq!(request.model, "bigmama-decision");
+        assert_eq!(request.model, "local-alias-decision");
     }
 
     #[test]
@@ -1074,7 +1074,7 @@ mod tests {
         );
 
         let response = json!({
-            "model": "deepseek-v4.1-flash-decision",
+            "model": "local-decision-model",
             "answers": [
                 {"type": "predicate", "name": "retry", "probability": 0.12},
                 {"type": "choice", "name": "next", "choice": "search",
@@ -1137,7 +1137,7 @@ mod tests {
 
     #[test]
     fn score_without_distribution_is_rejected() {
-        // bigmama-decision currently returns only score + confidence. System One
+        // local-alias-decision currently returns only score + confidence. System One
         // requires legend and per-level probabilities, so this must not be
         // converted into an invented distribution.
         let request = validate_request(&sample(), &config()).unwrap();
