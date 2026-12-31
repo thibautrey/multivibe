@@ -13568,7 +13568,7 @@ const STREAM_HEARTBEAT: Duration = Duration::from_secs(15);
 /// which a client would have waited forever.
 const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Local openai-compatible runtimes such as vLLM, llama.cpp and MLX can restart
+/// Local OpenAI-compatible runtimes such as vLLM, llama.cpp and MLX can restart
 /// between tokens. Their chat streams get replayable recovery instead of
 /// closing the client request as soon as one upstream connection dies.
 fn stream_recovery_eligible(account: &Account) -> bool {
