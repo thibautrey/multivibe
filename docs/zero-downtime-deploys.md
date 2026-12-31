@@ -10,16 +10,23 @@ Blue-green fixes it with two application containers behind one proxy:
 ```
                     ┌───────────────────────────────┐
    1455 (http/ws) ──►│ multivibe-proxy (nginx)       │──► multivibe-blue   1455
-   1457 (relay)  ──►│ active.conf: set $mv_app …    │      or
-                    └───────────────────────────────┘      multivibe-green  1455
-                                     same ./data, one writer at a time
+   1457 (relay)  ──►│ active.conf: $mv_app +        │      or
+                    │              $mv_backend (IP) │      multivibe-green  1455
+                    └───────────────────────────────┘      same ./data, one writer at a time
 ```
 
 * `multivibe-proxy` owns the public sockets for the whole life of the host.
 * `multivibe-blue` and `multivibe-green` are the same image, same `./data`, same
-  env; only one of them serves at a time.
-* `deploy/bluegreen/nginx/active.conf` names the colour the proxy sends traffic
-  to. It is one line and changing it is a graceful `nginx -s reload`.
+  env; only one of them serves at a time. Their addresses on the `multivibe`
+  network are pinned (`.2` and `.4`; the proxy is `.3`).
+* `deploy/bluegreen/nginx/active.conf` names the colour (for the response
+  header) and carries the address nginx proxies to. The deploy script writes
+  both when it switches colours, so nginx never queries Docker's embedded DNS
+  (127.0.0.11) while serving. That resolver failed in bursts on the Unraid host
+  under memory pressure (`could not be resolved (110: Operation timed out)`,
+  `unexpected DNS response`, `wrong ident …`) and turned into 502s and dropped
+  streams. Changing the file is still a graceful `nginx -s reload`; the pinned
+  IP also keeps the file valid across a host reboot.
 
 ## Rollout
 
@@ -33,9 +40,11 @@ deploy/bluegreen/deploy.sh origin/main  # fast-forward to that ref first
 2. Starts the idle colour on the internal network. Nothing points at it yet.
 3. Waits until its `/health` reports the new `buildId` — the new colour has
    loaded the account store and the edge is up before it gets a single request.
-4. Rewrites `active.conf`, `nginx -t`, `nginx -s reload`. New connections go to
-   the new colour; connections already proxied stay on the old one and finish
-   normally. The proxy outlives Bun's five-minute idle pool and advertises a
+4. Rewrites `active.conf` with the new colour and the address inspected from
+   that healthy container, then runs `nginx -t`, `nginx -s reload`. New
+   connections go to the new colour without a DNS lookup; connections already
+   proxied stay on the old one and finish normally. The proxy outlives Bun's
+   five-minute idle pool and advertises a
    350 s keep-alive lifetime (the old worker closes idle connections immediately
    when it drains), so clients retire reused sockets before nginx closes them
    and the switch is complete in a few seconds without touching a live response.
