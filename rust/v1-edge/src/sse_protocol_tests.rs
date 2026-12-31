@@ -279,6 +279,7 @@ async fn assert_held_open_terminal_closes(transform: StreamTransform, dialect: C
         stream_idle_timeout: Duration::from_secs(120),
         admission: None,
         admission_note: None,
+        recovery: None,
     });
     let result =
         tokio::time::timeout(Duration::from_secs(10), response.into_body().collect()).await;
@@ -364,6 +365,7 @@ async fn billed_passthrough_stream_reports_usage_cost() {
         stream_idle_timeout: Duration::from_secs(120),
         admission: None,
         admission_note: None,
+        recovery: None,
     });
     let result =
         tokio::time::timeout(Duration::from_secs(10), response.into_body().collect()).await;
